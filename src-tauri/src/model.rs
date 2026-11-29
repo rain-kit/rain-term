@@ -34,7 +34,7 @@ pub enum AuthType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SftpSudo {
-    /// 按顶栏“工具”里的设置。
+    /// 按设置里的 SFTP 设置。
     #[default]
     Default,
     Off,
@@ -46,7 +46,7 @@ impl SftpSudo {
         *self == SftpSudo::Default
     }
 
-    /// global 是顶栏“工具”里的设置。
+    /// global 是设置里的 SFTP 设置。
     pub fn enabled(self, global: bool) -> bool {
         match self {
             SftpSudo::Default => global,

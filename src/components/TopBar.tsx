@@ -1,12 +1,11 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Copy, KeyRound, Minus, Settings, Square, Wrench, X } from "lucide-react";
+import { Copy, KeyRound, Minus, Settings, Square, X } from "lucide-react";
 import { useEffect, useState, type ComponentType, type ReactNode } from "react";
 import { isMac, isWindows } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useUpdate } from "../lib/store";
 import KeysDialog from "./KeysDialog";
-import ToolsDialog from "./ToolsDialog";
 import { cx, IconButton } from "./ui";
 
 export type View = "terminal" | "settings";
@@ -69,8 +68,8 @@ function DialogButton({
 
 /**
  * 窗口顶栏，同时作为拖动区域（data-tauri-drag-region="deep" 让非按钮区域都能拖动和双击缩放）：
- * - macOS：左侧留给系统红绿灯按钮，中间显示窗口标题（设置页点击回到终端），右侧是密钥/用户、工具和设置；
- * - Windows / Linux：左侧是名称（点击回到终端）、密钥/用户和工具，右侧是设置和 Windows 的窗口按钮。
+ * - macOS：左侧留给系统红绿灯按钮，中间显示窗口标题（设置页点击回到终端），右侧是密钥/用户和设置；
+ * - Windows / Linux：左侧是名称（点击回到终端）和密钥/用户，右侧是设置和 Windows 的窗口按钮。
  */
 export default function TopBar({ view, onChange }: { view: View; onChange: (v: View) => void }) {
   const { t } = useI18n();
@@ -85,7 +84,6 @@ export default function TopBar({ view, onChange }: { view: View; onChange: (v: V
   const dialogs = (
     <div className={cx("flex items-center", isMac ? "gap-0.5" : "-ml-2 gap-1")}>
       <DialogButton icon={<KeyRound size={isMac ? 13 : 15} />} label={t("keys.title")} dialog={KeysDialog} />
-      <DialogButton icon={<Wrench size={isMac ? 13 : 15} />} label={t("tools.title")} dialog={ToolsDialog} />
     </div>
   );
 

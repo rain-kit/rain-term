@@ -1,12 +1,12 @@
-import { ArrowLeft, ArrowUpCircle, Monitor, Moon, RefreshCw, Sun } from "lucide-react";
-import type { ReactNode } from "react";
+import { ArrowLeft, ArrowUpCircle, FolderTree, Monitor, Moon, RefreshCw, Settings2, SquareTerminal, Sun } from "lucide-react";
+import { useState, type ReactNode } from "react";
 import FontSelect from "../components/FontSelect";
 import PageHeader from "../components/PageHeader";
 import UpdateRouteMenu from "../components/UpdateRouteMenu";
-import { Button, Card, Segmented, Select } from "../components/ui";
+import { Button, Card, cx, Segmented, Select, SwitchRow } from "../components/ui";
 import { useI18n, type Language } from "../lib/i18n";
 import { useSettings, useToast, useUpdate } from "../lib/store";
-import type { ColorScheme, CursorStyle, SettingsInput, TerminalSettings, ThemeMode } from "../lib/types";
+import type { ColorScheme, CursorStyle, SettingsInput, TerminalSettings, ThemeMode, ToolsSettings } from "../lib/types";
 
 const FONT_SIZES = Array.from({ length: 25 }, (_, i) => i + 8);
 const SCROLLBACKS = [1000, 5000, 10000, 20000, 50000, 100000];
@@ -17,6 +17,11 @@ const SCHEMES: { value: Exclude<ColorScheme, "auto">; label: string }[] = [
   { value: "solarizedDark", label: "Solarized Dark" },
   { value: "solarizedLight", label: "Solarized Light" },
 ];
+
+type Section = "system" | "terminal" | "sftp";
+
+/** 离开设置页再回来时停在上次看的分类。 */
+let lastSection: Section = "system";
 
 function Group({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -44,6 +49,7 @@ export default function Settings({ onBack }: { onBack: () => void }) {
   const { settings: s, save } = useSettings();
   const toast = useToast();
   const { info: updateInfo, checking, check, setDialogOpen } = useUpdate();
+  const [section, setSection] = useState<Section>(lastSection);
   const newVersion = updateInfo?.hasUpdate ? updateInfo.latest : undefined;
   const header = (
     <PageHeader
@@ -60,110 +66,187 @@ export default function Settings({ onBack }: { onBack: () => void }) {
   const update = (patch: Partial<SettingsInput>) => save(patch).catch(toast.error);
   const term = s.terminal;
   const updateTerm = (patch: Partial<TerminalSettings>) => update({ terminal: { ...term, ...patch } });
+  const tools = s.tools;
+  const updateTools = <K extends keyof ToolsSettings>(group: K, patch: Partial<ToolsSettings[K]>) =>
+    update({ tools: { ...tools, [group]: { ...tools[group], ...patch } } });
   // 配置文件里手动改成的值不在预设里时也显示出来。
   const scrollbacks = SCROLLBACKS.includes(term.scrollback) ? SCROLLBACKS : [...SCROLLBACKS, term.scrollback].sort((a, b) => a - b);
+
+  const system = (
+    <>
+      <Group title={t("settings.appearance")}>
+        <Row title={t("settings.theme")}>
+          <Segmented<ThemeMode>
+            value={s.theme}
+            onChange={(theme) => update({ theme })}
+            options={[
+              { value: "system", label: <><Monitor size={14} />{t("settings.theme.system")}</> },
+              { value: "light", label: <><Sun size={14} />{t("settings.theme.light")}</> },
+              { value: "dark", label: <><Moon size={14} />{t("settings.theme.dark")}</> },
+            ]}
+          />
+        </Row>
+        <Row title={t("settings.language")}>
+          <Select<Language>
+            className="w-36"
+            value={s.language}
+            onChange={(language) => update({ language })}
+            options={[
+              { value: "system", label: t("settings.language.system") },
+              { value: "zh-CN", label: "简体中文" },
+              { value: "zh-TW", label: "繁體中文" },
+              { value: "en", label: "English" },
+            ]}
+          />
+        </Row>
+      </Group>
+
+      <Group title={t("settings.about")}>
+        <Row title="Rain Term" desc={newVersion ? t("update.found", { version: newVersion }) : t("settings.aboutDesc")}>
+          <div className="flex items-center gap-3">
+            <span className="relative font-mono text-xs text-muted">
+              v{s.version}
+              {newVersion && <span className="absolute -top-1 -right-2 size-2 rounded-full bg-red-500" />}
+            </span>
+            <UpdateRouteMenu onPick={check}>
+              {(open) => (
+                <Button
+                  size="sm"
+                  icon={<RefreshCw size={13} className={checking ? "animate-spin" : undefined} />}
+                  disabled={checking}
+                  onClick={open}
+                  title={updateInfo?.checkedAt && t("update.lastChecked", { time: new Date(updateInfo.checkedAt).toLocaleString() })}
+                >
+                  {t(checking ? "update.checking" : "update.check")}
+                </Button>
+              )}
+            </UpdateRouteMenu>
+            {newVersion && (
+              <Button size="sm" variant="primary" icon={<ArrowUpCircle size={13} />} onClick={() => setDialogOpen(true)}>
+                {t("update.update")}
+              </Button>
+            )}
+          </div>
+        </Row>
+      </Group>
+    </>
+  );
+
+  const terminal = (
+    <>
+      <Group title={t("settings.appearance")}>
+        <Row title={t("settings.fontFamily")} desc={t("settings.fontFamilyDesc")}>
+          <FontSelect value={term.fontFamily} onChange={(fontFamily) => updateTerm({ fontFamily })} />
+        </Row>
+        <Row title={t("settings.fontSize")}>
+          <Select
+            className="w-24"
+            value={String(term.fontSize)}
+            onChange={(v) => updateTerm({ fontSize: Number(v) })}
+            options={FONT_SIZES.map((n) => ({ value: String(n), label: String(n) }))}
+          />
+        </Row>
+        <Row title={t("settings.colorScheme")}>
+          <Select<ColorScheme>
+            className="w-44"
+            value={term.colorScheme}
+            onChange={(colorScheme) => updateTerm({ colorScheme })}
+            options={[{ value: "auto", label: t("settings.colorScheme.auto") }, ...SCHEMES]}
+          />
+        </Row>
+        <Row title={t("settings.cursorStyle")}>
+          <Segmented<CursorStyle>
+            value={term.cursorStyle}
+            onChange={(cursorStyle) => updateTerm({ cursorStyle })}
+            options={[
+              { value: "block", label: t("settings.cursorStyle.block") },
+              { value: "bar", label: t("settings.cursorStyle.bar") },
+              { value: "underline", label: t("settings.cursorStyle.underline") },
+            ]}
+          />
+        </Row>
+        <Row title={t("settings.scrollback")} desc={t("settings.scrollbackDesc")}>
+          <Select
+            className="w-32"
+            value={String(term.scrollback)}
+            onChange={(v) => updateTerm({ scrollback: Number(v) })}
+            options={scrollbacks.map((n) => ({ value: String(n), label: n.toLocaleString() }))}
+          />
+        </Row>
+      </Group>
+
+      <Group title={t("settings.behavior")}>
+        <SwitchRow
+          title={t("tools.clickMovesCursor")}
+          desc={t("tools.clickMovesCursorDesc")}
+          checked={tools.enhance.clickMovesCursor}
+          onChange={(clickMovesCursor) => updateTools("enhance", { clickMovesCursor })}
+        />
+      </Group>
+    </>
+  );
+
+  const sftp = (
+    <Group title={t("settings.sftp")}>
+      <SwitchRow
+        title={t("tools.sftpSudo")}
+        desc={t("tools.sftpSudoDesc")}
+        checked={tools.sftp.sudo}
+        onChange={(sudo) => updateTools("sftp", { sudo })}
+      />
+      <SwitchRow
+        title={t("tools.sftpFollow")}
+        desc={t("tools.sftpFollowDesc")}
+        checked={tools.sftp.followTerminal}
+        onChange={(followTerminal) => updateTools("sftp", { followTerminal })}
+      />
+      <SwitchRow
+        title={t("tools.sftpAutoSize")}
+        desc={t("tools.sftpAutoSizeDesc")}
+        checked={tools.sftp.autoDirSize}
+        onChange={(autoDirSize) => updateTools("sftp", { autoDirSize })}
+      />
+      <SwitchRow
+        title={t("tools.sftpEdit")}
+        desc={t("tools.sftpEditDesc")}
+        checked={tools.sftp.editFiles}
+        onChange={(editFiles) => updateTools("sftp", { editFiles })}
+      />
+    </Group>
+  );
+
+  const sections: { id: Section; icon: ReactNode; label: string; badge?: boolean; content: ReactNode }[] = [
+    { id: "system", icon: <Settings2 size={15} />, label: t("settings.system"), badge: !!newVersion, content: system },
+    { id: "terminal", icon: <SquareTerminal size={15} />, label: t("settings.terminal"), content: terminal },
+    { id: "sftp", icon: <FolderTree size={15} />, label: t("settings.sftp"), content: sftp },
+  ];
+  const current = sections.find((x) => x.id === section) ?? sections[0];
 
   return (
     <>
       {header}
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-8">
-        <div className="mx-auto flex max-w-2xl flex-col gap-6">
-          <Group title={t("settings.appearance")}>
-            <Row title={t("settings.theme")}>
-              <Segmented<ThemeMode>
-                value={s.theme}
-                onChange={(theme) => update({ theme })}
-                options={[
-                  { value: "system", label: <><Monitor size={14} />{t("settings.theme.system")}</> },
-                  { value: "light", label: <><Sun size={14} />{t("settings.theme.light")}</> },
-                  { value: "dark", label: <><Moon size={14} />{t("settings.theme.dark")}</> },
-                ]}
-              />
-            </Row>
-            <Row title={t("settings.language")}>
-              <Select<Language>
-                className="w-36"
-                value={s.language}
-                onChange={(language) => update({ language })}
-                options={[
-                  { value: "system", label: t("settings.language.system") },
-                  { value: "zh-CN", label: "简体中文" },
-                  { value: "zh-TW", label: "繁體中文" },
-                  { value: "en", label: "English" },
-                ]}
-              />
-            </Row>
-          </Group>
-
-          <Group title={t("settings.terminal")}>
-            <Row title={t("settings.fontFamily")} desc={t("settings.fontFamilyDesc")}>
-              <FontSelect value={term.fontFamily} onChange={(fontFamily) => updateTerm({ fontFamily })} />
-            </Row>
-            <Row title={t("settings.fontSize")}>
-              <Select
-                className="w-24"
-                value={String(term.fontSize)}
-                onChange={(v) => updateTerm({ fontSize: Number(v) })}
-                options={FONT_SIZES.map((n) => ({ value: String(n), label: String(n) }))}
-              />
-            </Row>
-            <Row title={t("settings.colorScheme")}>
-              <Select<ColorScheme>
-                className="w-44"
-                value={term.colorScheme}
-                onChange={(colorScheme) => updateTerm({ colorScheme })}
-                options={[{ value: "auto", label: t("settings.colorScheme.auto") }, ...SCHEMES]}
-              />
-            </Row>
-            <Row title={t("settings.cursorStyle")}>
-              <Segmented<CursorStyle>
-                value={term.cursorStyle}
-                onChange={(cursorStyle) => updateTerm({ cursorStyle })}
-                options={[
-                  { value: "block", label: t("settings.cursorStyle.block") },
-                  { value: "bar", label: t("settings.cursorStyle.bar") },
-                  { value: "underline", label: t("settings.cursorStyle.underline") },
-                ]}
-              />
-            </Row>
-            <Row title={t("settings.scrollback")} desc={t("settings.scrollbackDesc")}>
-              <Select
-                className="w-32"
-                value={String(term.scrollback)}
-                onChange={(v) => updateTerm({ scrollback: Number(v) })}
-                options={scrollbacks.map((n) => ({ value: String(n), label: n.toLocaleString() }))}
-              />
-            </Row>
-          </Group>
-
-          <Group title={t("settings.about")}>
-            <Row title="Rain Term" desc={newVersion ? t("update.found", { version: newVersion }) : t("settings.aboutDesc")}>
-              <div className="flex items-center gap-3">
-                <span className="relative font-mono text-xs text-muted">
-                  v{s.version}
-                  {newVersion && <span className="absolute -top-1 -right-2 size-2 rounded-full bg-red-500" />}
-                </span>
-                <UpdateRouteMenu onPick={check}>
-                  {(open) => (
-                    <Button
-                      size="sm"
-                      icon={<RefreshCw size={13} className={checking ? "animate-spin" : undefined} />}
-                      disabled={checking}
-                      onClick={open}
-                      title={updateInfo?.checkedAt && t("update.lastChecked", { time: new Date(updateInfo.checkedAt).toLocaleString() })}
-                    >
-                      {t(checking ? "update.checking" : "update.check")}
-                    </Button>
-                  )}
-                </UpdateRouteMenu>
-                {newVersion && (
-                  <Button size="sm" variant="primary" icon={<ArrowUpCircle size={13} />} onClick={() => setDialogOpen(true)}>
-                    {t("update.update")}
-                  </Button>
-                )}
-              </div>
-            </Row>
-          </Group>
+      <div className="flex min-h-0 flex-1 gap-6 px-6">
+        <nav className="flex w-40 shrink-0 flex-col gap-0.5">
+          {sections.map((x) => (
+            <button
+              key={x.id}
+              onClick={() => {
+                lastSection = x.id;
+                setSection(x.id);
+              }}
+              className={cx(
+                "flex h-8 items-center gap-2 rounded-lg px-2.5 text-left text-sm transition-colors",
+                x.id === current.id ? "bg-subtle font-medium text-ink" : "text-muted hover:bg-subtle hover:text-ink",
+              )}
+            >
+              {x.icon}
+              <span className="min-w-0 flex-1 truncate">{x.label}</span>
+              {x.badge && <span className="size-2 shrink-0 rounded-full bg-red-500" />}
+            </button>
+          ))}
+        </nav>
+        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto pb-8">
+          <div className="flex max-w-2xl flex-col gap-6">{current.content}</div>
         </div>
       </div>
     </>

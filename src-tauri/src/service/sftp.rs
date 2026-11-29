@@ -273,7 +273,7 @@ impl SftpService {
     }
 
     /// 打开 SFTP 面板；传输进度和断开通知从 sink 推出。
-    /// sudo 为 None 时按连接的设置，连接没有单独设置时按 global_sudo（顶栏“工具”里的设置）。
+    /// sudo 为 None 时按连接的设置，连接没有单独设置时按 global_sudo（设置里的 SFTP 设置）。
     pub async fn open(
         self: &Arc<Self>,
         conn_id: &str,

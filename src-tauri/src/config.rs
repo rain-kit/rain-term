@@ -74,7 +74,7 @@ impl Default for TerminalConfig {
     }
 }
 
-/// 顶栏“工具”里的开关，按分组存放；导出连接时一起导出。
+/// 设置页“终端”“SFTP”分类里的开关，按分组存放；导出连接时一起导出。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ToolsConfig {
@@ -82,7 +82,7 @@ pub struct ToolsConfig {
     pub sftp: SftpToolsConfig,
 }
 
-/// 工具窗口里的“终端”分组，默认全部关闭。
+/// 设置页“终端”分类里的开关，默认全部关闭。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EnhanceConfig {

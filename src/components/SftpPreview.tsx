@@ -62,7 +62,7 @@ export default function SftpPreview({
   onClose,
 }: {
   entry: FileEntry | null;
-  /** 打开时工具里的“编辑文本文件”是否开着；窗口打开后不再跟着设置变化。 */
+  /** 打开时设置里的“编辑文本文件”是否开着；窗口打开后不再跟着设置变化。 */
   editable: boolean;
   read: (path: string) => Promise<FilePreview>;
   save: (path: string, text: string, size: number, mtime?: number) => Promise<FileSaved>;
