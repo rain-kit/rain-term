@@ -459,7 +459,7 @@ impl TunnelService {
         self.start_where(|_| true).await
     }
 
-    /// 启动所有勾选了“默认启动”的隧道。
+    /// 启动所有勾选了“随程序启动”的隧道。
     pub async fn start_auto(&self) -> HashMap<String, Msg> {
         self.start_where(|t| t.auto_start).await
     }

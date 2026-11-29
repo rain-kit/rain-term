@@ -501,7 +501,7 @@ const zhTW: Messages = {
   "tunnel.resume": "繼續",
   "tunnel.upload": "上傳",
   "tunnel.download": "下載",
-  "tunnel.autoStart": "預設啟動",
+  "tunnel.autoStart": "隨程式啟動",
   "tunnel.connCount": "{count} 個連線",
   "tunnel.problems": "{count} 條異常",
   "tunnel.copied": "已複製 {text}",

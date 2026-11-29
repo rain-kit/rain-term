@@ -139,25 +139,23 @@ export function AccountEditor({
       }
     >
       <div className="flex flex-col gap-3.5">
-        <div className="flex gap-3">
-          <Field label={t("editor.user")} error={errors.user} className="flex-1">
-            <Input
-              autoFocus
-              value={f.user}
-              invalid={!!errors.user}
-              onChange={(e) => set("user", e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && submit()}
-            />
-          </Field>
-          <Field label={t("accounts.name")} className="flex-1">
-            <Input
-              placeholder={t("accounts.namePlaceholder")}
-              value={f.name}
-              onChange={(e) => set("name", e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && submit()}
-            />
-          </Field>
-        </div>
+        <Field label={t("accounts.name")}>
+          <Input
+            autoFocus
+            placeholder={t("accounts.namePlaceholder")}
+            value={f.name}
+            onChange={(e) => set("name", e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && submit()}
+          />
+        </Field>
+        <Field label={t("editor.user")} error={errors.user}>
+          <Input
+            value={f.user}
+            invalid={!!errors.user}
+            onChange={(e) => set("user", e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && submit()}
+          />
+        </Field>
         <p className="-mt-2 text-xs text-muted">{t("accounts.userHint")}</p>
 
         <Field label={t("editor.authType")}>

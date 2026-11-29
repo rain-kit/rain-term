@@ -510,7 +510,7 @@ const en: Messages = {
   "tunnel.resume": "Resume",
   "tunnel.upload": "Upload",
   "tunnel.download": "Download",
-  "tunnel.autoStart": "Start by default",
+  "tunnel.autoStart": "Start with app",
   "tunnel.connCount": "{count} connections",
   "tunnel.connCount_one": "{count} connection",
   "tunnel.problems": "{count} with problems",

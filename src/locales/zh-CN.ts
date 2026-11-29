@@ -499,7 +499,7 @@ const zhCN = {
   "tunnel.resume": "继续",
   "tunnel.upload": "上传",
   "tunnel.download": "下载",
-  "tunnel.autoStart": "默认启动",
+  "tunnel.autoStart": "随程序启动",
   "tunnel.connCount": "{count} 个连接",
   "tunnel.problems": "{count} 条异常",
   "tunnel.copied": "已复制 {text}",
