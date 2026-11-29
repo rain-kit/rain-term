@@ -31,6 +31,7 @@ use ironrdp_pdu::gcc;
 use ironrdp_pdu::nego::FailureCode;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::CompressionType;
+use ironrdp_rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_tokio::{MovableTokioFramed, NetworkClient};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -429,6 +430,9 @@ async fn secure(
     if let Some(dir) = &t.share_dir {
         match drive::channel(dir, client_name()) {
             Ok(c) => {
+                // 没有声明 rdpsnd 通道时，Windows 服务器不会在 rdpdr 上发任何数据，共享文件夹不会出现。
+                // 只声明通道，不播放声音。
+                connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
                 connector.attach_static_channel(c);
                 share.name = Some(drive::drive_name(dir));
             }
