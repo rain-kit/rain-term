@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_opener::OpenerExt;
 use tracing::info;
 
@@ -22,6 +23,10 @@ pub struct SettingsView {
     system_language: &'static str,
     terminal: TerminalConfig,
     tools: ToolsConfig,
+    close_to_tray: bool,
+    minimize_action: String,
+    silent_start: bool,
+    auto_launch: bool,
     version: String,
 }
 
@@ -36,6 +41,9 @@ pub struct SettingsInput {
     /// 不传时保持不变。
     #[serde(default)]
     tools: Option<ToolsConfig>,
+    close_to_tray: bool,
+    minimize_action: String,
+    silent_start: bool,
 }
 
 fn settings_view(app: &AppHandle, s: &AppState) -> SettingsView {
@@ -46,6 +54,10 @@ fn settings_view(app: &AppHandle, s: &AppState) -> SettingsView {
         system_language: i18n::system().tag(),
         terminal: cfg.terminal,
         tools: cfg.tools,
+        close_to_tray: cfg.app.close_to_tray,
+        minimize_action: cfg.app.minimize_action,
+        silent_start: cfg.app.silent_start,
+        auto_launch: app.autolaunch().is_enabled().unwrap_or(false),
         version: app.package_info().version.to_string(),
     }
 }
@@ -70,14 +82,37 @@ pub async fn settings_save(
     if let Some(t) = input.tools {
         cfg.tools = t;
     }
+    cfg.app.close_to_tray = input.close_to_tray;
+    cfg.app.minimize_action = input.minimize_action;
+    cfg.app.silent_start = input.silent_start;
     cfg.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
     config::save(&s.data_dir, &cfg).map_err(|e| error::SETTING_SAVE_FAILED.cause(e))?;
 
     window::apply_theme(&app, &cfg.ui.theme);
     i18n::set(&cfg.ui.language);
     tray::refresh(&app);
-    info!(theme = %cfg.ui.theme, language = %cfg.ui.language, "设置已保存");
+    info!(
+        theme = %cfg.ui.theme,
+        language = %cfg.ui.language,
+        close_to_tray = cfg.app.close_to_tray,
+        minimize_action = %cfg.app.minimize_action,
+        silent_start = cfg.app.silent_start,
+        "设置已保存"
+    );
     *s.config.lock().unwrap() = cfg;
+    Ok(settings_view(&app, &s))
+}
+
+#[tauri::command]
+pub async fn settings_set_autolaunch(
+    app: AppHandle,
+    s: S<'_>,
+    enable: bool,
+) -> ApiResult<SettingsView> {
+    let al = app.autolaunch();
+    let r = if enable { al.enable() } else { al.disable() };
+    r.map_err(|e| error::AUTOSTART_FAILED.cause(e))?;
+    info!(enable, "开机自启已更新");
     Ok(settings_view(&app, &s))
 }
 

@@ -92,6 +92,7 @@ pub const IMPORT_WRONG_PASSWORD: Code =
 
 // -------------------- 设置 200000 -------------------- //
 pub const SETTING_SAVE_FAILED: Code = Code(200001, "err.settingSaveFailed", "保存设置失败");
+pub const AUTOSTART_FAILED: Code = Code(200002, "err.autostartFailed", "设置开机自启失败");
 pub const UPDATE_CHECK_FAILED: Code = Code(200003, "err.updateCheckFailed", "检查更新失败");
 pub const UPDATE_INSTALL_FAILED: Code = Code(200004, "err.updateInstallFailed", "更新失败");
 pub const UPDATE_NOT_AVAILABLE: Code = Code(

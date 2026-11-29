@@ -54,6 +54,7 @@ interface SettingsCtx {
   settings: Settings | null;
   dark: boolean;
   save: (patch: Partial<SettingsInput>) => Promise<void>;
+  setAutoLaunch: (enable: boolean) => Promise<void>;
 }
 
 const SettingsContext = createContext<SettingsCtx>(null!);
@@ -98,6 +99,9 @@ function SettingsProvider({ children }: { children: ReactNode }) {
       const input: SettingsInput = {
         theme: settings.theme,
         language: settings.language,
+        closeToTray: settings.closeToTray,
+        minimizeAction: settings.minimizeAction,
+        silentStart: settings.silentStart,
         ...patch,
       };
       setSettings({ ...settings, ...patch });
@@ -111,7 +115,14 @@ function SettingsProvider({ children }: { children: ReactNode }) {
     [settings],
   );
 
-  const value = useMemo(() => ({ settings, dark, save }), [settings, dark, save]);
+  const setAutoLaunch = useCallback(async (enable: boolean) => {
+    setSettings(await settingsApi.setAutoLaunch(enable));
+  }, []);
+
+  const value = useMemo(
+    () => ({ settings, dark, save, setAutoLaunch }),
+    [settings, dark, save, setAutoLaunch],
+  );
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
 }
 

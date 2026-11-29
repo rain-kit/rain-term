@@ -97,6 +97,7 @@ pub fn setup(
     let monitor = MonitorService::new(conns.clone(), pool.clone());
     let workspace = WorkspaceService::new(data_dir.join("workspace.json"));
     let updater = Updater::new(app.package_info().version.to_string());
+    let silent = cfg.app.silent_start;
     app.manage(AppState {
         data_dir,
         config: Mutex::new(cfg),
@@ -118,12 +119,39 @@ pub fn setup(
     }
     update::spawn(handle.clone());
 
-    window::show_main(&handle);
+    if silent {
+        window::set_dock_visible(&handle, false);
+    } else {
+        window::show_main(&handle);
+    }
     Ok(())
 }
 
 pub fn on_run_event(app: &AppHandle, ev: RunEvent) {
     match ev {
+        // 最后一个窗口关闭时：开启“关闭到托盘”或是最小化时关闭的，保留后台运行。
+        // 界面已经销毁，终端和远程桌面没有地方显示，断开连接；再次打开时按上次的标签恢复。
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => {
+            let to_tray = window::take_closed_by_minimize()
+                || app
+                    .state::<AppState>()
+                    .config
+                    .lock()
+                    .unwrap()
+                    .app
+                    .close_to_tray;
+            if to_tray {
+                api.prevent_exit();
+                window::set_dock_visible(app, false);
+                if let Some(s) = app.try_state::<AppState>() {
+                    s.close_all();
+                }
+            } else {
+                app.exit(0);
+            }
+        }
         RunEvent::Exit => {
             if let Some(s) = app.try_state::<AppState>() {
                 s.close_all();

@@ -16,6 +16,7 @@ pub mod update;
 pub mod util;
 pub mod window;
 
+use tauri_plugin_autostart::MacosLauncher;
 use tracing::{info, warn};
 
 pub fn run() {
@@ -37,6 +38,10 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             window::show_main(app)
         }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -110,6 +115,7 @@ pub fn run() {
             commands::sftp::pick_download_dir,
             commands::settings::settings_get,
             commands::settings::settings_save,
+            commands::settings::settings_set_autolaunch,
             commands::settings::font_list,
             commands::settings::open_url,
             commands::workspace::workspace_get,
@@ -121,6 +127,7 @@ pub fn run() {
             commands::update::update_install,
             commands::update::open_release_page,
         ])
+        .on_window_event(window::on_window_event)
         .setup(move |app| app::setup(app, data_dir, cfg))
         .build(tauri::generate_context!())
         .expect("启动失败")

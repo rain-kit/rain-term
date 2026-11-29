@@ -9,6 +9,8 @@ export interface I18nMsg {
 }
 
 export type ThemeMode = "system" | "light" | "dark";
+/** 最小化时缩小窗口，或关闭主界面、程序留在托盘。 */
+export type MinimizeAction = "minimize" | "close";
 
 export type ColorScheme = "auto" | "oneDark" | "dracula" | "nord" | "solarizedDark" | "solarizedLight";
 export type CursorStyle = "block" | "bar" | "underline";
@@ -48,6 +50,13 @@ export interface Settings {
   systemLanguage: Locale;
   terminal: TerminalSettings;
   tools: ToolsSettings;
+  /** 关闭窗口时留在托盘，而不是退出程序。 */
+  closeToTray: boolean;
+  minimizeAction: MinimizeAction;
+  /** 启动时不显示主界面，只在托盘中运行。 */
+  silentStart: boolean;
+  /** 开机自动启动，由系统记录，不写进配置文件。 */
+  autoLaunch: boolean;
   version: string;
 }
 
@@ -62,8 +71,11 @@ export interface FontFamily {
   monospace: boolean;
 }
 
-/** terminal 不传时保持不变。 */
-export type SettingsInput = Pick<Settings, "theme" | "language"> & { terminal?: TerminalSettings; tools?: ToolsSettings };
+/** terminal、tools 不传时保持不变。开机自启单独用 settings_set_autolaunch。 */
+export type SettingsInput = Pick<Settings, "theme" | "language" | "closeToTray" | "minimizeAction" | "silentStart"> & {
+  terminal?: TerminalSettings;
+  tools?: ToolsSettings;
+};
 
 /** 见 src-tauri/src/update.rs。 */
 export interface UpdateInfo {

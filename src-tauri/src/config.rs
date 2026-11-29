@@ -115,6 +115,28 @@ impl Default for SftpToolsConfig {
     }
 }
 
+/// 启动和窗口行为。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSection {
+    /// 关闭窗口时留在托盘（销毁界面以释放内存）
+    pub close_to_tray: bool,
+    /// 最小化方式 minimize/close：close 表示最小化时关闭主界面，程序留在托盘
+    pub minimize_action: String,
+    /// 启动时不显示主窗口
+    pub silent_start: bool,
+}
+
+impl Default for AppSection {
+    fn default() -> Self {
+        AppSection {
+            close_to_tray: true,
+            minimize_action: "minimize".into(),
+            silent_start: false,
+        }
+    }
+}
+
 /// config.yaml 的内容。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -123,10 +145,12 @@ pub struct AppConfig {
     pub ui: UiConfig,
     pub terminal: TerminalConfig,
     pub tools: ToolsConfig,
+    pub app: AppSection,
 }
 
 pub const LOG_LEVELS: [&str; 4] = ["debug", "info", "warn", "error"];
 pub const THEMES: [&str; 3] = ["system", "light", "dark"];
+pub const MINIMIZE_ACTIONS: [&str; 2] = ["minimize", "close"];
 /// 与前端 src/lib/terminalThemes.ts 对应。
 pub const COLOR_SCHEMES: [&str; 6] = [
     "auto",
@@ -178,6 +202,13 @@ impl AppConfig {
                 value = self.ui.language
             ));
         }
+        if !MINIMIZE_ACTIONS.contains(&self.app.minimize_action.as_str()) {
+            return Err(msg!(
+                "err.config.minimizeActionInvalid",
+                "最小化方式无效: {value}",
+                value = self.app.minimize_action
+            ));
+        }
         if !COLOR_SCHEMES.contains(&self.terminal.color_scheme.as_str()) {
             return Err(msg!(
                 "err.config.colorSchemeInvalid",
@@ -209,6 +240,9 @@ impl AppConfig {
         if !LANGUAGES.contains(&self.ui.language.as_str()) {
             self.ui.language = def.ui.language;
         }
+        if !MINIMIZE_ACTIONS.contains(&self.app.minimize_action.as_str()) {
+            self.app.minimize_action = def.app.minimize_action;
+        }
         if !COLOR_SCHEMES.contains(&self.terminal.color_scheme.as_str()) {
             self.terminal.color_scheme = def.terminal.color_scheme;
         }
@@ -235,6 +269,8 @@ impl AppConfig {
     /// 环境变量可以覆盖配置：把 yaml 路径里的 . 换成 _ 并大写，例如 SYSTEM_LOGLEVEL=debug。
     fn apply_env(&mut self) {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let flag =
+            |v: String| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
         if let Some(v) = var("SYSTEM_LOGLEVEL") {
             self.system.log_level = v.to_ascii_lowercase();
         }
@@ -243,6 +279,15 @@ impl AppConfig {
         }
         if let Some(v) = var("UI_LANGUAGE") {
             self.ui.language = v;
+        }
+        if let Some(v) = var("APP_CLOSETOTRAY") {
+            self.app.close_to_tray = flag(v);
+        }
+        if let Some(v) = var("APP_MINIMIZEACTION") {
+            self.app.minimize_action = v.to_ascii_lowercase();
+        }
+        if let Some(v) = var("APP_SILENTSTART") {
+            self.app.silent_start = flag(v);
         }
     }
 }
@@ -352,13 +397,27 @@ mod tests {
         assert!(!cfg.tools.sftp.sudo, "SFTP 默认不用 sudo");
         assert!(!cfg.tools.sftp.follow_terminal, "SFTP 默认不跟随终端目录");
         assert!(cfg.tools.sftp.auto_dir_size, "默认自动统计目录大小");
-        let cfg: AppConfig = serde_yaml::from_str("tools:\n    sftp:\n        sudo: true\n").unwrap();
+        let cfg: AppConfig =
+            serde_yaml::from_str("tools:\n    sftp:\n        sudo: true\n").unwrap();
         assert!(cfg.tools.sftp.auto_dir_size, "旧配置没有这一项时也默认开启");
-        assert!(!cfg.tools.sftp.edit_files, "旧配置没有 editFiles 时不能编辑");
+        assert!(
+            !cfg.tools.sftp.edit_files,
+            "旧配置没有 editFiles 时不能编辑"
+        );
+        assert!(cfg.app.close_to_tray, "关闭窗口默认留在托盘");
+        assert_eq!(cfg.app.minimize_action, "minimize");
+        assert!(!cfg.app.silent_start);
+
+        let cfg: AppConfig = serde_yaml::from_str(
+            "app:\n    silentStart: true\n    closeToTray: false\n    minimizeAction: close\n",
+        )
+        .unwrap();
+        assert!(cfg.app.silent_start);
+        assert!(!cfg.app.close_to_tray);
+        assert_eq!(cfg.app.minimize_action, "close");
 
         let cfg: AppConfig =
-            serde_yaml::from_str("tools:\n    enhance:\n        clickMovesCursor: true\n")
-                .unwrap();
+            serde_yaml::from_str("tools:\n    enhance:\n        clickMovesCursor: true\n").unwrap();
         assert!(cfg.tools.enhance.click_moves_cursor);
 
         // 旧版本写入的 app.autoCheckUpdate 不影响读取。
@@ -380,7 +439,7 @@ mod tests {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         // 旧版本写入的 editor 段会被忽略。
-        let yaml = "ui:\n    theme: neon\nterminal:\n    fontSize: 99\n    colorScheme: neon\n    cursorStyle: bar\n    scrollback: 500\neditor:\n    maxRows: 0\n";
+        let yaml = "ui:\n    theme: neon\nterminal:\n    fontSize: 99\n    colorScheme: neon\n    cursorStyle: bar\n    scrollback: 500\neditor:\n    maxRows: 0\napp:\n    minimizeAction: drop\n";
         std::fs::write(config_file(&dir), yaml).unwrap();
         let cfg = load(&dir).unwrap();
         assert_eq!(cfg.ui.theme, "system");
@@ -393,6 +452,10 @@ mod tests {
             ("auto", "bar")
         );
         assert_eq!(cfg.terminal.scrollback, 500, "有效值保持不变");
+        assert_eq!(
+            cfg.app.minimize_action, "minimize",
+            "无效的最小化方式恢复默认"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -400,6 +463,12 @@ mod tests {
     fn validate_rejects_out_of_range() {
         let mut cfg = AppConfig::default();
         assert!(cfg.validate().is_ok());
+        cfg.app.minimize_action = "drop".into();
+        assert_eq!(
+            cfg.validate().unwrap_err().i18n,
+            "err.config.minimizeActionInvalid"
+        );
+        cfg.app.minimize_action = "minimize".into();
         cfg.terminal.scrollback = 0;
         let err = cfg.validate().unwrap_err();
         assert_eq!(err.i18n, "err.config.outOfRange");
@@ -435,7 +504,10 @@ mod tests {
             std::fs::read_to_string(legacy.join("connections.json")).unwrap(),
             "old"
         );
-        assert_eq!(std::fs::read_to_string(dir.join("config.yaml")).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.yaml")).unwrap(),
+            "new"
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -448,7 +520,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(legacy.join("config.yaml"), "old").unwrap();
         adopt_legacy_data_dir(&legacy, &dir);
-        assert_eq!(std::fs::read_to_string(dir.join("config.yaml")).unwrap(), "old");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.yaml")).unwrap(),
+            "old"
+        );
         assert!(!legacy.exists());
         let _ = std::fs::remove_dir_all(base);
     }

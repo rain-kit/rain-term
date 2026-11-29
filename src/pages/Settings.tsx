@@ -6,7 +6,7 @@ import UpdateRouteMenu from "../components/UpdateRouteMenu";
 import { Button, Card, cx, Segmented, Select, SwitchRow } from "../components/ui";
 import { useI18n, type Language } from "../lib/i18n";
 import { useSettings, useToast, useUpdate } from "../lib/store";
-import type { ColorScheme, CursorStyle, SettingsInput, TerminalSettings, ThemeMode, ToolsSettings } from "../lib/types";
+import type { ColorScheme, CursorStyle, MinimizeAction, SettingsInput, TerminalSettings, ThemeMode, ToolsSettings } from "../lib/types";
 
 const FONT_SIZES = Array.from({ length: 25 }, (_, i) => i + 8);
 const SCROLLBACKS = [1000, 5000, 10000, 20000, 50000, 100000];
@@ -46,7 +46,7 @@ function Row({ title, desc, children }: { title: string; desc?: ReactNode; child
 
 export default function Settings({ onBack }: { onBack: () => void }) {
   const { t } = useI18n();
-  const { settings: s, save } = useSettings();
+  const { settings: s, save, setAutoLaunch } = useSettings();
   const toast = useToast();
   const { info: updateInfo, checking, check, setDialogOpen } = useUpdate();
   const [section, setSection] = useState<Section>(lastSection);
@@ -96,6 +96,38 @@ export default function Settings({ onBack }: { onBack: () => void }) {
               { value: "zh-CN", label: "简体中文" },
               { value: "zh-TW", label: "繁體中文" },
               { value: "en", label: "English" },
+            ]}
+          />
+        </Row>
+      </Group>
+
+      <Group title={t("settings.startup")}>
+        <SwitchRow
+          title={t("settings.autoLaunch")}
+          desc={t("settings.autoLaunchDesc")}
+          checked={s.autoLaunch}
+          onChange={(v) => setAutoLaunch(v).catch(toast.error)}
+        />
+        <SwitchRow
+          title={t("settings.silentStart")}
+          desc={t("settings.silentStartDesc")}
+          checked={s.silentStart}
+          onChange={(silentStart) => update({ silentStart })}
+        />
+        <SwitchRow
+          title={t("settings.closeToTray")}
+          desc={t("settings.closeToTrayDesc")}
+          checked={s.closeToTray}
+          onChange={(closeToTray) => update({ closeToTray })}
+        />
+        <Row title={t("settings.minimizeAction")} desc={t("settings.minimizeActionDesc")}>
+          <Select<MinimizeAction>
+            className="w-32"
+            value={s.minimizeAction}
+            onChange={(minimizeAction) => update({ minimizeAction })}
+            options={[
+              { value: "minimize", label: t("settings.minimizeAction.minimize") },
+              { value: "close", label: t("settings.minimizeAction.close") },
             ]}
           />
         </Row>
