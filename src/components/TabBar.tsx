@@ -102,59 +102,115 @@ export default function TabBar({
     };
   }, []);
 
+  // 切换到新标签或标签较多溢出时，把当前标签滚进可视区域。
+  useEffect(() => {
+    if (!active || !bar.current) return;
+    bar.current.querySelector<HTMLElement>(`[data-tab="${CSS.escape(active)}"]`)?.scrollIntoView({
+      block: "nearest",
+      inline: "nearest",
+    });
+  }, [active]);
+
   const byKey = new Map(tabs.map((x) => [x.key, x]));
   const shown = drag ? drag.order.map((k) => byKey.get(k)).filter((x) => x !== undefined) : tabs;
 
   return (
-    <div className="flex h-9 shrink-0 border-b border-line bg-surface/60">
-      <div ref={bar} className={cx("flex min-w-0 flex-1 items-end gap-0.5 overflow-x-auto px-1.5", drag && "cursor-grabbing")}>
-        {shown.map((tab) => (
-          <div
-            key={tab.key}
-            data-tab={tab.key}
-            title={tab.status ? `${tab.title} · ${t(`terminal.status.${tab.status}` as const)}` : tab.title}
-            onPointerDown={(e) => {
-              if (e.button === 0) pointer.current = { key: tab.key, x: e.clientX, order: null };
-            }}
-            onMouseDown={(e) => {
-              if (e.button === 1) {
+    <div className="flex h-9 shrink-0 bg-subtle/85 shadow-[inset_0_-1px_0_0_var(--color-line)] dark:bg-canvas">
+      <div
+        ref={bar}
+        onWheel={(e) => {
+          if (e.deltaY && !e.deltaX && bar.current) bar.current.scrollLeft += e.deltaY;
+        }}
+        className={cx(
+          "flex min-w-0 flex-1 items-end gap-0.5 overflow-x-auto px-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+          drag && "cursor-grabbing",
+        )}
+      >
+        {shown.map((tab, i) => {
+          const isActive = tab.key === active;
+          const nextInactive = i < shown.length - 1 && shown[i + 1].key !== active;
+          const tone = tab.danger ? "danger" : tab.incognito ? "incognito" : "normal";
+          return (
+            <div
+              key={tab.key}
+              data-tab={tab.key}
+              title={tab.status ? `${tab.title} · ${t(`terminal.status.${tab.status}` as const)}` : tab.title}
+              onPointerDown={(e) => {
+                if (e.button === 0) pointer.current = { key: tab.key, x: e.clientX, order: null };
+              }}
+              onMouseDown={(e) => {
+                if (e.button === 1) {
+                  e.preventDefault();
+                  onClose(tab.key);
+                } else if (e.button === 0) onSelect(tab.key);
+              }}
+              onContextMenu={(e) => {
                 e.preventDefault();
-                onClose(tab.key);
-              } else if (e.button === 0) onSelect(tab.key);
-            }}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              onSelect(tab.key);
-              setCtx({ at: { x: e.clientX, y: e.clientY }, key: tab.key });
-            }}
-            className={cx(
-              "group relative flex h-8 max-w-52 min-w-28 shrink-0 cursor-default items-center gap-1.5 rounded-t-lg border border-b-0 pr-1 pl-2.5 text-[13px] select-none",
-              tab.key === active ? "border-line bg-canvas text-ink" : "border-transparent text-muted hover:bg-subtle hover:text-ink",
-              tab.incognito && !tab.danger && "bg-indigo-500/8 !text-indigo-600 dark:bg-indigo-500/15 dark:!text-indigo-400",
-              tab.danger && "bg-red-500/8 !text-red-600 dark:bg-red-500/15 dark:!text-red-400",
-            )}
-          >
-            {tab.incognito && !tab.danger && <span className="absolute inset-x-0 top-0 h-0.5 rounded-t-lg bg-indigo-500" />}
-            {tab.danger && <span className="absolute inset-x-0 top-0 h-0.5 rounded-t-lg bg-red-500" />}
-            {tab.status && <span className={cx("size-1.5 shrink-0 rounded-full", dot[tab.status])} />}
-            {tab.incognito && <VenetianMask size={13} className="shrink-0 text-indigo-500 dark:text-indigo-400" />}
-            {tab.icon}
-            <span className="min-w-0 flex-1 truncate">{tab.title}</span>
-            <button
-              aria-label={t("terminal.closeTab")}
-              title={t("terminal.closeTab")}
-              onPointerDown={(e) => e.stopPropagation()}
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={() => onClose(tab.key)}
+                onSelect(tab.key);
+                setCtx({ at: { x: e.clientX, y: e.clientY }, key: tab.key });
+              }}
               className={cx(
-                "flex size-5 shrink-0 items-center justify-center rounded text-muted hover:bg-subtle hover:text-ink",
-                tab.key !== active && "opacity-0 group-hover:opacity-100",
+                "group relative flex max-w-52 min-w-28 shrink-0 cursor-default items-center gap-1.5 rounded-t-lg pr-1 pl-2.5 text-[13px] select-none",
+                isActive
+                  ? cx(
+                      "z-10 h-8 overflow-hidden border-x bg-surface bg-linear-to-b to-transparent font-semibold shadow-[0_1px_4px_rgba(0,0,0,0.08)] dark:bg-subtle dark:shadow-[0_1px_6px_rgba(0,0,0,0.45)]",
+                      tone === "danger"
+                        ? "border-red-500/35 from-red-500/15 via-red-500/4 text-red-600 dark:border-red-400/40 dark:from-red-500/24 dark:via-red-500/7 dark:text-red-400"
+                        : tone === "incognito"
+                          ? "border-indigo-500/35 from-indigo-500/15 via-indigo-500/4 text-indigo-600 dark:border-indigo-400/40 dark:from-indigo-500/24 dark:via-indigo-500/7 dark:text-indigo-300"
+                          : "border-line from-accent/12 via-accent/3 text-ink dark:border-zinc-700 dark:from-accent/22 dark:via-accent/6",
+                    )
+                  : cx(
+                      "mb-px h-7",
+                      tone === "danger"
+                        ? "bg-red-500/6 text-red-600/75 hover:bg-red-500/12 hover:text-red-600 dark:bg-red-500/10 dark:text-red-400/75 dark:hover:bg-red-500/16 dark:hover:text-red-300"
+                        : tone === "incognito"
+                          ? "bg-indigo-500/6 text-indigo-600/75 hover:bg-indigo-500/12 hover:text-indigo-600 dark:bg-indigo-500/10 dark:text-indigo-400/75 dark:hover:bg-indigo-500/16 dark:hover:text-indigo-300"
+                          : "text-muted hover:bg-surface/75 hover:text-ink dark:hover:bg-surface",
+                      nextInactive &&
+                        "after:pointer-events-none after:absolute after:top-1.5 after:-right-[1.5px] after:bottom-1.5 after:w-px after:bg-line hover:after:opacity-0 [&:has(+_:hover)]:after:opacity-0",
+                    ),
               )}
             >
-              <X size={13} />
-            </button>
-          </div>
-        ))}
+              {isActive && (
+                <span
+                  className={cx(
+                    "pointer-events-none absolute inset-x-0 top-0 h-[3px]",
+                    tone === "danger" ? "bg-red-500" : tone === "incognito" ? "bg-indigo-500 dark:bg-indigo-400" : "bg-accent",
+                  )}
+                />
+              )}
+              {tab.status && (
+                <span className={cx("size-1.5 shrink-0 rounded-full", dot[tab.status], !isActive && "opacity-60 group-hover:opacity-100")} />
+              )}
+              {tab.incognito && (
+                <VenetianMask
+                  size={13}
+                  className={cx("shrink-0 text-indigo-500 dark:text-indigo-400", !isActive && "opacity-70 group-hover:opacity-100")}
+                />
+              )}
+              {tab.icon && (
+                <span className={cx("flex shrink-0", isActive && tone === "normal" && "text-accent", !isActive && "opacity-65 group-hover:opacity-100")}>
+                  {tab.icon}
+                </span>
+              )}
+              <span className="min-w-0 flex-1 truncate">{tab.title}</span>
+              <button
+                aria-label={t("terminal.closeTab")}
+                title={t("terminal.closeTab")}
+                onPointerDown={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={() => onClose(tab.key)}
+                className={cx(
+                  "flex size-5 shrink-0 items-center justify-center rounded text-muted hover:bg-black/8 hover:text-ink dark:hover:bg-white/10",
+                  !isActive && "opacity-0 group-hover:opacity-100",
+                )}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          );
+        })}
       </div>
       {actions && <div className="flex shrink-0 items-center gap-0.5 px-1.5">{actions}</div>}
       <ContextMenu at={ctx?.at ?? null} items={ctx ? menu(ctx.key) : []} onClose={() => setCtx(null)} />

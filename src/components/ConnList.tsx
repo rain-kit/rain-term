@@ -16,6 +16,9 @@ import { Button, Confirm, ContextMenu, cx, Dialog, Field, IconButton, IncognitoB
 interface Props {
   title: string;
   emptyDesc: string;
+  /** 当前激活标签的 key 与所属连接 ID，切换标签时同步左侧选中项。 */
+  activeKey?: string | null;
+  activeConnId?: string;
   onOpen: (c: ConnView) => void;
 }
 
@@ -53,12 +56,19 @@ function useCollapsed(key: string) {
 const WIDTH: SizeSpec = { key: "connList.width", initial: 0.25, min: 0.05, max: 0.6 };
 
 /** 左侧的连接列表：按分组显示，搜索，拖动排序，右键菜单。 */
-export default function ConnList({ title, emptyDesc, onOpen }: Props) {
+export default function ConnList({ title, emptyDesc, activeKey, activeConnId, onOpen }: Props) {
   const { t, tx } = useI18n();
   const toast = useToast();
   const { conns, loaded, reorder, move } = useConns();
+  const listRef = useRef<HTMLDivElement>(null);
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelected(activeConnId ?? null);
+    if (!activeConnId) return;
+    listRef.current?.querySelector<HTMLElement>(`[data-conn="${CSS.escape(activeConnId)}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [activeKey, activeConnId]);
   const [editor, setEditor] = useState<{ open: boolean; conn: ConnView | null; group?: string }>({ open: false, conn: null });
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; conn: ConnView } | null>(null);
   const [deleting, setDeleting] = useState<ConnView | null>(null);
@@ -373,7 +383,7 @@ export default function ConnList({ title, emptyDesc, onOpen }: Props) {
         />
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+      <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {loaded && conns.length === 0 && storedGroups.length === 0 ? (
           <div className="flex flex-col items-center px-3 pt-10 text-center">
             <div className="text-[13px] font-medium">{t("conn.empty")}</div>

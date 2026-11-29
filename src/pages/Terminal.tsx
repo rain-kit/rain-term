@@ -274,6 +274,8 @@ export default function Terminal({
           <ConnList
             title={t("terminal.connections")}
             emptyDesc={t("conn.emptyDesc.terminal")}
+            activeKey={active}
+            activeConnId={current?.connId}
             onOpen={(c) => open(c, defaultTab(c))}
           />
         }
@@ -290,7 +292,7 @@ export default function Terminal({
                 status: x.status,
                 danger: production.has(x.connId),
                 incognito: incognito.has(x.connId),
-                icon: x.kind === "term" ? undefined : <TabIcon kind={x.kind} size={13} className="shrink-0 text-muted" />,
+                icon: x.kind === "term" ? undefined : <TabIcon kind={x.kind} size={13} className="shrink-0" />,
               }))}
               active={active}
               onSelect={setActive}
