@@ -21,7 +21,7 @@ enum Opened {
 
 pub struct FakeFs {
     pub root: PathBuf,
-    /// 每个读写请求额外等待的毫秒数，用来把传输拖慢到能中途取消。
+    /// 每个读写和读目录请求额外等待的毫秒数，用来把传输和遍历拖慢到能中途取消。
     pub delay_ms: Arc<AtomicU64>,
     handles: HashMap<String, Opened>,
     next: u64,
@@ -227,6 +227,7 @@ impl russh_sftp::server::Handler for FakeFs {
 
     /// 和 OpenSSH 一样每次最多返回 100 项，大目录要读多次。
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
+        self.slow().await;
         let Some(Opened::Dir(files)) = self.handles.get_mut(&handle) else {
             return Err(StatusCode::Failure);
         };

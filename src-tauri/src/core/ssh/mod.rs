@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod du;
 pub mod jump;
 pub mod keyfile;
 pub mod known_hosts;

@@ -34,7 +34,7 @@ pub struct TestServer {
     pub sftp_root: PathBuf,
     /// 为 true 时拒绝 sftp 子系统请求。
     pub sftp_off: Arc<AtomicBool>,
-    /// SFTP 每个读写请求额外等待的毫秒数。
+    /// SFTP 每个读写和读目录请求额外等待的毫秒数。
     pub sftp_delay_ms: Arc<AtomicU64>,
 }
 

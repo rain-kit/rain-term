@@ -5,7 +5,10 @@ use tauri_plugin_dialog::DialogExt;
 use crate::app::AppState;
 use crate::error::ApiResult;
 use crate::i18n::pick;
-use crate::service::sftp::{Listing, OpenOptions, Opened, Preview, SftpEvent, SftpSink, Transfer};
+use crate::service::sftp::{
+    AutoSizeEnd, DirSize, Listing, OpenOptions, Opened, Preview, SftpEvent, SftpSink, SizedDir,
+    Transfer,
+};
 
 type S<'a> = State<'a, AppState>;
 
@@ -49,6 +52,39 @@ pub async fn sftp_remove(s: S<'_>, id: String, paths: Vec<String>) -> ApiResult<
 #[tauri::command]
 pub async fn sftp_preview(s: S<'_>, id: String, path: String) -> ApiResult<Preview> {
     s.sftp.preview(&id, &path).await
+}
+
+/// 计算目录大小；被取消时返回 null。
+#[tauri::command]
+pub async fn sftp_dir_size(s: S<'_>, id: String, path: String) -> ApiResult<Option<DirSize>> {
+    s.sftp.dir_size(&id, &path).await
+}
+
+/// 取消面板上正在进行的目录大小计算，包括自动统计。
+#[tauri::command]
+pub async fn sftp_cancel_dir_size(s: S<'_>, id: String) -> ApiResult<()> {
+    s.sftp.cancel_dir_size(&id)
+}
+
+/// 服务器能否用 du 自动统计子目录大小。
+#[tauri::command]
+pub async fn sftp_du_supported(s: S<'_>, id: String) -> ApiResult<bool> {
+    s.sftp.du_supported(&id).await
+}
+
+/// 用 du 统计目录下各子目录的大小，每统计完一个推到 on_size。
+#[tauri::command]
+pub async fn sftp_auto_sizes(
+    s: S<'_>,
+    id: String,
+    path: String,
+    on_size: Channel<SizedDir>,
+) -> ApiResult<AutoSizeEnd> {
+    s.sftp
+        .auto_sizes(&id, &path, |d| {
+            let _ = on_size.send(d);
+        })
+        .await
 }
 
 #[tauri::command]

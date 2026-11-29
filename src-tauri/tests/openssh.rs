@@ -20,7 +20,7 @@ use rain_term::service::conn::ConnService;
 use rain_term::service::hostkey::HostKeyService;
 use rain_term::service::pool::ClientPool;
 use rain_term::service::session::{SessionEvent, SessionService};
-use rain_term::service::sftp::{FileKind, OpenOptions, SftpEvent, SftpService};
+use rain_term::service::sftp::{AutoSizeEnd, FileKind, OpenOptions, SftpEvent, SftpService};
 use rain_term::store::ConnStore;
 use russh::keys::ssh_key::LineEnding;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -525,7 +525,7 @@ async fn jump_host(c: &Containers) {
 }
 
 async fn sftp_transfer(c: &Containers) {
-    c.sh("target", "rm -rf ~/up ~/etc-link ~/host-link && ln -s /etc ~/etc-link && ln -s /etc/hostname ~/host-link");
+    c.sh("target", "rm -rf ~/up ~/etc-link ~/host-link ~/'空 格' && ln -s /etc ~/etc-link && ln -s /etc/hostname ~/host-link && mkdir -p ~/'空 格'/x && printf abc > ~/'空 格'/x/f");
     let f = fixture();
     let id = f.add("目标", ssh("127.0.0.1", c.target));
     let mut p = f.panel(&id).await;
@@ -583,6 +583,35 @@ async fn sftp_transfer(c: &Containers) {
         c.sh("target", "cat ~/up/'中文 名称.txt'"),
         "你好",
         "中文和空格文件名"
+    );
+
+    assert!(f.sftp.du_supported(&p.id).await.unwrap(), "容器里有 GNU du");
+    let sized = Mutex::new(std::collections::HashMap::new());
+    let end = f
+        .sftp
+        .auto_sizes(&p.id, HOME, |d| {
+            sized.lock().unwrap().insert(d.path, d.size);
+        })
+        .await
+        .unwrap();
+    assert_eq!(end, AutoSizeEnd::Done);
+    let sized = sized.into_inner().unwrap();
+    let up = sized[&format!("{HOME}/up")];
+    let walked = f
+        .sftp
+        .dir_size(&p.id, &format!("{HOME}/up"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(walked.bytes, 8 * 1024 * 1024 + 123 + 6 + 3);
+    assert!(
+        up.bytes >= walked.bytes && up.files.is_none() && !up.partial,
+        "du 的结果还包含目录本身的大小: {up:?}"
+    );
+    assert!(sized[&format!("{HOME}/空 格")].bytes >= 3, "中文和空格目录名");
+    assert!(
+        !sized.contains_key(&format!("{HOME}/etc-link")),
+        "不跟随符号链接"
     );
 
     let dl = f.dir.join("down");

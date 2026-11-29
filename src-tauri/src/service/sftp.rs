@@ -14,7 +14,8 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, FileType};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{OnceCell, mpsc};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -22,6 +23,7 @@ use tracing::{info, warn};
 use super::conn::ConnService;
 use super::pool::{Client, ClientPool};
 use crate::core::ssh::SshClient;
+use crate::core::ssh::du::DuEnd;
 use crate::core::ssh::sftp::{SudoError, describe, is_not_found};
 use crate::error::{self, ApiError, ApiResult};
 use crate::i18n::Msg;
@@ -35,6 +37,8 @@ pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 预览最多读取文件开头的这么多字节。
 pub const PREVIEW_LIMIT: usize = 1024 * 1024;
+/// 计算目录大小时同时读取的目录数。
+const SIZE_CONCURRENCY: usize = 16;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -86,6 +90,39 @@ pub struct Preview {
     pub size: u64,
     /// 文件超过 PREVIEW_LIMIT，text 只是开头部分。
     pub truncated: bool,
+}
+
+/// 目录的总大小。符号链接不跟随，不计入。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirSize {
+    /// 其中全部文件的大小之和。
+    pub bytes: u64,
+    /// 文件数；用 du 统计时不知道。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+    /// 有子目录读取失败（通常是没有权限），实际大小可能更大。
+    pub partial: bool,
+}
+
+/// 自动统计出的一个子目录的大小。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SizedDir {
+    pub path: String,
+    pub size: DirSize,
+}
+
+/// 自动统计子目录大小的结束原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoSizeEnd {
+    Done,
+    /// 超时，没统计完的子目录没有结果。
+    TimedOut,
+    Cancelled,
+    /// 服务器上没有可用的 GNU du，或者用 sudo 打开时 sudo 需要密码。
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -192,10 +229,16 @@ struct Panel {
     conn_name: String,
     client: Arc<Client>,
     sftp: Arc<SftpSession>,
+    /// 是否用 sudo 以 root 身份打开；用 du 统计时也要用 sudo。
+    sudo: bool,
+    /// 服务器能否用 du 统计，第一次用到时检查。
+    du: OnceCell<bool>,
     sink: Arc<Sink>,
     jobs: mpsc::UnboundedSender<Job>,
     /// 排队中和执行中的任务。
     tasks: Mutex<HashMap<String, CancellationToken>>,
+    /// 取消正在进行的目录大小计算，取消或面板关闭时取消，取消后换成新的。
+    sizing: Mutex<CancellationToken>,
     closed: CancellationToken,
 }
 
@@ -264,12 +307,15 @@ impl SftpService {
             conn_name: conn.name.clone(),
             client,
             sftp,
+            sudo,
+            du: OnceCell::new(),
             sink: Arc::new(Sink {
                 f: sink,
                 finished: AtomicBool::new(false),
             }),
             jobs,
             tasks: Mutex::default(),
+            sizing: Mutex::default(),
             closed: CancellationToken::new(),
         });
         self.panels
@@ -308,6 +354,7 @@ impl SftpService {
     fn take(&self, id: &str) -> Option<Arc<Panel>> {
         let p = self.panels.lock().unwrap().remove(id)?;
         p.closed.cancel();
+        p.sizing.lock().unwrap().cancel();
         for t in p.tasks.lock().unwrap().values() {
             t.cancel();
         }
@@ -429,6 +476,70 @@ impl SftpService {
             size,
             truncated,
         })
+    }
+
+    /// 计算目录大小；被 cancel_dir_size 取消或面板关闭时返回 None。
+    pub async fn dir_size(&self, id: &str, path: &str) -> ApiResult<Option<DirSize>> {
+        let p = self.panel(id)?;
+        let cancel = p.sizing.lock().unwrap().clone();
+        tokio::select! {
+            r = dir_size(p.sftp.clone(), path) => r.map(Some).map_err(|m| error::SFTP_FAILED.msg(m)),
+            _ = cancel.cancelled() => Ok(None),
+        }
+    }
+
+    /// 服务器能否用 du 自动统计子目录大小；每个面板只检查一次。
+    pub async fn du_supported(&self, id: &str) -> ApiResult<bool> {
+        let p = self.panel(id)?;
+        Ok(*p
+            .du
+            .get_or_init(|| async {
+                let ok = p.client.ssh.du_supported(p.sudo).await;
+                info!(conn = %p.conn_name, sudo = p.sudo, ok, "检查能否用 du 统计目录大小");
+                ok
+            })
+            .await)
+    }
+
+    /// 用 du 统计 dir 下各子目录的大小，每统计完一个交给 sink。被 cancel_dir_size 取消或面板关闭时停止。
+    pub async fn auto_sizes(
+        &self,
+        id: &str,
+        dir: &str,
+        sink: impl Fn(SizedDir),
+    ) -> ApiResult<AutoSizeEnd> {
+        if !self.du_supported(id).await? {
+            return Ok(AutoSizeEnd::Unsupported);
+        }
+        let p = self.panel(id)?;
+        let cancel = p.sizing.lock().unwrap().clone();
+        let end = p
+            .client
+            .ssh
+            .du_children(dir, p.sudo, &cancel, |e| {
+                sink(SizedDir {
+                    path: join_remote(dir, &e.name),
+                    size: DirSize {
+                        bytes: e.bytes,
+                        files: None,
+                        partial: e.partial,
+                    },
+                })
+            })
+            .await
+            .map_err(|e| error::SFTP_FAILED.msg(on_path(dir, e.msg())))?;
+        Ok(match end {
+            DuEnd::Done => AutoSizeEnd::Done,
+            DuEnd::TimedOut => AutoSizeEnd::TimedOut,
+            DuEnd::Cancelled => AutoSizeEnd::Cancelled,
+        })
+    }
+
+    /// 取消这个面板上正在进行的全部目录大小计算，包括自动统计。
+    pub fn cancel_dir_size(&self, id: &str) -> ApiResult<()> {
+        let p = self.panel(id)?;
+        std::mem::take(&mut *p.sizing.lock().unwrap()).cancel();
+        Ok(())
     }
 
     /// 把本地文件或目录上传到远程目录 remote_dir，同名文件会被覆盖。
@@ -891,6 +1002,46 @@ fn remote_size<'a>(sftp: &'a SftpSession, path: &'a str) -> Fut<'a, Result<u64, 
         }
         Ok(total)
     })
+}
+
+/// 并发读取各级子目录并累加文件大小。顶层目录读不了时报错，子目录读不了时记为不完整。
+async fn dir_size(sftp: Arc<SftpSession>, root: &str) -> Result<DirSize, Msg> {
+    let mut size = DirSize::default();
+    let mut files = 0;
+    let mut pending = vec![root.to_string()];
+    let mut reading = JoinSet::new();
+    loop {
+        while reading.len() < SIZE_CONCURRENCY
+            && let Some(dir) = pending.pop()
+        {
+            let sftp = sftp.clone();
+            reading.spawn(async move {
+                let r = sftp.read_dir(dir.as_str()).await;
+                (dir, r)
+            });
+        }
+        let Some(joined) = reading.join_next().await else {
+            break;
+        };
+        match joined {
+            Ok((_, Ok(entries))) => {
+                for e in entries {
+                    match e.file_type() {
+                        FileType::Dir => pending.push(e.path()),
+                        FileType::File => {
+                            size.bytes += e.metadata().len();
+                            files += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok((dir, Err(e))) if dir == root => return Err(remote_err(root, &e)),
+            _ => size.partial = true,
+        }
+    }
+    size.files = Some(files);
+    Ok(size)
 }
 
 /// 远程目录不存在时新建；已存在同名文件时报错。

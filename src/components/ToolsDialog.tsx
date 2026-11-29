@@ -36,6 +36,12 @@ export default function ToolsDialog({ open, onClose }: { open: boolean; onClose:
             checked={tools.sftp.followTerminal}
             onChange={(followTerminal) => setGroup("sftp", { followTerminal })}
           />
+          <SwitchRow
+            title={t("tools.sftpAutoSize")}
+            desc={t("tools.sftpAutoSizeDesc")}
+            checked={tools.sftp.autoDirSize}
+            onChange={(autoDirSize) => setGroup("sftp", { autoDirSize })}
+          />
         </>
       ),
     },

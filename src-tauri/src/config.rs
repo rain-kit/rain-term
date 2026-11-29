@@ -91,13 +91,25 @@ pub struct EnhanceConfig {
 }
 
 /// “SFTP”分组。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SftpToolsConfig {
     /// 连接没有单独设置时，SFTP 是否用 sudo 以 root 身份打开
     pub sudo: bool,
     /// SFTP 跟随终端目录：打开终端时注入报告当前目录的命令
     pub follow_terminal: bool,
+    /// 服务器有 GNU du 时，进入目录自动统计子目录大小；默认开启
+    pub auto_dir_size: bool,
+}
+
+impl Default for SftpToolsConfig {
+    fn default() -> Self {
+        SftpToolsConfig {
+            sudo: false,
+            follow_terminal: false,
+            auto_dir_size: true,
+        }
+    }
 }
 
 /// config.yaml 的内容。
@@ -336,6 +348,9 @@ mod tests {
         assert!(!cfg.tools.enhance.click_moves_cursor, "增强功能默认关闭");
         assert!(!cfg.tools.sftp.sudo, "SFTP 默认不用 sudo");
         assert!(!cfg.tools.sftp.follow_terminal, "SFTP 默认不跟随终端目录");
+        assert!(cfg.tools.sftp.auto_dir_size, "默认自动统计目录大小");
+        let cfg: AppConfig = serde_yaml::from_str("tools:\n    sftp:\n        sudo: true\n").unwrap();
+        assert!(cfg.tools.sftp.auto_dir_size, "旧配置没有这一项时也默认开启");
 
         let cfg: AppConfig =
             serde_yaml::from_str("tools:\n    enhance:\n        clickMovesCursor: true\n")

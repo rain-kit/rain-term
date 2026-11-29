@@ -3,7 +3,9 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { tm } from "./i18n";
 import type {
   AccountView,
+  AutoSizeEnd,
   ConnView,
+  DirSize,
   ExportResult,
   FilePreview,
   HostKeyPrompt,
@@ -23,6 +25,7 @@ import type {
   SftpEvent,
   SftpOpened,
   SftpOpenOptions,
+  SizedDir,
   SshKey,
   TestResult,
   Transfer,
@@ -148,6 +151,18 @@ export const sftpApi = {
   remove: (id: string, paths: string[]) => invoke<void>("sftp_remove", { id, paths }),
   /** 读取文本文件的开头部分，二进制文件报错。 */
   preview: (id: string, path: string) => invoke<FilePreview>("sftp_preview", { id, path }),
+  /** 递归计算目录大小；被 cancelDirSize 取消时返回 null。 */
+  dirSize: (id: string, path: string) => invoke<DirSize | null>("sftp_dir_size", { id, path }),
+  /** 取消这个面板上正在进行的目录大小计算，包括自动统计。 */
+  cancelDirSize: (id: string) => invoke<void>("sftp_cancel_dir_size", { id }),
+  /** 服务器能否用 du 自动统计子目录大小；每个面板只检查一次。 */
+  duSupported: (id: string) => invoke<boolean>("sftp_du_supported", { id }),
+  /** 用 du 统计 path 下各子目录的大小，每统计完一个从 onSize 推出；被 cancelDirSize 取消时返回 cancelled。 */
+  autoSizes: (id: string, path: string, onSize: (d: SizedDir) => void) => {
+    const ch = new Channel<SizedDir>();
+    ch.onmessage = onSize;
+    return invoke<AutoSizeEnd>("sftp_auto_sizes", { id, path, onSize: ch });
+  },
   /** 加入传输队列，同名文件会被覆盖。 */
   upload: (id: string, localPaths: string[], remoteDir: string) => invoke<Transfer[]>("sftp_upload", { id, localPaths, remoteDir }),
   download: (id: string, remotePaths: string[], localDir: string) =>

@@ -34,6 +34,8 @@ export interface ToolsSettings {
     sudo: boolean;
     /** SFTP 跟随终端目录；开启时打开终端会注入报告当前目录的命令。 */
     followTerminal: boolean;
+    /** 服务器有 GNU du 时，进入目录自动统计子目录大小。 */
+    autoDirSize: boolean;
   };
 }
 
@@ -265,6 +267,24 @@ export interface FilePreview {
   /** 文件太大，text 只是开头部分。 */
   truncated: boolean;
 }
+
+/** 目录的总大小，符号链接不计入。 */
+export interface DirSize {
+  bytes: number;
+  /** 文件数；用 du 统计时没有。 */
+  files?: number;
+  /** 有子目录没有权限读取，实际可能更大。 */
+  partial: boolean;
+}
+
+/** 自动统计出的一个子目录的大小。 */
+export interface SizedDir {
+  path: string;
+  size: DirSize;
+}
+
+/** 自动统计的结束原因；unsupported 表示服务器不能用 du 统计。 */
+export type AutoSizeEnd = "done" | "timedOut" | "cancelled" | "unsupported";
 
 export interface SftpOpened {
   id: string;

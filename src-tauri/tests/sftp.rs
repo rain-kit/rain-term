@@ -17,7 +17,7 @@ use rain_term::service::hostkey::HostKeyService;
 use rain_term::service::pool::ClientPool;
 use rain_term::service::session::{SessionEvent, SessionService};
 use rain_term::service::sftp::{
-    Direction, FileKind, OpenOptions, PREVIEW_LIMIT, SftpEvent, SftpService, Transfer,
+    AutoSizeEnd, Direction, FileKind, OpenOptions, PREVIEW_LIMIT, SftpEvent, SftpService, Transfer,
 };
 use rain_term::store::ConnStore;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -314,6 +314,61 @@ async fn preview_text_files() {
         assert_eq!(err.code, error::SFTP_FAILED.0);
         assert!(err.msg.text().contains(want), "{path}: {}", err.msg.text());
     }
+}
+
+#[tokio::test]
+async fn dir_size_sums_tree() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    write(&srv.remote_file(&format!("{HOME}/proj/a.bin")), &[0; 1000]);
+    write(&srv.remote_file(&format!("{HOME}/proj/empty")), b"");
+    for i in 0..40 {
+        write(
+            &srv.remote_file(&format!("{HOME}/proj/d{i}/sub/f.txt")),
+            &[1; 10],
+        );
+    }
+    let p = f.open(&id).await;
+
+    let s = f.sftp.dir_size(&p.id, "/home/tester/proj").await.unwrap().unwrap();
+    assert_eq!((s.bytes, s.files, s.partial), (1000 + 40 * 10, Some(42), false));
+
+    let err = f.sftp.dir_size(&p.id, "/home/tester/nope").await.unwrap_err();
+    assert_eq!(err.code, error::SFTP_FAILED.0);
+    assert!(err.msg.text().contains("文件或目录不存在"), "{}", err.msg.text());
+
+    srv.sftp_delay_ms.store(50, Ordering::SeqCst);
+    let sizing = tokio::spawn({
+        let (sftp, pid) = (f.sftp.clone(), p.id.clone());
+        async move { sftp.dir_size(&pid, "/home/tester/proj").await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.sftp.cancel_dir_size(&p.id).unwrap();
+    let r = tokio::time::timeout(WAIT, sizing).await.unwrap().unwrap();
+    assert_eq!(r.unwrap(), None, "取消后返回 None");
+
+    srv.sftp_delay_ms.store(0, Ordering::SeqCst);
+    let s = f.sftp.dir_size(&p.id, "/home/tester/proj").await.unwrap();
+    assert!(s.is_some(), "取消之后还能再算");
+}
+
+#[tokio::test]
+async fn auto_sizes_unsupported_without_du() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    std::fs::create_dir_all(srv.remote_file(&format!("{HOME}/sub"))).unwrap();
+    let p = f.open(&id).await;
+    assert!(!f.sftp.du_supported(&p.id).await.unwrap(), "测试服务器不能执行命令");
+    let end = f
+        .sftp
+        .auto_sizes(&p.id, HOME, |d| panic!("不应有结果: {d:?}"))
+        .await
+        .unwrap();
+    assert_eq!(end, AutoSizeEnd::Unsupported);
+    let s = f.sftp.dir_size(&p.id, "/home/tester/sub").await.unwrap();
+    assert_eq!(s.map(|s| s.bytes), Some(0), "不支持 du 时仍可手动计算");
 }
 
 #[tokio::test]

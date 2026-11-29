@@ -3,6 +3,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   ArrowUp,
+  Calculator,
   ChevronDown,
   Copy,
   Download,
@@ -27,7 +28,7 @@ import { ErrorCode, errorCode, errorMessage, sftpApi } from "../lib/api";
 import { formatBytes, formatTime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useConns, useSettings, useToast } from "../lib/store";
-import type { FileEntry, I18nMsg, SftpEvent, SftpOpenOptions, Transfer } from "../lib/types";
+import type { AutoSizeEnd, DirSize, FileEntry, I18nMsg, SftpEvent, SftpOpenOptions, Transfer } from "../lib/types";
 import SftpPreview, { previewable } from "./SftpPreview";
 import type { TabStatus } from "./TabBar";
 import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, Input, PasswordInput, type MenuItem } from "./ui";
@@ -47,6 +48,8 @@ interface Task extends Transfer {
 
 const SPEED_WINDOW = 1000;
 const REFRESH_DELAY = 300;
+/** 在一个目录停留这么久才自动统计子目录大小，快速切换目录时不统计。 */
+const AUTO_SIZE_DELAY = 500;
 const DOWNLOAD_DIR_KEY = "sftp.downloadDir";/** 侧栏窄时只显示名称和大小，宽一些再显示修改时间和权限。 */
 const COLS =
   "grid grid-cols-[minmax(0,1fr)_5.5rem] gap-3 @md:grid-cols-[minmax(0,1fr)_5.5rem_9rem] @xl:grid-cols-[minmax(0,1fr)_5.5rem_9rem_6.5rem]";
@@ -88,6 +91,34 @@ function apply(x: Task, e: TaskEvent, now: number, tm: (m: I18nMsg) => string): 
   }
 }
 
+/** 有子目录读不了时实际可能更大，前面加上 ≥。 */
+const sizeText = (bytes: number, partial: boolean) => `${partial ? "≥ " : ""}${formatBytes(bytes)}`;
+
+/** 大小列：文件显示自身大小；目录算过后才显示，算的时候转圈。 */
+function SizeCell({ entry, size }: { entry: FileEntry; size?: DirSize | "loading" }) {
+  const { t } = useI18n();
+  const cls = "text-right text-xs text-muted tabular-nums";
+  if (!isDir(entry)) return <span className={cls}>{formatBytes(entry.size)}</span>;
+  if (size === "loading")
+    return (
+      <span className={cls}>
+        <LoaderCircle size={12} className="inline-block animate-spin" />
+      </span>
+    );
+  if (!size) return <span className={cls} />;
+  const title = [
+    size.files !== undefined ? t("sftp.dirSizeFiles", { count: size.files }) : "",
+    size.partial ? t("sftp.dirSizePartial") : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return (
+    <span className={cls} title={title}>
+      {sizeText(size.bytes, size.partial)}
+    </span>
+  );
+}
+
 function EntryIcon({ e }: { e: FileEntry }) {
   if (e.kind === "dir") return <Folder size={15} className="shrink-0 text-accent" />;
   if (e.linkDir) return <FolderSymlink size={15} className="shrink-0 text-accent" />;
@@ -127,6 +158,16 @@ export default function SftpPanel({
   const [loading, setLoading] = useState(false);
   const [sel, setSel] = useState<Set<string>>(new Set());
   const anchor = useRef(-1);
+  /** 当前目录下算过或正在算的目录大小，按路径记录；换目录或重新连接时清空。 */
+  const [sizes, setSizes] = useState<Map<string, DirSize | "loading">>(new Map());
+  const sizesRef = useRef(sizes);
+  sizesRef.current = sizes;
+  /** 每次清空加一，之前迟到的结果据此丢弃。 */
+  const sizeGen = useRef(0);
+  /** 服务器能否用 du 自动统计子目录大小；每次连接后重新检查，还没检查时为 undefined。 */
+  const [duOk, setDuOk] = useState<boolean | undefined>(undefined);
+  /** 用户手动刷新时加一，重新自动统计。 */
+  const [autoKey, setAutoKey] = useState(0);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   const [naming, setNaming] = useState<{ entry?: FileEntry; value: string } | null>(null);
   const [deleting, setDeleting] = useState<FileEntry[] | null>(null);
@@ -157,11 +198,29 @@ export default function SftpPanel({
   const sftpTools = useSettings().settings?.tools.sftp;
   const globalSudo = !!sftpTools?.sudo;
   const follow = !!sftpTools?.followTerminal;
+  const autoSize = sftpTools?.autoDirSize ?? true;
   const defaultSudo = conn?.kind === "ssh" && (conn.sftpSudo === "on" || (conn.sftpSudo !== "off" && globalSudo));
   const asRoot = sudo ?? defaultSudo;
 
   const connected = status.s === "connected";
   const selected = entries.filter((e) => sel.has(e.path));
+  /** 选中项的总大小；有目录还没算出大小时为 null。 */
+  const selectedSize = (() => {
+    if (!selected.length) return null;
+    let bytes = 0;
+    let partial = false;
+    for (const e of selected) {
+      if (!isDir(e)) {
+        bytes += e.size;
+        continue;
+      }
+      const s = sizes.get(e.path);
+      if (!s || s === "loading") return null;
+      bytes += s.bytes;
+      partial ||= s.partial;
+    }
+    return sizeText(bytes, partial);
+  })();
   const busy = tasks.filter((x) => !finished(x.state)).length;
 
   useEffect(() => onBusyRef.current(busy), [busy]);
@@ -183,6 +242,41 @@ export default function SftpPanel({
     }
   };
 
+  /** 清空目录大小；cancel 为 true 时让后端停止还在进行的计算。 */
+  const clearSizes = (cancel: boolean) => {
+    sizeGen.current++;
+    const id = panel.current;
+    if (cancel && id && [...sizesRef.current.values()].includes("loading")) sftpApi.cancelDirSize(id).catch(() => {});
+    if (sizesRef.current.size) setSizes(new Map());
+  };
+
+  const setSize = (path: string, v: DirSize | "loading" | null) =>
+    setSizes((m) => {
+      const next = new Map(m);
+      if (v) next.set(path, v);
+      else next.delete(path);
+      return next;
+    });
+
+  /** 逐个计算选中目录的大小，同时只算一个，避免占满 SFTP 通道。 */
+  const calcSizes = async (list: FileEntry[]) => {
+    const id = panel.current;
+    if (!id) return;
+    const my = sizeGen.current;
+    const dirs = list.filter((e) => isDir(e) && sizesRef.current.get(e.path) !== "loading");
+    dirs.forEach((e) => setSize(e.path, "loading"));
+    for (const e of dirs) {
+      let r: DirSize | null = null;
+      try {
+        r = await sftpApi.dirSize(id, e.path);
+      } catch (err) {
+        if (my === sizeGen.current) toast.error(err);
+      }
+      if (my !== sizeGen.current) return;
+      setSize(e.path, r);
+    }
+  };
+
   /** 列出目录，成功返回 true；keep 为 true 时保留仍存在的选中项，quiet 为 true 时失败不提示。 */
   const load = async (path: string, keep = false, quiet = false) => {
     const id = panel.current;
@@ -192,6 +286,7 @@ export default function SftpPanel({
     try {
       const l = await sftpApi.list(id, path);
       if (my !== loadSeq.current) return true;
+      if (l.path !== cwdRef.current) clearSizes(true);
       setCwd(l.path);
       setPathInput(l.path);
       setEntries(l.entries);
@@ -214,6 +309,12 @@ export default function SftpPanel({
   };
 
   const refresh = () => load(cwdRef.current, true);
+
+  /** 用户手动刷新：目录大小也重新计算。 */
+  const reload = async () => {
+    clearSizes(true);
+    if (await refresh()) setAutoKey((k) => k + 1);
+  };
 
   const scheduleRefresh = () => {
     clearTimeout(refreshTimer.current);
@@ -248,6 +349,8 @@ export default function SftpPanel({
   /** 打开 SFTP；已打开时先关掉。opts.sudo 不传时沿用上次的身份。 */
   const connect = (path?: string, opts: SftpOpenOptions = { sudo: sudoRef.current }) => {
     const my = ++gen.current;
+    clearSizes(false);
+    setDuOk(undefined);
     if (panel.current) sftpApi.close(panel.current).catch(() => {});
     panel.current = null;
     let ended = false;
@@ -314,6 +417,72 @@ export default function SftpPanel({
   useEffect(() => {
     if (follow && connected && termCwd && termCwd !== cwdRef.current) load(termCwd, false, true);
   }, [follow, connected, termCwd]);
+
+  useEffect(() => {
+    const id = panel.current;
+    if (!autoSize || !connected || duOk !== undefined || !id) return;
+    let stale = false;
+    sftpApi.duSupported(id).then(
+      (ok) => !stale && setDuOk(ok),
+      () => !stale && setDuOk(false),
+    );
+    return () => {
+      stale = true;
+    };
+  }, [autoSize, connected, duOk]);
+
+  // 在一个目录停留一会儿后，用 du 统计各子目录的大小；符号链接不跟随，不统计。
+  // 统计中关掉开关时停止；换目录或重新连接时 clearSizes 已经停止。
+  useEffect(() => {
+    const id = panel.current;
+    if (!autoSize || !connected || duOk !== true || !cwd || !id) return;
+    const dir = cwd;
+    const list = entries;
+    let running = false;
+    const timer = window.setTimeout(async () => {
+      const my = sizeGen.current;
+      const todo = list.filter((e) => e.kind === "dir" && !sizesRef.current.has(e.path)).map((e) => e.path);
+      if (!todo.length) return;
+      running = true;
+      setSizes((m) => {
+        const next = new Map(m);
+        for (const p of todo) if (!next.has(p)) next.set(p, "loading");
+        return next;
+      });
+      let got = new Map<string, DirSize>();
+      let frame = 0;
+      const flush = () => {
+        frame = 0;
+        if (my !== sizeGen.current || !got.size) return;
+        const batch = got;
+        got = new Map();
+        setSizes((m) => new Map([...m, ...batch]));
+      };
+      let end: AutoSizeEnd | undefined;
+      try {
+        end = await sftpApi.autoSizes(id, dir, (d) => {
+          got.set(d.path, d.size);
+          frame ||= requestAnimationFrame(flush);
+        });
+      } catch {
+        // 统计失败时这些目录留空，仍可右键计算。
+      }
+      running = false;
+      cancelAnimationFrame(frame);
+      flush();
+      if (my !== sizeGen.current) return;
+      if (end === "unsupported") setDuOk(false);
+      setSizes((m) => {
+        const next = new Map(m);
+        for (const p of todo) if (next.get(p) === "loading") next.delete(p);
+        return next;
+      });
+    }, AUTO_SIZE_DELAY);
+    return () => {
+      clearTimeout(timer);
+      if (running) clearSizes(true);
+    };
+  }, [autoSize, connected, duOk, cwd, autoKey]);
 
   const open = (e: FileEntry) => {
     if (isDir(e)) load(e.path);
@@ -451,6 +620,7 @@ export default function SftpPanel({
       disabled: list.length !== 1,
       onClick: () => setNaming({ entry: list[0], value: list[0].name }),
     },
+    ...(list.some(isDir) ? [{ label: t("sftp.calcSize"), icon: <Calculator size={14} />, onClick: () => calcSizes(list) }] : []),
     { label: t("sftp.copyPath"), icon: <Copy size={14} />, onClick: () => copyPath(list) },
     { label: t("common.delete"), icon: <Trash2 size={14} />, danger: true, divider: true, onClick: () => setDeleting(list) },
   ];
@@ -458,7 +628,7 @@ export default function SftpPanel({
   const dirMenu: MenuItem[] = [
     { label: t("sftp.newFolder"), icon: <FolderPlus size={14} />, onClick: () => setNaming({ value: "" }) },
     { label: t("sftp.upload"), icon: <Upload size={14} />, onClick: () => upload() },
-    { label: t("sftp.refresh"), icon: <RotateCw size={14} />, onClick: refresh },
+    { label: t("sftp.refresh"), icon: <RotateCw size={14} />, onClick: reload },
   ];
 
   const onKey = (e: KeyboardEvent) => {
@@ -472,7 +642,7 @@ export default function SftpPanel({
     else if (e.key === "Backspace") up();
     else if (e.key === "Delete" && selected.length) setDeleting(selected);
     else if (e.key === "F2" && selected.length === 1) setNaming({ entry: selected[0], value: selected[0].name });
-    else if (e.key === "F5") refresh();
+    else if (e.key === "F5") reload();
     else if (mod && e.key.toLowerCase() === "a") setSel(new Set(entries.map((x) => x.path)));
     else if (mod && e.key.toLowerCase() === "c" && selected.length) copyPath(selected);
     else return;
@@ -493,7 +663,7 @@ export default function SftpPanel({
           <IconButton label={t("sftp.home")} size="sm" disabled={!connected} onClick={() => load(home)}>
             <House size={15} />
           </IconButton>
-          <IconButton label={t("sftp.refresh")} size="sm" disabled={!connected} onClick={refresh}>
+          <IconButton label={t("sftp.refresh")} size="sm" disabled={!connected} onClick={reload}>
             <RotateCw size={15} className={cx(loading && "animate-spin")} />
           </IconButton>
           <span className="flex-1" />
@@ -597,7 +767,7 @@ export default function SftpPanel({
                   <EntryIcon e={e} />
                   <span className="truncate">{e.name}</span>
                 </span>
-                <span className="text-right text-xs text-muted tabular-nums">{isDir(e) ? "" : formatBytes(e.size)}</span>
+                <SizeCell entry={e} size={sizes.get(e.path)} />
                 <span className={cx(MTIME_COL, "text-xs text-muted tabular-nums")}>{e.mtime !== undefined ? formatTime(e.mtime) : ""}</span>
                 <span className={cx(PERM_COL, "font-mono text-xs text-muted")}>{e.perm}</span>
               </div>
@@ -612,6 +782,7 @@ export default function SftpPanel({
       <div className="flex h-7 shrink-0 items-center gap-3 border-t border-line px-3 text-xs text-muted">
         <span>{t("sftp.items", { count: entries.length })}</span>
         {selected.length > 0 && <span>{t("sftp.selectedItems", { count: selected.length })}</span>}
+        {selectedSize && <span className="tabular-nums">{t("sftp.selectedSize", { size: selectedSize })}</span>}
         {connected && sudo && (
           <span
             title={t("sftp.rootHint")}
