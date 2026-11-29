@@ -9,6 +9,7 @@ import type {
   ExportResult,
   FilePreview,
   FileSaved,
+  FontFamily,
   HostKeyPrompt,
   I18nMsg,
   ImportResult,
@@ -60,6 +61,8 @@ export function errorMessage(e: unknown): string {
 export const settingsApi = {
   get: () => invoke<Settings>("settings_get"),
   save: (input: SettingsInput) => invoke<Settings>("settings_save", { input }),
+  /** 本机安装的字体，按族名排序。 */
+  fonts: () => invoke<FontFamily[]>("font_list"),
   /** 用系统浏览器打开 http / https 链接。 */
   openUrl: (url: string) => invoke<void>("open_url", { url }),
 };

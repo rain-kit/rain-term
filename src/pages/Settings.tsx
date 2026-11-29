@@ -1,8 +1,9 @@
 import { ArrowLeft, ArrowUpCircle, Monitor, Moon, RefreshCw, Sun } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
+import FontSelect from "../components/FontSelect";
 import PageHeader from "../components/PageHeader";
 import UpdateRouteMenu from "../components/UpdateRouteMenu";
-import { Button, Card, Input, Segmented, Select } from "../components/ui";
+import { Button, Card, Segmented, Select } from "../components/ui";
 import { useI18n, type Language } from "../lib/i18n";
 import { useSettings, useToast, useUpdate } from "../lib/store";
 import type { ColorScheme, CursorStyle, SettingsInput, TerminalSettings, ThemeMode } from "../lib/types";
@@ -16,26 +17,6 @@ const SCHEMES: { value: Exclude<ColorScheme, "auto">; label: string }[] = [
   { value: "solarizedDark", label: "Solarized Dark" },
   { value: "solarizedLight", label: "Solarized Light" },
 ];
-
-/** 输入完成（失焦或回车）后才保存，避免每输入一个字符终端就重新排版。 */
-function FontInput({ value, onCommit }: { value: string; onCommit: (v: string) => void }) {
-  const { t } = useI18n();
-  const [v, setV] = useState(value);
-  useEffect(() => setV(value), [value]);
-  const commit = (raw: string) => raw.trim() !== value && onCommit(raw.trim());
-  return (
-    <div className="w-56 shrink-0">
-      <Input
-        mono
-        placeholder={t("settings.fontFamilyPlaceholder")}
-        value={v}
-        onChange={(e) => setV(e.target.value)}
-        onBlur={(e) => commit(e.currentTarget.value)}
-        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-      />
-    </div>
-  );
-}
 
 function Group({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -116,7 +97,7 @@ export default function Settings({ onBack }: { onBack: () => void }) {
 
           <Group title={t("settings.terminal")}>
             <Row title={t("settings.fontFamily")} desc={t("settings.fontFamilyDesc")}>
-              <FontInput value={term.fontFamily} onCommit={(fontFamily) => updateTerm({ fontFamily })} />
+              <FontSelect value={term.fontFamily} onChange={(fontFamily) => updateTerm({ fontFamily })} />
             </Row>
             <Row title={t("settings.fontSize")}>
               <Select

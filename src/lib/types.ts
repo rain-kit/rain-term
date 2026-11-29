@@ -51,6 +51,17 @@ export interface Settings {
   version: string;
 }
 
+/** 本机安装的字体（src-tauri/src/service/fonts.rs）。 */
+export interface FontFamily {
+  /** 保存到设置里的族名，一般是英文名。 */
+  name: string;
+  /** 简体中文族名，和 name 相同时没有。 */
+  zhCn?: string;
+  /** 繁体中文族名，和 name 相同时没有。 */
+  zhTw?: string;
+  monospace: boolean;
+}
+
 /** terminal 不传时保持不变。 */
 export type SettingsInput = Pick<Settings, "theme" | "language"> & { terminal?: TerminalSettings; tools?: ToolsSettings };
 

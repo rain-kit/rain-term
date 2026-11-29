@@ -9,6 +9,7 @@ use crate::error::{self, ApiResult};
 use crate::events;
 use crate::i18n;
 use crate::service::conn::Settings;
+use crate::service::fonts::{self, FontFamily};
 use crate::{tray, window};
 
 type S<'a> = State<'a, AppState>;
@@ -78,6 +79,14 @@ pub async fn settings_save(
     info!(theme = %cfg.ui.theme, language = %cfg.ui.language, "设置已保存");
     *s.config.lock().unwrap() = cfg;
     Ok(settings_view(&app, &s))
+}
+
+/// 本机安装的字体，按族名排序。
+#[tauri::command]
+pub async fn font_list() -> ApiResult<Vec<FontFamily>> {
+    tokio::task::spawn_blocking(fonts::installed)
+        .await
+        .map_err(|e| error::SERVICE_ERROR.cause(e))
 }
 
 /// 保存导入文件里带的工具配置和系统设置（没有的保持不变），并通知前端重新读取设置。

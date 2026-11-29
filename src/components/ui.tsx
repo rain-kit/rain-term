@@ -1,6 +1,7 @@
 import { Check, ChevronDown, Eye, EyeOff, VenetianMask, X } from "lucide-react";
 import {
   forwardRef,
+  Fragment,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -175,8 +176,14 @@ export interface SelectOption<T extends string = string> {
   label: string;
   /** 右侧辅助文字（如算法、地址、认证方式）。 */
   sub?: string;
+  /** 下拉列表右侧用这个 CSS font-family 显示一段示例文字，用于选字体。 */
+  preview?: string;
   icon?: ReactNode;
+  /** 分组标题，和上一项不同时显示在这一项上方。 */
+  group?: string;
 }
+
+const PREVIEW_TEXT = "Abc 012";
 
 export function Select<T extends string>({
   value,
@@ -185,6 +192,8 @@ export function Select<T extends string>({
   invalid,
   disabled,
   className,
+  searchPlaceholder,
+  emptyText,
 }: {
   value: T;
   options: SelectOption<T>[];
@@ -192,15 +201,24 @@ export function Select<T extends string>({
   invalid?: boolean;
   disabled?: boolean;
   className?: string;
+  /** 设置后下拉顶部显示搜索框，按选项的文字和值筛选。 */
+  searchPlaceholder?: string;
+  /** 搜索没有结果时显示的文字。 */
+  emptyText?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
+  const [query, setQuery] = useState("");
   const anchor = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ top: number; left: number; width: number }>({ top: 0, left: 0, width: 0 });
+  const searchable = searchPlaceholder !== undefined;
 
   const currentIdx = Math.max(0, options.findIndex((o) => o.value === value));
   const current = options[currentIdx] ?? options[0];
+  const q = query.trim().toLowerCase();
+  const shown = q ? options.filter((o) => [o.label, o.sub, o.value].some((s) => s?.toLowerCase().includes(q))) : options;
 
   useLayoutEffect(() => {
     if (!open || !anchor.current || !menu.current) return;
@@ -223,21 +241,34 @@ export function Select<T extends string>({
     });
   }, [open, currentIdx]);
 
-  useDismiss(open, menu, () => setOpen(false), anchor);
+  useEffect(() => {
+    if (!open) setQuery("");
+  }, [open]);
+
+  // 焦点在搜索框里时，关闭后交还给下拉框，不然会落到页面上。
+  useDismiss(
+    open,
+    menu,
+    () => {
+      if (menu.current?.contains(document.activeElement)) anchor.current?.focus();
+      setOpen(false);
+    },
+    anchor,
+  );
 
   useEffect(() => {
-    if (!open || !options.length) return;
+    if (!open || !shown.length) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
         e.stopPropagation();
-        const next = (active + (e.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+        const next = (active + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length;
         setActive(next);
         menu.current?.querySelector(`[data-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
       } else if (e.key === "Enter") {
         e.preventDefault();
         e.stopPropagation();
-        const picked = options[active];
+        const picked = shown[active];
         if (picked) onChange(picked.value);
         setOpen(false);
         anchor.current?.focus();
@@ -245,7 +276,7 @@ export function Select<T extends string>({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, active, options, onChange]);
+  }, [open, active, shown, onChange]);
 
   return (
     <div className={cx("relative", className)}>
@@ -281,33 +312,64 @@ export function Select<T extends string>({
           <div
             ref={menu}
             style={{ top: pos.top, left: pos.left, minWidth: pos.width, maxWidth: "min(28rem, calc(100vw - 16px))" }}
-            className="fixed z-50 max-h-60 overflow-y-auto animate-pop rounded-xl border border-line bg-surface p-1 shadow-xl"
+            className={cx(
+              "fixed z-50 animate-pop rounded-xl border border-line bg-surface p-1 shadow-xl",
+              searchable ? "flex flex-col" : "max-h-60 overflow-y-auto",
+            )}
           >
-            {options.map((o, i) => {
-              const selected = o.value === value;
-              return (
-                <button
-                  key={`${i}:${o.value}`}
-                  type="button"
-                  data-idx={i}
-                  onMouseMove={() => i !== active && setActive(i)}
-                  onClick={() => {
-                    onChange(o.value);
-                    setOpen(false);
+            {searchable && (
+              <div className="p-1 pb-1.5">
+                <Input
+                  autoFocus
+                  placeholder={searchPlaceholder}
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setActive(0);
+                    list.current?.scrollTo({ top: 0 });
                   }}
-                  className={cx(
-                    "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors",
-                    i === active ? "bg-subtle text-ink" : "text-ink",
-                    selected && "font-medium",
-                  )}
-                >
-                  {o.icon && <span className="shrink-0 text-muted">{o.icon}</span>}
-                  <span className={cx("min-w-0 flex-1 truncate", !o.value && i === 0 && "text-muted")}>{o.label}</span>
-                  {o.sub && <span className="shrink-0 truncate max-w-44 font-mono text-[11px] text-muted">{o.sub}</span>}
-                  <span className="flex w-4 shrink-0 justify-center text-accent">{selected && <Check size={14} />}</span>
-                </button>
-              );
-            })}
+                />
+              </div>
+            )}
+            {/* 带搜索时列表高度固定，筛选时下拉框不会跳动。 */}
+            <div ref={list} className={searchable ? "h-64 overflow-y-auto" : "contents"}>
+              {shown.map((o, i) => {
+                const selected = o.value === value;
+                return (
+                  <Fragment key={`${i}:${o.value}`}>
+                    {o.group && o.group !== shown[i - 1]?.group && (
+                      <div className="px-2.5 pt-2 pb-1 text-[11px] font-semibold tracking-wide text-muted">{o.group}</div>
+                    )}
+                    <button
+                      type="button"
+                      data-idx={i}
+                      onMouseMove={() => i !== active && setActive(i)}
+                      onClick={() => {
+                        onChange(o.value);
+                        setOpen(false);
+                        if (searchable) anchor.current?.focus();
+                      }}
+                      className={cx(
+                        "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors",
+                        i === active ? "bg-subtle text-ink" : "text-ink",
+                        selected && "font-medium",
+                      )}
+                    >
+                      {o.icon && <span className="shrink-0 text-muted">{o.icon}</span>}
+                      <span className={cx("min-w-0 flex-1 truncate", !o.value && i === 0 && "text-muted")}>{o.label}</span>
+                      {o.sub && <span className="shrink-0 truncate max-w-44 font-mono text-[11px] text-muted">{o.sub}</span>}
+                      {o.preview && (
+                        <span className="shrink-0 whitespace-nowrap text-[13px] text-muted" style={{ fontFamily: o.preview }}>
+                          {PREVIEW_TEXT}
+                        </span>
+                      )}
+                      <span className="flex w-4 shrink-0 justify-center text-accent">{selected && <Check size={14} />}</span>
+                    </button>
+                  </Fragment>
+                );
+              })}
+              {!shown.length && <div className="px-2.5 py-6 text-center text-xs text-muted">{emptyText}</div>}
+            </div>
           </div>,
           document.body,
         )}

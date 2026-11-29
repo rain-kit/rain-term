@@ -11,6 +11,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import { errorMessage, sessionApi, settingsApi } from "../lib/api";
 import { clickMovesCursor } from "../lib/clickMove";
 import { devTimer } from "../lib/devTimer";
+import { terminalFont } from "../lib/fonts";
 import { useI18n } from "../lib/i18n";
 import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
 import { useSettings, useToast } from "../lib/store";
@@ -33,7 +34,6 @@ const DRAIN_SLICE = 256 * 1024;
 /** 从按键发出到下一次输出写进终端的间隔。 */
 const echoTimer = devTimer("终端回显");
 const RESIZE_DELAY = 80;
-const FONT = '"Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, "Microsoft YaHei UI", "PingFang SC", "Noto Sans Mono CJK SC", monospace';
 const isMac = navigator.platform.toUpperCase().includes("MAC");
 /** 重新连接前恢复上一个会话可能留下的状态：鼠标上报、括号粘贴、隐藏光标、颜色。 */
 const RESET_MODES = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m";
@@ -60,7 +60,7 @@ const searchDecorations = (light: boolean): ISearchOptions["decorations"] =>
 
 function options(s: TerminalSettings, dark: boolean) {
   return {
-    fontFamily: s.fontFamily.trim() || FONT,
+    fontFamily: terminalFont(s.fontFamily),
     fontSize: s.fontSize,
     scrollback: s.scrollback,
     cursorStyle: s.cursorStyle,

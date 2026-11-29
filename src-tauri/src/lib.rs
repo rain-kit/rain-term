@@ -110,6 +110,7 @@ pub fn run() {
             commands::sftp::pick_download_dir,
             commands::settings::settings_get,
             commands::settings::settings_save,
+            commands::settings::font_list,
             commands::settings::open_url,
             commands::workspace::workspace_get,
             commands::workspace::workspace_save_tabs,

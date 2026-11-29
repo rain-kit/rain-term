@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod conn;
 mod finalshell;
+pub mod fonts;
 pub mod hostkey;
 pub mod keys;
 mod mobaxterm;
