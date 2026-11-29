@@ -36,6 +36,8 @@ export interface ToolsSettings {
     followTerminal: boolean;
     /** 服务器有 GNU du 时，进入目录自动统计子目录大小。 */
     autoDirSize: boolean;
+    /** 预览窗口里可以修改完整读入的文本文件并保存回服务器。 */
+    editFiles: boolean;
   };
 }
 
@@ -268,6 +270,14 @@ export interface FilePreview {
   size: number;
   /** 文件太大，text 只是开头部分。 */
   truncated: boolean;
+  /** 修改时间，Unix 秒；保存时连同 size 一起交回，用来判断文件有没有被别人改过。 */
+  mtime?: number;
+}
+
+/** 保存后文件的大小和修改时间，下次保存时用。 */
+export interface FileSaved {
+  size: number;
+  mtime?: number;
 }
 
 /** 目录的总大小，符号链接不计入。 */

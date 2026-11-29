@@ -93,6 +93,18 @@ pub struct Preview {
     pub size: u64,
     /// 文件超过 PREVIEW_LIMIT，text 只是开头部分。
     pub truncated: bool,
+    /// 修改时间，Unix 秒；保存时用它和 size 判断文件在打开后有没有被改过。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<u32>,
+}
+
+/// 保存后文件的大小和修改时间，下次保存时用来比较。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Saved {
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<u32>,
 }
 
 /// 目录的总大小。符号链接不跟随，不计入。
@@ -445,44 +457,52 @@ impl SftpService {
     /// 读取文本文件用于预览，最多读开头 PREVIEW_LIMIT 字节；二进制文件返回错误。
     pub async fn preview(&self, id: &str, path: &str) -> ApiResult<Preview> {
         let p = self.panel(id)?;
-        let meta = p
-            .sftp
-            .metadata(path)
-            .await
-            .map_err(|e| failed(path, &e))?;
-        if !meta.file_type().is_file() {
-            return Err(error::SFTP_FAILED.msg(on_path(
-                path,
-                msg!("err.sftp.notFile", "不是普通文件"),
-            )));
-        }
-        let mut file = p.sftp.open(path).await.map_err(|e| failed(path, &e))?;
-        let mut buf = Vec::new();
-        let r = (&mut file)
-            .take(PREVIEW_LIMIT as u64 + 1)
-            .read_to_end(&mut buf)
-            .await;
-        let _ = file.close().await;
-        r.map_err(|e| {
-            error::SFTP_FAILED.msg(on_path(
-                path,
-                msg!("err.sftp.read", "读取失败").with_cause(e),
-            ))
-        })?;
-        let truncated = buf.len() > PREVIEW_LIMIT;
-        buf.truncate(PREVIEW_LIMIT);
-        // /proc 下的文件大小报告为 0，但能读出内容。
-        let size = meta.len().max(buf.len() as u64);
-        let text = decode_text(buf, truncated).ok_or_else(|| {
-            error::SFTP_FAILED.msg(on_path(
-                path,
-                msg!("err.sftp.notText", "不是文本文件，无法预览"),
-            ))
-        })?;
+        let head = read_head(&p.sftp, path).await?;
+        let text = decode_text(head.buf, head.truncated).ok_or_else(|| not_text(path))?;
         Ok(Preview {
             text,
-            size,
-            truncated,
+            size: head.size,
+            truncated: head.truncated,
+            mtime: head.mtime,
+        })
+    }
+
+    /// 用 text 覆盖远程文件。size、mtime 是打开时预览给出的值，文件在这之后被改过、
+    /// 超过 PREVIEW_LIMIT 或不是文本时拒绝，远程内容不变。
+    pub async fn save(
+        &self,
+        id: &str,
+        path: &str,
+        text: &str,
+        size: u64,
+        mtime: Option<u32>,
+    ) -> ApiResult<Saved> {
+        let p = self.panel(id)?;
+        let head = read_head(&p.sftp, path).await?;
+        if head.truncated {
+            return Err(error::SFTP_FAILED.msg(on_path(
+                path,
+                msg!("err.sftp.tooLargeToEdit", "文件太大，不能在这里修改"),
+            )));
+        }
+        if head.buf.contains(&0) {
+            return Err(not_text(path));
+        }
+        if head.size != size || head.mtime != mtime {
+            return Err(error::SFTP_FILE_CHANGED.msg(on_path(
+                path,
+                msg!("err.sftp.changed", "文件已经变了，请重新打开"),
+            )));
+        }
+        let write_err = |e| error::SFTP_FAILED.msg(remote_io_err(path, e));
+        let mut file = p.sftp.create(path).await.map_err(|e| failed(path, &e))?;
+        file.write_all(text.as_bytes()).await.map_err(write_err)?;
+        file.shutdown().await.map_err(write_err)?;
+        let mtime = p.sftp.metadata(path).await.ok().and_then(|m| m.mtime);
+        info!(conn = %p.conn_name, path, bytes = text.len(), "已保存修改");
+        Ok(Saved {
+            size: text.len() as u64,
+            mtime,
         })
     }
 
@@ -673,6 +693,54 @@ fn failed(path: &str, e: &SftpError) -> ApiError {
 
 fn on_path(path: &str, reason: Msg) -> Msg {
     msg!("err.sftp.onPath", "{path}：{reason}", path, reason)
+}
+
+fn not_text(path: &str) -> ApiError {
+    error::SFTP_FAILED.msg(on_path(
+        path,
+        msg!("err.sftp.notText", "不是文本文件，无法预览"),
+    ))
+}
+
+/// 普通文件开头最多 PREVIEW_LIMIT 字节的内容。
+struct Head {
+    buf: Vec<u8>,
+    /// 文件超过 PREVIEW_LIMIT，buf 只是开头部分。
+    truncated: bool,
+    size: u64,
+    mtime: Option<u32>,
+}
+
+async fn read_head(sftp: &SftpSession, path: &str) -> ApiResult<Head> {
+    let meta = sftp.metadata(path).await.map_err(|e| failed(path, &e))?;
+    if !meta.file_type().is_file() {
+        return Err(error::SFTP_FAILED.msg(on_path(
+            path,
+            msg!("err.sftp.notFile", "不是普通文件"),
+        )));
+    }
+    let mut file = sftp.open(path).await.map_err(|e| failed(path, &e))?;
+    let mut buf = Vec::new();
+    let r = (&mut file)
+        .take(PREVIEW_LIMIT as u64 + 1)
+        .read_to_end(&mut buf)
+        .await;
+    let _ = file.close().await;
+    r.map_err(|e| {
+        error::SFTP_FAILED.msg(on_path(
+            path,
+            msg!("err.sftp.read", "读取失败").with_cause(e),
+        ))
+    })?;
+    let truncated = buf.len() > PREVIEW_LIMIT || meta.len() > PREVIEW_LIMIT as u64;
+    buf.truncate(PREVIEW_LIMIT);
+    Ok(Head {
+        // /proc 下的文件大小报告为 0，但能读出内容。
+        size: meta.len().max(buf.len() as u64),
+        buf,
+        truncated,
+        mtime: meta.mtime,
+    })
 }
 
 /// 面板打开时进入的目录。

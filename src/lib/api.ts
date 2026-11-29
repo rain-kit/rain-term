@@ -8,6 +8,7 @@ import type {
   DirSize,
   ExportResult,
   FilePreview,
+  FileSaved,
   HostKeyPrompt,
   I18nMsg,
   ImportResult,
@@ -85,6 +86,12 @@ export const connApi = {
   importFinalShellDir: () => invoke<number | null>("conn_import_dir"),
   /** 选择 MobaXterm 会话文件并导入。取消时返回 null。 */
   importMobaXterm: () => invoke<number | null>("conn_import_moba"),
+  /** 选择 OpenSSH 配置文件并导入。取消时返回 null。 */
+  importSshConfig: () => invoke<number | null>("conn_import_ssh_config"),
+  /** 选择 Xshell 会话目录并导入。取消时返回 null。 */
+  importXshell: () => invoke<number | null>("conn_import_xshell"),
+  /** 选择 SecureCRT 的 Sessions 目录并导入。取消时返回 null。 */
+  importSecureCrt: () => invoke<number | null>("conn_import_securecrt"),
 };
 
 /** 密钥管理，见 src-tauri/src/service/keys.rs。 */
@@ -152,6 +159,9 @@ export const sftpApi = {
   remove: (id: string, paths: string[]) => invoke<void>("sftp_remove", { id, paths }),
   /** 读取文本文件的开头部分，二进制文件报错。 */
   preview: (id: string, path: string) => invoke<FilePreview>("sftp_preview", { id, path }),
+  /** 用 text 覆盖文件；size、mtime 是预览时给出的值，文件之后被改过、超过 1 MB 或不是文本时报错。 */
+  save: (id: string, path: string, text: string, size: number, mtime?: number) =>
+    invoke<FileSaved>("sftp_save", { id, path, text, size, mtime: mtime ?? null }),
   /** 递归计算目录大小；被 cancelDirSize 取消时返回 null。 */
   dirSize: (id: string, path: string) => invoke<DirSize | null>("sftp_dir_size", { id, path }),
   /** 取消这个面板上正在进行的目录大小计算，包括自动统计。 */

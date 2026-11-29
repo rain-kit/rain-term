@@ -317,6 +317,99 @@ async fn preview_text_files() {
 }
 
 #[tokio::test]
+async fn save_edited_text() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let file = srv.remote_file(&format!("{HOME}/app.conf"));
+    write(&file, b"port=80\n");
+    let p = f.open(&id).await;
+    let path = "/home/tester/app.conf";
+
+    let v = f.sftp.preview(&p.id, path).await.unwrap();
+    assert!(v.mtime.is_some());
+    let saved = f
+        .sftp
+        .save(&p.id, path, "port=8080\n", v.size, v.mtime)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"port=8080\n");
+    assert_eq!(saved.size, 10);
+    let again = f.sftp.preview(&p.id, path).await.unwrap();
+    assert_eq!((again.size, again.mtime), (saved.size, saved.mtime));
+    f.sftp
+        .save(&p.id, path, "port=9090\n", saved.size, saved.mtime)
+        .await
+        .expect("用保存返回的大小和时间可以继续保存");
+
+    // 打开之后远程被改过：大小或修改时间不一致都拒绝，内容不变。
+    let v = f.sftp.preview(&p.id, path).await.unwrap();
+    write(&file, b"port=1\n");
+    let err = f.sftp.save(&p.id, path, "mine\n", v.size, v.mtime).await.unwrap_err();
+    assert_eq!(err.code, error::SFTP_FILE_CHANGED.0);
+    assert_eq!(std::fs::read(&file).unwrap(), b"port=1\n");
+    let v = f.sftp.preview(&p.id, path).await.unwrap();
+    let later = std::time::SystemTime::UNIX_EPOCH
+        + Duration::from_secs(v.mtime.unwrap() as u64 + 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let err = f.sftp.save(&p.id, path, "mine\n", v.size, v.mtime).await.unwrap_err();
+    assert_eq!(err.code, error::SFTP_FILE_CHANGED.0, "大小相同但修改时间变了");
+    let v = f.sftp.preview(&p.id, path).await.unwrap();
+    f.sftp.save(&p.id, path, "mine\n", v.size, v.mtime).await.expect("重新读取后可以再改");
+    assert_eq!(std::fs::read(&file).unwrap(), b"mine\n");
+
+    // 超过 1 MB 的文件不能改，远程内容不变。
+    let big = vec![b'x'; PREVIEW_LIMIT + 10];
+    let big_file = srv.remote_file(&format!("{HOME}/big.log"));
+    write(&big_file, &big);
+    let v = f.sftp.preview(&p.id, "/home/tester/big.log").await.unwrap();
+    assert!(v.truncated);
+    let err = f
+        .sftp
+        .save(&p.id, "/home/tester/big.log", "x", v.size, v.mtime)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, error::SFTP_FAILED.0);
+    assert!(err.msg.text().contains("文件太大"), "{}", err.msg.text());
+    assert_eq!(std::fs::read(&big_file).unwrap(), big);
+
+    // 二进制文件不能改。
+    let bin = srv.remote_file(&format!("{HOME}/bin"));
+    write(&bin, b"\x7fELF\0\0");
+    let mtime = f.sftp.list(&p.id, HOME).await.unwrap().entries.into_iter().find(|e| e.name == "bin").unwrap().mtime;
+    let err = f.sftp.save(&p.id, "/home/tester/bin", "x", 6, mtime).await.unwrap_err();
+    assert!(err.msg.text().contains("不是文本文件"), "{}", err.msg.text());
+    assert_eq!(std::fs::read(&bin).unwrap(), b"\x7fELF\0\0");
+
+    let err = f.sftp.save(&p.id, "/home/tester/nope", "x", 0, None).await.unwrap_err();
+    assert_eq!(err.code, error::SFTP_FAILED.0);
+    assert!(err.msg.text().contains("文件或目录不存在"), "{}", err.msg.text());
+}
+
+/// 前端编辑框把 \r\n 收成 \n，保存时按打开时的换行还原；这里模拟前端还原后的内容。
+#[tokio::test]
+async fn save_keeps_crlf() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let file = srv.remote_file(&format!("{HOME}/win.ini"));
+    write(&file, b"[a]\r\nx=1\r\n");
+    let p = f.open(&id).await;
+    let path = "/home/tester/win.ini";
+    let v = f.sftp.preview(&p.id, path).await.unwrap();
+    assert_eq!(v.text, "[a]\r\nx=1\r\n");
+    let edited = v.text.replace("\r\n", "\n").replace("x=1", "x=2\ny=3");
+    let out = edited.replace('\n', "\r\n");
+    f.sftp.save(&p.id, path, &out, v.size, v.mtime).await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"[a]\r\nx=2\r\ny=3\r\n");
+}
+
+#[tokio::test]
 async fn dir_size_sums_tree() {
     let srv = TestServer::start().await;
     let f = fixture(&srv);

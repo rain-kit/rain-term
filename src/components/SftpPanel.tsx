@@ -27,6 +27,7 @@ import { memo, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent 
 import { ErrorCode, errorCode, errorMessage, sftpApi } from "../lib/api";
 import { formatBytes, formatTime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { AutoSizeEnd, DirSize, FileEntry, I18nMsg, SftpEvent, SftpOpenOptions, Transfer } from "../lib/types";
 import SftpPreview, { previewable } from "./SftpPreview";
@@ -171,7 +172,8 @@ function SftpPanel({
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   const [naming, setNaming] = useState<{ entry?: FileEntry; value: string } | null>(null);
   const [deleting, setDeleting] = useState<FileEntry[] | null>(null);
-  const [previewing, setPreviewing] = useState<FileEntry | null>(null);
+  /** 正在预览的文件；edit 是打开时“编辑文本文件”开关的状态，之后改开关不影响已经打开的窗口。 */
+  const [previewing, setPreviewing] = useState<{ entry: FileEntry; edit: boolean } | null>(null);
   const [overwriting, setOverwriting] = useState<{ paths: string[]; dir: string; names: string[] } | null>(null);
   const [dropping, setDropping] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -199,6 +201,7 @@ function SftpPanel({
   const globalSudo = !!sftpTools?.sudo;
   const follow = !!sftpTools?.followTerminal;
   const autoSize = sftpTools?.autoDirSize ?? true;
+  const editFiles = !!sftpTools?.editFiles;
   const defaultSudo = conn?.kind === "ssh" && (conn.sftpSudo === "on" || (conn.sftpSudo !== "off" && globalSudo));
   const asRoot = sudo ?? defaultSudo;
 
@@ -484,9 +487,11 @@ function SftpPanel({
     };
   }, [autoSize, connected, duOk, cwd, autoKey]);
 
+  const preview = (e: FileEntry) => setPreviewing({ entry: e, edit: editFiles });
+
   const open = (e: FileEntry) => {
     if (isDir(e)) load(e.path);
-    else if (e.kind !== "other" && previewable(e.name)) setPreviewing(e);
+    else if (e.kind !== "other" && previewable(e.name)) preview(e);
     else download([e]);
   };
   const up = () => cwd && cwd !== "/" && load(parentOf(cwd));
@@ -611,7 +616,7 @@ function SftpPanel({
   const fileMenu = (list: FileEntry[]): MenuItem[] => [
     ...(list.length === 1 && isDir(list[0]) ? [{ label: t("common.open"), icon: <Folder size={14} />, onClick: () => load(list[0].path) }] : []),
     ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other"
-      ? [{ label: t("sftp.preview"), icon: <Eye size={14} />, onClick: () => setPreviewing(list[0]) }]
+      ? [{ label: t("sftp.preview"), icon: <Eye size={14} />, onClick: () => preview(list[0]) }]
       : []),
     { label: t("sftp.download"), icon: <Download size={14} />, onClick: () => download(list) },
     {
@@ -632,6 +637,7 @@ function SftpPanel({
   ];
 
   const onKey = (e: KeyboardEvent) => {
+    if (!connected) return;
     const mod = e.ctrlKey || e.metaKey;
     const i = anchor.current;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -648,6 +654,29 @@ function SftpPanel({
     else return;
     e.preventDefault();
   };
+
+  /** 生产环境或以 root 打开时，保存修改前要确认；两种情况同时有时合成一次。 */
+  const saveConfirm = (path: string) => {
+    const root = connected && !!sudo;
+    if (conn?.production && root) return t("sftp.saveProdRootConfirm", { name, path });
+    if (conn?.production) return t("sftp.saveProdConfirm", { name, path });
+    if (root) return t("sftp.saveRootConfirm", { path });
+    return undefined;
+  };
+
+  // 侧栏断开时，焦点在侧栏里按回车重新打开，和顶上的“重新连接”按钮一样。
+  const reconnectRef = useRef(() => {});
+  reconnectRef.current = () => connect(cwdRef.current || undefined);
+  useEffect(() => {
+    if (!active || status.s !== "closed") return;
+    const fn = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || !isReconnectEnter(e) || isEditable(e.target) || !inSftpPanel(e.target)) return;
+      e.preventDefault();
+      reconnectRef.current();
+    };
+    window.addEventListener("keydown", fn);
+    return () => window.removeEventListener("keydown", fn);
+  }, [active, status.s]);
 
   const nameValid = naming ? validName(naming.value.trim()) : true;
   const first = Math.max(0, Math.floor((view.top - LIST_PAD) / ROW_H) - OVERSCAN);
@@ -816,8 +845,12 @@ function SftpPanel({
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
 
       <SftpPreview
-        entry={previewing}
+        entry={previewing?.entry ?? null}
+        editable={!!previewing?.edit}
         read={(path) => sftpApi.preview(panel.current ?? "", path)}
+        save={(path, text, size, mtime) => sftpApi.save(panel.current ?? "", path, text, size, mtime)}
+        saveConfirm={saveConfirm(previewing?.entry.path ?? "")}
+        onSaved={refresh}
         onDownload={(e) => download([e])}
         onClose={() => {
           setPreviewing(null);

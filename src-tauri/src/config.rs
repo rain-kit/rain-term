@@ -100,6 +100,8 @@ pub struct SftpToolsConfig {
     pub follow_terminal: bool,
     /// 服务器有 GNU du 时，进入目录自动统计子目录大小；默认开启
     pub auto_dir_size: bool,
+    /// 预览窗口里可以修改完整读入的文本文件并保存回服务器
+    pub edit_files: bool,
 }
 
 impl Default for SftpToolsConfig {
@@ -108,6 +110,7 @@ impl Default for SftpToolsConfig {
             sudo: false,
             follow_terminal: false,
             auto_dir_size: true,
+            edit_files: false,
         }
     }
 }
@@ -351,6 +354,7 @@ mod tests {
         assert!(cfg.tools.sftp.auto_dir_size, "默认自动统计目录大小");
         let cfg: AppConfig = serde_yaml::from_str("tools:\n    sftp:\n        sudo: true\n").unwrap();
         assert!(cfg.tools.sftp.auto_dir_size, "旧配置没有这一项时也默认开启");
+        assert!(!cfg.tools.sftp.edit_files, "旧配置没有 editFiles 时不能编辑");
 
         let cfg: AppConfig =
             serde_yaml::from_str("tools:\n    enhance:\n        clickMovesCursor: true\n")

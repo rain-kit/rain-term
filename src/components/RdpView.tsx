@@ -8,6 +8,7 @@ import { errorMessage, rdpApi, sftpApi } from "../lib/api";
 import { devTimer } from "../lib/devTimer";
 import { formatResolution, isMac } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
 import { useToast } from "../lib/store";
 import { usePageVisible } from "../lib/visible";
 import type { RdpInput, RdpNotice, RdpRemoteFiles, RdpTransfer } from "../lib/types";
@@ -306,6 +307,20 @@ function RdpView({
     connect();
     box.current?.focus();
   };
+  const reconnectRef = useRef(reconnect);
+  reconnectRef.current = reconnect;
+
+  // 断开后焦点不在画面上时，按回车也重新连接；画面上的回车在 onKey 里处理。
+  useEffect(() => {
+    if (!active || status.s !== "closed") return;
+    const fn = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !isReconnectEnter(e) || isEditable(e.target) || inSftpPanel(e.target)) return;
+      e.preventDefault();
+      reconnectRef.current();
+    };
+    window.addEventListener("keydown", fn);
+    return () => window.removeEventListener("keydown", fn);
+  }, [active, status.s]);
 
   const toggleFullscreen = (on = !fullscreen) => {
     setFullscreen(on);
@@ -393,6 +408,11 @@ function RdpView({
     e.stopPropagation();
     if (down && e.ctrlKey && e.altKey && e.code === "Enter") {
       toggleFullscreen();
+      return;
+    }
+    // 会话已经结束，回车不发给远程，改为重新连接。
+    if (status.s === "closed") {
+      if (down && isReconnectEnter(e.nativeEvent)) reconnect();
       return;
     }
     if (isMac && (e.code === "MetaLeft" || e.code === "MetaRight")) {

@@ -25,12 +25,13 @@ interface Props {
 /** 按下后移动超过这么多像素才开始拖动，避免点击时误触。 */
 const DRAG_THRESHOLD = 4;
 
-type OtherImport = "finalshell" | "moba";
-
-/** 「从其他终端导入」里的来源。新增一种终端时在这里加一项，并接上对应的导入函数。 */
-const OTHER_SOURCES: { kind: OtherImport; label: MessageKey; hint: MessageKey; icon: ReactNode }[] = [
-  { kind: "finalshell", label: "conn.importFinalShell", hint: "conn.importFinalShellHint", icon: <FolderInput size={16} /> },
-  { kind: "moba", label: "conn.importMobaXterm", hint: "conn.importMobaXtermHint", icon: <FileInput size={16} /> },
+/** 「从其他终端导入」里的来源，图标表示选文件还是选文件夹。新增一种终端时在这里加一项。 */
+const OTHER_SOURCES: { kind: string; label: MessageKey; hint: MessageKey; icon: ReactNode; run: () => Promise<number | null> }[] = [
+  { kind: "finalshell", label: "conn.importFinalShell", hint: "conn.importFinalShellHint", icon: <FolderInput size={16} />, run: connApi.importFinalShellDir },
+  { kind: "moba", label: "conn.importMobaXterm", hint: "conn.importMobaXtermHint", icon: <FileInput size={16} />, run: connApi.importMobaXterm },
+  { kind: "openssh", label: "conn.importSshConfig", hint: "conn.importSshConfigHint", icon: <FileInput size={16} />, run: connApi.importSshConfig },
+  { kind: "xshell", label: "conn.importXshell", hint: "conn.importXshellHint", icon: <FolderInput size={16} />, run: connApi.importXshell },
+  { kind: "securecrt", label: "conn.importSecureCrt", hint: "conn.importSecureCrtHint", icon: <FolderInput size={16} />, run: connApi.importSecureCrt },
 ];
 
 function useCollapsed(key: string) {
@@ -190,9 +191,9 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
     else setDeleting(c);
   };
 
-  const importOthers = (kind: OtherImport) =>
+  const importOthers = (load: () => Promise<number | null>) =>
     run(async () => {
-      const n = kind === "finalshell" ? await connApi.importFinalShellDir() : await connApi.importMobaXterm();
+      const n = await load();
       if (n !== null) toast.success(t("conn.imported", { count: n }));
     });
 
@@ -452,7 +453,7 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
               className="flex items-center gap-3 rounded-lg px-2 py-2 text-left hover:bg-subtle"
               onClick={() => {
                 setOtherOpen(false);
-                importOthers(src.kind);
+                importOthers(src.run);
               }}
             >
               <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-subtle text-muted">{src.icon}</span>

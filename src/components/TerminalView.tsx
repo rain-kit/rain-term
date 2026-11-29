@@ -12,6 +12,7 @@ import { errorMessage, sessionApi, settingsApi } from "../lib/api";
 import { clickMovesCursor } from "../lib/clickMove";
 import { devTimer } from "../lib/devTimer";
 import { useI18n } from "../lib/i18n";
+import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
 import { useSettings, useToast } from "../lib/store";
 import { isLightScheme, terminalTheme } from "../lib/terminalThemes";
 import type { SessionClosed, TerminalSettings } from "../lib/types";
@@ -165,6 +166,8 @@ function TerminalView({
   onCwdRef.current = onCwd;
 
   const [status, setStatus] = useState<{ s: TermStatus; message?: string }>({ s: "connecting" });
+  const statusRef = useRef(status.s);
+  statusRef.current = status.s;
   const [pasting, setPasting] = useState<string | null>(null);
   const [finding, setFinding] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number; selected: boolean } | null>(null);
@@ -303,6 +306,20 @@ function TerminalView({
     connect();
     xt.focus();
   };
+  const reconnectRef = useRef(reconnect);
+  reconnectRef.current = reconnect;
+
+  // 断开后焦点不在终端里时（点过状态栏、侧栏标题等），按回车也重新连接；焦点在 SFTP 侧栏里时留给侧栏。
+  useEffect(() => {
+    if (!active || status.s !== "closed") return;
+    const fn = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !isReconnectEnter(e) || isEditable(e.target) || inSftpPanel(e.target)) return;
+      e.preventDefault();
+      reconnectRef.current();
+    };
+    window.addEventListener("keydown", fn);
+    return () => window.removeEventListener("keydown", fn);
+  }, [active, status.s]);
 
   const copy = () => {
     const sel = term.current?.getSelection();
@@ -360,6 +377,12 @@ function TerminalView({
     xt.onBinary((d) => send(Uint8Array.from(d, (c) => c.charCodeAt(0))));
     xt.attachCustomKeyEventHandler((e) => {
       if (e.type !== "keydown") return true;
+      // 会话已经结束，回车写不出去；吃掉这次按键，改为重新连接。
+      if (statusRef.current === "closed" && e.key === "Enter") {
+        e.preventDefault();
+        if (isReconnectEnter(e)) reconnectRef.current();
+        return false;
+      }
       const ctrlShift = e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey;
       if (ctrlShift && e.code === "KeyC") {
         e.preventDefault();

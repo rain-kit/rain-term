@@ -50,6 +50,8 @@ enum ImportSource {
     FinalShell,
     /// 会话文件不含密码。
     MobaXterm,
+    /// OpenSSH 配置、Xshell、SecureCRT：密码不导入。
+    Sessions,
 }
 
 pub struct ConnService {
@@ -523,12 +525,50 @@ impl ConnService {
         self.commit_import(conns, ImportSource::MobaXterm)
     }
 
+    /// 导入 OpenSSH 配置文件（通常是 ~/.ssh/config）和它 Include 的文件。
+    pub fn import_ssh_config(&self, path: &Path) -> ApiResult<usize> {
+        self.import_sessions("OpenSSH", |k| super::sshconfig::load(path, k))
+    }
+
+    /// 导入 Xshell 的会话目录或单个 .xsh。
+    pub fn import_xshell(&self, path: &Path) -> ApiResult<usize> {
+        self.import_sessions("Xshell", |k| super::xshell::load(path, k))
+    }
+
+    /// 导入 SecureCRT 的 Sessions 目录或单个会话 .ini。
+    pub fn import_securecrt(&self, path: &Path) -> ApiResult<usize> {
+        self.import_sessions("SecureCRT", |k| super::securecrt::load(path, k))
+    }
+
+    /// 密码不导入；会话引用的私钥文件导入密钥管理，同一个文件只读一次，带密码或读不到的留空，之后再选择密钥。
+    fn import_sessions(
+        &self,
+        source: &str,
+        load: impl FnOnce(&mut super::sessions::ImportKey) -> Option<Vec<Connection>>,
+    ) -> ApiResult<usize> {
+        let mut imported: HashMap<String, Option<String>> = HashMap::new();
+        let mut import_key = |key_path: &str| {
+            imported
+                .entry(key_path.to_string())
+                .or_insert_with(|| {
+                    self.import_key_file(key_path, "")
+                        .inspect_err(|e| warn!(source, path = key_path, err = %e.text(), "私钥没能导入密钥管理"))
+                        .ok()
+                })
+                .clone()
+        };
+        let Some(conns) = load(&mut import_key) else {
+            return Err(error::IMPORT_FAILED.msg(msg!("err.import.invalidFile", "文件格式不正确")));
+        };
+        self.commit_import(conns, ImportSource::Sessions)
+    }
+
     /// 每个连接重新生成 ID，文件内的跳板机引用随之改为新 ID；任何一个连接无效时整体不导入。
     fn commit_import(&self, mut conns: Vec<Connection>, source: ImportSource) -> ApiResult<usize> {
         if conns.is_empty() {
             return Err(error::IMPORT_FAILED.msg(msg!("err.import.empty", "文件中没有连接")));
         }
-        let keep_secrets = source != ImportSource::MobaXterm;
+        let keep_secrets = matches!(source, ImportSource::Rain | ImportSource::FinalShell);
         let now = Local::now();
         let new_ids: Vec<String> = conns.iter().map(|_| new_id()).collect();
         let mut ids: HashMap<String, String> = HashMap::new();
@@ -1221,6 +1261,56 @@ win=#91#4%10.0.0.3%3389%admin%
         assert_eq!(key_of("a"), keys[0].id);
         assert_eq!(key_of("b"), keys[0].id);
         assert_eq!(key_of("c"), "", "读不到的私钥文件留空，之后再选择密钥");
+    }
+
+    #[test]
+    fn import_session_sources_without_passwords() {
+        let f = fixture();
+        let key = write_file(&f, "id_test", &keyfile::generate(KeyKind::Ed25519, "", "").unwrap());
+        let locked = write_file(&f, "id_locked", &keyfile::generate(KeyKind::Ed25519, "", "pw").unwrap());
+        let (key, locked) = (key.display().to_string(), locked.display().to_string());
+
+        let config = format!(
+            "Host jump\n  HostName 10.0.0.1\n  User ops\n  IdentityFile \"{key}\"\nHost db\n  HostName 10.0.0.2\n  User root\n  IdentityFile \"{locked}\"\n  ProxyJump jump\nHost tel\n  HostName 10.0.0.3\n"
+        );
+        let path = write_file(&f, "config", &config);
+        assert_eq!(f.svc.import_ssh_config(&path).unwrap(), 3);
+
+        let xsh = format!(
+            "[CONNECTION]\nProtocol=SSH\nHost=10.0.1.1\n[CONNECTION:AUTHENTICATION]\nUserName=x\nUserKey={key}\nPassword=secret-xshell\n"
+        );
+        let xdir = f.dir.join("xshell");
+        std::fs::create_dir_all(xdir.join("组")).unwrap();
+        std::fs::write(xdir.join("组").join("x1.xsh"), xsh).unwrap();
+        std::fs::write(xdir.join("t.xsh"), "[CONNECTION]\nProtocol=TELNET\nHost=10.0.1.2\n").unwrap();
+        assert_eq!(f.svc.import_xshell(&xdir).unwrap(), 1);
+
+        let crt = "S:\"Protocol Name\"=SSH2\nS:\"Hostname\"=10.0.2.1\nS:\"Username\"=c\nS:\"Password V2\"=02:secret-crt\n";
+        let crt_path = write_file(&f, "c1.ini", crt);
+        assert_eq!(f.svc.import_securecrt(&crt_path).unwrap(), 1);
+
+        let list = f.svc.list().unwrap();
+        assert!(!list.iter().any(|v| v.has_password));
+        let raw = std::fs::read_to_string(f.dir.join("connections.json")).unwrap();
+        assert!(!raw.contains("secret"), "密码没有写进保存结果");
+        let keys = f.svc.keys.list().unwrap();
+        assert_eq!(keys.len(), 1, "带密码的私钥不导入，同一个文件只导入一次");
+        let conn = |name: &str| list.iter().find(|v| v.conn.name == name).unwrap().conn.clone();
+        assert_eq!(ssh_of(&conn("jump")).key_id, keys[0].id);
+        assert_eq!(ssh_of(&conn("x1")).key_id, keys[0].id);
+        assert_eq!(conn("x1").group, "组");
+        let db = conn("db");
+        assert_eq!((ssh_of(&db).auth, ssh_of(&db).user.as_str()), (AuthType::Password, "root"));
+        assert_eq!(db.jump_ref(), Some(conn("jump").id.as_str()));
+
+        let empty = write_file(&f, "empty.ini", "");
+        assert_eq!(f.svc.import_securecrt(&empty).unwrap_err().msg.i18n, "err.import.invalidFile");
+        let only_tel = f.dir.join("tel");
+        std::fs::create_dir_all(&only_tel).unwrap();
+        std::fs::write(only_tel.join("t.xsh"), "[CONNECTION]\nProtocol=TELNET\nHost=h\n").unwrap();
+        assert_eq!(f.svc.import_xshell(&only_tel).unwrap_err().msg.i18n, "err.import.empty");
+        let note = write_file(&f, "note.txt", "hello");
+        assert_eq!(f.svc.import_ssh_config(&note).unwrap_err().msg.i18n, "err.import.invalidFile");
     }
 
     #[test]

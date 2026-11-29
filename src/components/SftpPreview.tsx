@@ -1,12 +1,12 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { Copy, Download, LoaderCircle, RotateCw } from "lucide-react";
+import { Copy, Download, LoaderCircle, RotateCw, Save } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { errorMessage } from "../lib/api";
 import { formatBytes } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "../lib/store";
-import type { FileEntry, FilePreview } from "../lib/types";
-import { Button, cx, Dialog, Switch } from "./ui";
+import type { FileEntry, FilePreview, FileSaved } from "../lib/types";
+import { Button, Confirm, cx, Dialog, Switch } from "./ui";
 
 const WRAP_KEY = "sftp.previewWrap";
 /** 与后端 service/sftp.rs 的 PREVIEW_LIMIT 一致。 */
@@ -40,33 +40,64 @@ export function previewable(name: string) {
   return dot > 0 && TEXT_EXTS.has(n.slice(dot + 1));
 }
 
-/** 预览 SFTP 上的文本文件：只读，大文件只显示开头部分。 */
+/** 换行符统一成 \n 后的行数，末尾的换行不算一行。 */
+function countLines(text: string) {
+  if (!text) return 0;
+  const n = text.split("\n").length;
+  return text.endsWith("\n") ? n - 1 : n;
+}
+
+/**
+ * 预览 SFTP 上的文本文件，大文件只显示开头部分。editable 时完整读入的文本文件可以修改并保存回服务器；
+ * 编辑框会把 \r\n 收成 \n，保存时按打开时的换行还原。
+ */
 export default function SftpPreview({
   entry,
+  editable,
   read,
+  save,
+  saveConfirm,
+  onSaved,
   onDownload,
   onClose,
 }: {
   entry: FileEntry | null;
+  /** 打开时工具里的“编辑文本文件”是否开着；窗口打开后不再跟着设置变化。 */
+  editable: boolean;
   read: (path: string) => Promise<FilePreview>;
+  save: (path: string, text: string, size: number, mtime?: number) => Promise<FileSaved>;
+  /** 保存前要用户确认时的说明（生产环境、root 身份），不用确认时为空。 */
+  saveConfirm?: string;
+  onSaved: () => void;
   onDownload: (e: FileEntry) => void;
   onClose: () => void;
 }) {
   const { t } = useI18n();
   const toast = useToast();
   const [data, setData] = useState<FilePreview | null>(null);
+  /** 编辑框里的内容，换行已统一成 \n。 */
+  const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  /** 有未保存的修改时，关闭或刷新前先问要不要放弃。 */
+  const [discarding, setDiscarding] = useState<"close" | "reload" | null>(null);
+  const [confirmSave, setConfirmSave] = useState(false);
   const [wrap, setWrap] = useState(() => localStorage.getItem(WRAP_KEY) === "1");
   const seq = useRef(0);
   const textEl = useRef<HTMLPreElement>(null);
+  const gutterEl = useRef<HTMLPreElement>(null);
 
   const load = (path: string) => {
     const my = ++seq.current;
     setLoading(true);
     setError(null);
     read(path)
-      .then((d) => my === seq.current && setData(d))
+      .then((d) => {
+        if (my !== seq.current) return;
+        setData(d);
+        setDraft(d.text.replace(/\r\n/g, "\n"));
+      })
       .catch((e) => {
         if (my !== seq.current) return;
         setData(null);
@@ -77,15 +108,19 @@ export default function SftpPreview({
 
   useEffect(() => {
     setData(null);
+    setDiscarding(null);
+    setConfirmSave(false);
     if (entry) load(entry.path);
     else seq.current++;
   }, [entry?.path]);
 
-  const lines = useMemo(() => {
-    if (!data?.text) return 0;
-    const n = data.text.split("\n").length;
-    return data.text.endsWith("\n") ? n - 1 : n;
-  }, [data]);
+  const canEdit = editable && !!data && !data.truncated;
+  const crlf = useMemo(() => !!data?.text.includes("\r\n"), [data]);
+  const base = useMemo(() => data?.text.replace(/\r\n/g, "\n") ?? "", [data]);
+  const dirty = canEdit && draft !== base;
+  const shown = canEdit ? draft : (data?.text ?? "");
+
+  const lines = useMemo(() => countLines(shown), [shown]);
   const gutter = useMemo(() => Array.from({ length: lines }, (_, i) => i + 1).join("\n"), [lines]);
 
   const toggleWrap = (v: boolean) => {
@@ -93,16 +128,41 @@ export default function SftpPreview({
     localStorage.setItem(WRAP_KEY, v ? "1" : "0");
   };
 
-  const copy = () => data && writeText(data.text).then(() => toast.success(t("sftp.contentCopied")), toast.error);
+  const copy = () => data && writeText(shown).then(() => toast.success(t("sftp.contentCopied")), toast.error);
+
+  const requestClose = () => (dirty ? setDiscarding("close") : onClose());
+  const requestReload = () => entry && (dirty ? setDiscarding("reload") : load(entry.path));
+
+  const doSave = async () => {
+    if (!entry || !data || saving) return;
+    const text = crlf ? draft.replace(/\n/g, "\r\n") : draft;
+    setSaving(true);
+    try {
+      const r = await save(entry.path, text, data.size, data.mtime);
+      setData({ ...data, text, size: r.size, mtime: r.mtime });
+      toast.success(t("sftp.saved"));
+      onSaved();
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const requestSave = () => {
+    if (!dirty || saving) return;
+    if (saveConfirm) setConfirmSave(true);
+    else doSave();
+  };
 
   return (
     <Dialog
       open={!!entry}
-      onClose={onClose}
+      onClose={requestClose}
       width="max-w-5xl"
       title={
         <span className="break-all" title={entry?.path}>
           {entry?.name}
+          {dirty && <span className="ml-2 text-xs font-normal text-amber-600 dark:text-amber-400">{t("sftp.modified")}</span>}
         </span>
       }
       footer={
@@ -118,13 +178,13 @@ export default function SftpPreview({
                 {data.truncated && (
                   <span className="text-amber-600 dark:text-amber-400">
                     {" · "}
-                    {t("sftp.previewTruncated", { size: formatBytes(PREVIEW_LIMIT) })}
+                    {t(editable ? "sftp.previewTruncatedReadOnly" : "sftp.previewTruncated", { size: formatBytes(PREVIEW_LIMIT) })}
                   </span>
                 )}
               </span>
             )}
           </div>
-          <Button icon={<RotateCw size={14} className={cx(loading && "animate-spin")} />} disabled={loading} onClick={() => entry && load(entry.path)}>
+          <Button icon={<RotateCw size={14} className={cx(loading && "animate-spin")} />} disabled={loading || saving} onClick={requestReload}>
             {t("sftp.refresh")}
           </Button>
           <Button icon={<Copy size={14} />} disabled={!data} onClick={copy}>
@@ -133,9 +193,50 @@ export default function SftpPreview({
           <Button icon={<Download size={14} />} onClick={() => entry && onDownload(entry)}>
             {t("sftp.download")}
           </Button>
+          {canEdit && (
+            <Button
+              variant="primary"
+              icon={saving ? <LoaderCircle size={14} className="animate-spin" /> : <Save size={14} />}
+              disabled={!dirty || saving}
+              onClick={requestSave}
+            >
+              {t("sftp.save")}
+            </Button>
+          )}
         </>
       }
     >
+      {canEdit ? (
+        <div className="flex h-[65vh] overflow-hidden rounded-lg border border-line bg-subtle/40 font-mono text-xs leading-5">
+          {!wrap && lines > 0 && (
+            <pre ref={gutterEl} className="shrink-0 overflow-hidden border-r border-line bg-subtle px-2 pt-2 pb-8 text-right text-muted select-none">
+              {gutter}
+            </pre>
+          )}
+          <textarea
+            autoFocus
+            spellCheck={false}
+            autoCorrect="off"
+            autoCapitalize="off"
+            wrap={wrap ? "soft" : "off"}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onScroll={(e) => {
+              if (gutterEl.current) gutterEl.current.scrollTop = e.currentTarget.scrollTop;
+            }}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s") {
+                e.preventDefault();
+                requestSave();
+              }
+            }}
+            className={cx(
+              "min-w-0 flex-1 resize-none bg-transparent px-3 py-2 text-ink outline-none",
+              wrap ? "break-all whitespace-pre-wrap" : "whitespace-pre",
+            )}
+          />
+        </div>
+      ) : (
       <div
         tabIndex={0}
         onKeyDown={(e) => {
@@ -168,6 +269,30 @@ export default function SftpPreview({
           </div>
         )}
       </div>
+      )}
+
+      <Confirm
+        open={discarding !== null}
+        title={t("sftp.discardTitle")}
+        message={t("sftp.discardMessage")}
+        confirmText={t("sftp.discard")}
+        danger
+        onConfirm={() => {
+          if (discarding === "close") onClose();
+          else if (entry) load(entry.path);
+        }}
+        onClose={() => setDiscarding(null)}
+      />
+
+      <Confirm
+        open={confirmSave}
+        title={t("sftp.saveConfirmTitle")}
+        message={saveConfirm ?? ""}
+        confirmText={t("sftp.save")}
+        danger
+        onConfirm={doSave}
+        onClose={() => setConfirmSave(false)}
+      />
     </Dialog>
   );
 }

@@ -40,6 +40,7 @@ export default function SidePanel({
 
   return (
     <aside
+      data-panel={mode}
       className={cx(
         "relative flex min-h-0 min-w-0 shrink-0 flex-col border-line bg-surface/60",
         bottom ? "border-t" : "border-l",

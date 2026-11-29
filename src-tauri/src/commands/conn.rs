@@ -168,6 +168,63 @@ pub async fn conn_import_moba(app: AppHandle, s: S<'_>) -> ApiResult<Option<usiz
     s.conns.import_mobaxterm(&path).map(Some)
 }
 
+/// 选择 OpenSSH 配置文件（通常是 ~/.ssh/config）并导入。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_ssh_config(app: AppHandle, s: S<'_>) -> ApiResult<Option<usize>> {
+    let mut dlg = app.dialog().file().set_title(pick([
+        "选择 OpenSSH 配置文件（通常是 ~/.ssh/config）",
+        "選擇 OpenSSH 設定檔（通常是 ~/.ssh/config）",
+        "Choose an OpenSSH config file (usually ~/.ssh/config)",
+    ]));
+    if let Some(dir) = dirs::home_dir().map(|h| h.join(".ssh")).filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    let Some(path) = choose(dlg, false).await else {
+        return Ok(None);
+    };
+    s.conns.import_ssh_config(&path).map(Some)
+}
+
+/// 选择 Xshell 的会话目录并导入。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_xshell(app: AppHandle, s: S<'_>) -> ApiResult<Option<usize>> {
+    let mut dlg = app.dialog().file().set_title(pick([
+        "选择 Xshell 会话目录",
+        "選擇 Xshell 工作階段目錄",
+        "Choose the Xshell sessions folder",
+    ]));
+    if let Some(dir) = dirs::document_dir()
+        .map(|d| d.join("NetSarang Computer"))
+        .filter(|d| d.is_dir())
+    {
+        dlg = dlg.set_directory(dir);
+    }
+    let Some(path) = choose_folder(dlg).await else {
+        return Ok(None);
+    };
+    s.conns.import_xshell(&path).map(Some)
+}
+
+/// 选择 SecureCRT 的 Sessions 目录并导入。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_securecrt(app: AppHandle, s: S<'_>) -> ApiResult<Option<usize>> {
+    let mut dlg = app.dialog().file().set_title(pick([
+        "选择 SecureCRT 的 Sessions 目录",
+        "選擇 SecureCRT 的 Sessions 目錄",
+        "Choose the SecureCRT Sessions folder",
+    ]));
+    if let Some(dir) = dirs::config_dir()
+        .map(|d| d.join("VanDyke").join("Config").join("Sessions"))
+        .filter(|d| d.is_dir())
+    {
+        dlg = dlg.set_directory(dir);
+    }
+    let Some(path) = choose_folder(dlg).await else {
+        return Ok(None);
+    };
+    s.conns.import_securecrt(&path).map(Some)
+}
+
 async fn choose_folder(dlg: FileDialogBuilder<Wry>) -> Option<PathBuf> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     dlg.pick_folder(move |p| {

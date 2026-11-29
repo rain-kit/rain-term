@@ -6,8 +6,8 @@ use crate::app::AppState;
 use crate::error::ApiResult;
 use crate::i18n::pick;
 use crate::service::sftp::{
-    AutoSizeEnd, DirSize, Listing, OpenOptions, Opened, Preview, SftpEvent, SftpSink, SizedDir,
-    Transfer,
+    AutoSizeEnd, DirSize, Listing, OpenOptions, Opened, Preview, Saved, SftpEvent, SftpSink,
+    SizedDir, Transfer,
 };
 
 type S<'a> = State<'a, AppState>;
@@ -52,6 +52,19 @@ pub async fn sftp_remove(s: S<'_>, id: String, paths: Vec<String>) -> ApiResult<
 #[tauri::command]
 pub async fn sftp_preview(s: S<'_>, id: String, path: String) -> ApiResult<Preview> {
     s.sftp.preview(&id, &path).await
+}
+
+/// 把编辑后的文本写回文件；size、mtime 是打开时预览给出的值，文件之后被改过时拒绝。
+#[tauri::command]
+pub async fn sftp_save(
+    s: S<'_>,
+    id: String,
+    path: String,
+    text: String,
+    size: u64,
+    mtime: Option<u32>,
+) -> ApiResult<Saved> {
+    s.sftp.save(&id, &path, &text, size, mtime).await
 }
 
 /// 计算目录大小；被取消时返回 null。
