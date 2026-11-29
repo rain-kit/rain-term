@@ -22,9 +22,16 @@ pub async fn conn_get(s: S<'_>, id: String) -> ApiResult<ConnView> {
     s.conns.get(&id)
 }
 
+/// 保存连接；地址、用户、密码、私钥、跳板机等改了时，重启经过它的运行中隧道。
 #[tauri::command]
 pub async fn conn_save(s: S<'_>, req: SaveConnReq) -> ApiResult<ConnView> {
-    s.conns.save(req)
+    let id = req.conn.id.clone();
+    let before = (!id.is_empty()).then(|| s.conns.dial_params(&id)).flatten();
+    let v = s.conns.save(req)?;
+    if before.is_some() && before != s.conns.dial_params(&id) {
+        s.tunnels.restart_by_conn(&id).await;
+    }
+    Ok(v)
 }
 
 #[tauri::command]
@@ -34,7 +41,11 @@ pub async fn conn_duplicate(s: S<'_>, id: String) -> ApiResult<ConnView> {
 
 #[tauri::command]
 pub async fn conn_delete(s: S<'_>, id: String) -> ApiResult<()> {
-    s.conns.delete(&id)
+    s.conns.delete(&id)?;
+    for tid in s.tunnels.delete_by_conn(&id).await {
+        s.traffic.remove(&tid);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -61,7 +72,7 @@ pub struct ExportResult {
     counts: Counts,
 }
 
-/// 选择保存位置，把连接、密钥、用户、工具配置和系统设置导出到一个文件，ids 为空时导出全部。
+/// 选择保存位置，把连接、密钥、用户、工具配置和系统设置导出到一个文件，ids 为空时导出全部（含隧道）。
 /// 私钥和密码用 password 加密。取消时返回 None。
 #[tauri::command]
 pub async fn conn_export(
@@ -84,8 +95,9 @@ pub async fn conn_export(
         return Ok(None);
     };
     let cfg = s.config.lock().unwrap().clone();
+    let tunnels = if ids.is_empty() { s.tunnels.export()? } else { Vec::new() };
     let conns = s.conns.clone();
-    let (text, counts) = tokio::task::spawn_blocking(move || conns.export(&ids, &cfg, &password))
+    let (text, counts) = tokio::task::spawn_blocking(move || conns.export(&ids, &cfg, &password, tunnels))
         .await
         .map_err(|e| error::SERVICE_ERROR.cause(e))??;
     crate::util::write_file_atomic(&path, text.as_bytes())
@@ -128,12 +140,11 @@ pub async fn conn_import(app: AppHandle, s: S<'_>, path: String, password: Strin
     let r = tokio::task::spawn_blocking(move || conns.import(&text, &password))
         .await
         .map_err(|e| error::SERVICE_ERROR.cause(e))??;
+    let mut counts = r.counts;
+    counts.tunnels = s.tunnels.import(r.tunnels)?;
     let settings = r.tools.is_some() || r.settings.is_some();
     super::settings::import_config(&app, &s, r.tools, r.settings)?;
-    Ok(ImportResult {
-        counts: r.counts,
-        settings,
-    })
+    Ok(ImportResult { counts, settings })
 }
 
 /// 选择 FinalShell 的数据目录（或其中的 conn 目录）并导入。取消时返回 None。

@@ -1,7 +1,18 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { accountApi, connApi, errorMessage, events, hostKeyApi, keyApi, settingsApi, updateApi } from "./api";
+import { accountApi, connApi, errorMessage, events, hostKeyApi, keyApi, settingsApi, tunnelApi, updateApi } from "./api";
 import { setLanguage, t } from "./i18n";
-import type { AccountView, ConnView, HostKeyPrompt, Settings, SettingsInput, SshKey, UpdateInfo } from "./types";
+import type {
+  AccountView,
+  ConnView,
+  HostKeyPrompt,
+  Settings,
+  SettingsInput,
+  SshKey,
+  Traffic,
+  TrafficPoint,
+  TunnelView,
+  UpdateInfo,
+} from "./types";
 
 // ---------- 提示 ----------
 
@@ -245,6 +256,123 @@ function AccountsProvider({ children }: { children: ReactNode }) {
   return <AccountsContext.Provider value={value}>{children}</AccountsContext.Provider>;
 }
 
+// ---------- 隧道 ----------
+
+/** 隧道窗口的打开状态；newForConn 表示打开后直接新建一条经由这个连接的隧道。 */
+export interface TunnelsDialogState {
+  open: boolean;
+  newForConn?: string;
+}
+
+interface TunnelsCtx {
+  tunnels: TunnelView[];
+  loaded: boolean;
+  refresh: () => Promise<void>;
+  /** 本地先调整顺序再提交，拖动时界面不闪动。 */
+  reorder: (ids: string[]) => Promise<void>;
+  dialog: TunnelsDialogState;
+  openDialog: (newForConn?: string) => void;
+  closeDialog: () => void;
+}
+
+const TunnelsContext = createContext<TunnelsCtx>(null!);
+export const useTunnels = () => useContext(TunnelsContext);
+
+/** 隧道列表和状态，顶栏的隧道按钮也要用，所以一直挂着；流量另见 TrafficProvider。 */
+function TunnelsProvider({ children }: { children: ReactNode }) {
+  const toast = useToast();
+  const [tunnels, setTunnels] = useState<TunnelView[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [dialog, setDialog] = useState<TunnelsDialogState>({ open: false });
+  const openDialog = useCallback((newForConn?: string) => setDialog({ open: true, newForConn }), []);
+  const closeDialog = useCallback(() => setDialog({ open: false }), []);
+
+  const refresh = useCallback(async () => {
+    try {
+      setTunnels(await tunnelApi.list());
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setLoaded(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    const offs = [
+      events.onTunnelChanged(refresh),
+      events.onTunnelStatus((s) => setTunnels((list) => list.map((x) => (x.id === s.tunnelId ? { ...x, status: s } : x)))),
+    ];
+    return () => offs.forEach((f) => f());
+  }, [refresh]);
+
+  const reorder = useCallback(
+    async (ids: string[]) => {
+      setTunnels((list) => ids.map((id) => list.find((x) => x.id === id)!).filter(Boolean));
+      try {
+        await tunnelApi.reorder(ids);
+      } catch (e) {
+        toast.error(e);
+        refresh();
+      }
+    },
+    [refresh],
+  );
+
+  const value = useMemo(
+    () => ({ tunnels, loaded, refresh, reorder, dialog, openDialog, closeDialog }),
+    [tunnels, loaded, refresh, reorder, dialog, openDialog, closeDialog],
+  );
+  return <TunnelsContext.Provider value={value}>{children}</TunnelsContext.Provider>;
+}
+
+const openConnListeners = new Set<(id: string) => void>();
+
+/** 打开这个连接的标签并切回终端页（例如隧道卡片的“打开终端”），由终端页处理。 */
+export const requestOpenConn = (id: string) => openConnListeners.forEach((f) => f(id));
+
+export function onOpenConnRequest(fn: (id: string) => void) {
+  openConnListeners.add(fn);
+  return () => {
+    openConnListeners.delete(fn);
+  };
+}
+
+// ---------- 隧道流量 ----------
+
+/** 与后端 service/traffic.rs 的 HISTORY_SIZE 一致。 */
+export const HISTORY_SIZE = 90;
+
+interface TrafficCtx {
+  current: Traffic | null;
+  history: TrafficPoint[];
+}
+
+const TrafficContext = createContext<TrafficCtx>({ current: null, history: [] });
+export const useTraffic = () => useContext(TrafficContext);
+
+/** 实时流量，只在隧道窗口里挂载：打开时先拉一次最近 90 秒，之后跟着每秒的事件更新。 */
+export function TrafficProvider({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<TrafficCtx>({ current: null, history: [] });
+  useEffect(() => {
+    Promise.all([tunnelApi.traffic(), tunnelApi.trafficHistory()])
+      .then(([c, h]) =>
+        setState((s) => {
+          const last = h.length ? h[h.length - 1].t : 0;
+          return { current: s.current ?? c, history: [...h, ...s.history.filter((p) => p.t > last)].slice(-HISTORY_SIZE) };
+        }),
+      )
+      .catch(() => {});
+    return events.onTunnelTraffic((tr) =>
+      setState((s) => ({
+        current: tr,
+        history: [...s.history.slice(-(HISTORY_SIZE - 1)), { t: Date.now(), up: tr.up, down: tr.down }],
+      })),
+    );
+  }, []);
+  return <TrafficContext.Provider value={state}>{children}</TrafficContext.Provider>;
+}
+
 // ---------- 主机指纹确认 ----------
 
 interface HostKeyCtx {
@@ -408,7 +536,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           <KeysProvider>
             <AccountsProvider>
               <UpdateProvider>
-                <HostKeyProvider>{children}</HostKeyProvider>
+                <TunnelsProvider>
+                  <HostKeyProvider>{children}</HostKeyProvider>
+                </TunnelsProvider>
               </UpdateProvider>
             </AccountsProvider>
           </KeysProvider>

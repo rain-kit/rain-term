@@ -1,13 +1,15 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::config::AppConfig;
 use crate::core::rdp::cert::CertStore;
 use crate::core::ssh::known_hosts::HostKeyStore;
 use crate::events::{self, EventSink};
+use crate::logging;
 use crate::secrets::{FileBackend, Secrets};
 use crate::service::accounts::AccountService;
 use crate::service::conn::ConnService;
@@ -18,10 +20,15 @@ use crate::service::pool::ClientPool;
 use crate::service::rdp::RdpService;
 use crate::service::session::SessionService;
 use crate::service::sftp::SftpService;
+use crate::service::traffic::{TrafficService, UsageStore};
+use crate::service::tunnel::{TunnelService, Tuning};
 use crate::service::workspace::WorkspaceService;
-use crate::store::ConnStore;
+use crate::store::{ConnStore, TunnelStore};
 use crate::update::{self, Updater};
 use crate::{tray, window};
+
+/// 每日流量写盘间隔（秒），退出时也会写一次。
+const USAGE_SAVE_SECS: u64 = 60;
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -35,12 +42,19 @@ pub struct AppState {
     pub sftp: Arc<SftpService>,
     pub rdp: Arc<RdpService>,
     pub monitor: Arc<MonitorService>,
+    pub tunnels: Arc<TunnelService>,
+    pub traffic: TrafficService,
     pub workspace: WorkspaceService,
     pub updater: Updater,
 }
 
 impl AppState {
+    pub fn log_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
     /// 关闭全部终端会话、SFTP 面板、远程桌面、服务器监控和 SSH 连接。
+    /// 隧道不受影响，留在托盘时照常转发，退出程序时才停止。
     pub fn close_all(&self) {
         self.sessions.close_all();
         self.sftp.close_all();
@@ -86,8 +100,15 @@ pub fn setup(
         ConnStore::new(data_dir.join("connections.json")),
         Secrets::new(Box::new(FileBackend::open(&data_dir)?)),
         host_keys.clone(),
-        sink,
+        sink.clone(),
     ));
+    let tunnels = TunnelService::new(
+        TunnelStore::new(data_dir.join("tunnels.json")),
+        conns.clone(),
+        sink,
+        Tuning::default(),
+    );
+    let traffic = TrafficService::new(UsageStore::open(data_dir.join("tunnel_traffic.json")));
     let keys = conns.keys().clone();
     let accounts = conns.accounts().clone();
     let pool = ClientPool::new(conns.clone());
@@ -110,13 +131,22 @@ pub fn setup(
         sftp,
         rdp,
         monitor,
+        tunnels: tunnels.clone(),
+        traffic,
         workspace,
         updater,
+    });
+
+    let log_app = handle.clone();
+    logging::ring().set_listener(move |e| {
+        let _ = log_app.emit(events::LOG, e);
     });
 
     if let Err(e) = tray::create(&handle) {
         error!(err = %e, "创建托盘图标失败");
     }
+    let tray_app = handle.clone();
+    tunnels.on_change(move || tray::refresh_soon(&tray_app));
     update::spawn(handle.clone());
 
     if silent {
@@ -124,7 +154,36 @@ pub fn setup(
     } else {
         window::show_main(&handle);
     }
+
+    spawn_traffic(handle.clone());
+    tauri::async_runtime::spawn(async move {
+        for (name, err) in tunnels.start_auto().await {
+            warn!(tunnel = %name, err = err.text(), "自动启动隧道失败");
+        }
+    });
     Ok(())
+}
+
+/// 每秒采样一次隧道流量。只在有隧道运行时推送，最后一条停止后再推一次清零。
+fn spawn_traffic(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut was_running = false;
+        for n in 1u64.. {
+            tick.tick().await;
+            let st = app.state::<AppState>();
+            let running = st.tunnels.snapshot_running();
+            let tr = st.traffic.sample(&running);
+            if !running.is_empty() || was_running {
+                let _ = app.emit(events::TUNNEL_TRAFFIC, tr);
+            }
+            was_running = !running.is_empty();
+            if n % USAGE_SAVE_SECS == 0 {
+                st.traffic.save_usage();
+            }
+        }
+    });
 }
 
 pub fn on_run_event(app: &AppHandle, ev: RunEvent) {
@@ -155,6 +214,14 @@ pub fn on_run_event(app: &AppHandle, ev: RunEvent) {
         RunEvent::Exit => {
             if let Some(s) = app.try_state::<AppState>() {
                 s.close_all();
+                let tunnels = s.tunnels.clone();
+                tauri::async_runtime::block_on(async move {
+                    let stop = tokio::time::timeout(Duration::from_secs(10), tunnels.stop_all());
+                    if stop.await.is_err() {
+                        warn!("停止隧道超时，直接退出");
+                    }
+                });
+                s.traffic.flush();
             }
             info!("程序退出");
         }

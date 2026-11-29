@@ -9,5 +9,6 @@ pub mod rdp;
 pub mod settings;
 pub mod sftp;
 pub mod ssh;
+pub mod tunnel;
 pub mod update;
 pub mod workspace;

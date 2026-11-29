@@ -5,7 +5,7 @@ use tauri_plugin_opener::OpenerExt;
 use tracing::info;
 
 use crate::app::AppState;
-use crate::config::{self, AppConfig, TerminalConfig, ToolsConfig};
+use crate::config::{self, AppConfig, TerminalConfig, ToolsConfig, TunnelConfig};
 use crate::error::{self, ApiResult};
 use crate::events;
 use crate::i18n;
@@ -23,6 +23,7 @@ pub struct SettingsView {
     system_language: &'static str,
     terminal: TerminalConfig,
     tools: ToolsConfig,
+    tunnel: TunnelConfig,
     close_to_tray: bool,
     minimize_action: String,
     silent_start: bool,
@@ -41,6 +42,9 @@ pub struct SettingsInput {
     /// 不传时保持不变。
     #[serde(default)]
     tools: Option<ToolsConfig>,
+    /// 不传时保持不变。
+    #[serde(default)]
+    tunnel: Option<TunnelConfig>,
     close_to_tray: bool,
     minimize_action: String,
     silent_start: bool,
@@ -54,6 +58,7 @@ fn settings_view(app: &AppHandle, s: &AppState) -> SettingsView {
         system_language: i18n::system().tag(),
         terminal: cfg.terminal,
         tools: cfg.tools,
+        tunnel: cfg.tunnel,
         close_to_tray: cfg.app.close_to_tray,
         minimize_action: cfg.app.minimize_action,
         silent_start: cfg.app.silent_start,
@@ -81,6 +86,9 @@ pub async fn settings_save(
     }
     if let Some(t) = input.tools {
         cfg.tools = t;
+    }
+    if let Some(t) = input.tunnel {
+        cfg.tunnel = t;
     }
     cfg.app.close_to_tray = input.close_to_tray;
     cfg.app.minimize_action = input.minimize_action;
@@ -139,6 +147,9 @@ pub(super) fn import_config(
     if let Some(settings) = settings {
         cfg.ui = settings.ui;
         cfg.terminal = settings.terminal;
+        if let Some(t) = settings.tunnel {
+            cfg.tunnel = t;
+        }
     }
     if cfg == old {
         return Ok(());

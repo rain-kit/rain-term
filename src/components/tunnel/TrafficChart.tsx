@@ -1,0 +1,122 @@
+import { useEffect, useRef, useState } from "react";
+import { formatRate } from "../../lib/format";
+import { useI18n } from "../../lib/i18n";
+import { HISTORY_SIZE, useSettings } from "../../lib/store";
+import type { TrafficPoint } from "../../lib/types";
+
+// 取一个整齐的纵轴上限，避免刻度跳来跳去。
+export function niceMax(v: number): number {
+  const min = 1024;
+  if (v <= min) return min;
+  const exp = Math.pow(2, Math.ceil(Math.log2(v)));
+  return exp * 0.75 >= v ? exp * 0.75 : exp;
+}
+
+/** 与 index.css 的 --color-up、--color-down 一致。 */
+export const COLORS = { up: "#f59e0b", down: "#10b981" };
+
+function withAlpha(hex: string, a: number) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+}
+
+/** 画一条平滑折线，下方填充到 bottom 的渐变。 */
+export function drawSeries(
+  ctx: CanvasRenderingContext2D,
+  pts: (readonly [number, number])[],
+  color: string,
+  top: number,
+  bottom: number,
+) {
+  if (pts.length < 2) return;
+  const path = new Path2D();
+  path.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) {
+    const [x0, y0] = pts[i - 1];
+    const [x1, y1] = pts[i];
+    const mx = (x0 + x1) / 2;
+    path.bezierCurveTo(mx, y0, mx, y1, x1, y1);
+  }
+  const area = new Path2D(path);
+  area.lineTo(pts[pts.length - 1][0], bottom);
+  area.lineTo(pts[0][0], bottom);
+  area.closePath();
+  const grad = ctx.createLinearGradient(0, top, 0, bottom);
+  grad.addColorStop(0, withAlpha(color, 0.22));
+  grad.addColorStop(1, withAlpha(color, 0));
+  ctx.fillStyle = grad;
+  ctx.fill(area);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.lineJoin = "round";
+  ctx.stroke(path);
+}
+
+/** 最近 90 秒的上传、下载速率折线图。 */
+export default function TrafficChart({ history, height }: { history: TrafficPoint[]; height: number }) {
+  const { dark } = useSettings();
+  const { t, locale } = useI18n();
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [width, setWidth] = useState(0);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([entry]) => setWidth(Math.floor(entry.contentRect.width)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || width === 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    const padTop = 20;
+    const padBottom = 6;
+    const plotH = height - padTop - padBottom;
+    const peak = history.reduce((m, p) => Math.max(m, p.up, p.down), 0);
+    const max = niceMax(peak);
+    const step = width / (HISTORY_SIZE - 1);
+    const offset = HISTORY_SIZE - history.length;
+    const xOf = (i: number) => (i + offset) * step;
+    const yOf = (v: number) => padTop + plotH - (Math.min(v, max) / max) * plotH;
+
+    ctx.strokeStyle = dark ? "#2a2f39" : "#e5e7ec";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 4]);
+    for (let i = 0; i <= 3; i++) {
+      const y = Math.round(padTop + (plotH * i) / 3) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    ctx.fillStyle = dark ? "#8b93a1" : "#6b7280";
+    ctx.font = `11px ${getComputedStyle(document.body).fontFamily}`;
+    ctx.textBaseline = "bottom";
+    ctx.fillText(formatRate(max), 2, padTop - 4);
+    ctx.textAlign = "right";
+    ctx.fillText(t("tunnel.chart.seconds", { count: HISTORY_SIZE }), width - 2, padTop - 4);
+    ctx.textAlign = "left";
+
+    for (const key of ["up", "down"] as const) {
+      const pts = history.map((p, i) => [xOf(i), yOf(p[key])] as const);
+      drawSeries(ctx, pts, COLORS[key], padTop, padTop + plotH);
+    }
+  }, [history, width, height, dark, locale]);
+
+  return (
+    <div ref={wrapRef} style={{ width: "100%", height }}>
+      <canvas ref={canvasRef} style={{ width: "100%", height, display: "block" }} />
+    </div>
+  );
+}

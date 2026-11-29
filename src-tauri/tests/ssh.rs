@@ -42,6 +42,7 @@ impl Env {
             trust,
             timeout: WAIT,
             keepalive: None,
+            forwarded: false,
         }
     }
 

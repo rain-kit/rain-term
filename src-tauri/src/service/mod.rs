@@ -13,5 +13,7 @@ pub mod session;
 mod sessions;
 pub mod sftp;
 mod sshconfig;
+pub mod traffic;
+pub mod tunnel;
 pub mod workspace;
 mod xshell;

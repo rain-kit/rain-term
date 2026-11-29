@@ -19,6 +19,14 @@ pub const UPDATE: &str = "update:status";
 pub const UPDATE_PROGRESS: &str = "update:progress";
 /// 点击了托盘菜单里的“发现新版本”，前端打开更新窗口。
 pub const UPDATE_OPEN: &str = "update:open";
+/// 隧道列表变化（新增、修改、删除、排序、导入），前端收到后重新拉取列表。
+pub const TUNNEL_CHANGED: &str = "tunnel:changed";
+/// 单条隧道的状态变化，载荷为 TunnelStatus。
+pub const TUNNEL_STATUS: &str = "tunnel:status";
+/// 每秒一次的隧道流量，载荷为 Traffic。
+pub const TUNNEL_TRAFFIC: &str = "tunnel:traffic";
+/// 新的一条程序日志，载荷为 LogEntry。
+pub const LOG: &str = "log";
 
 /// 业务层通过它通知界面，测试中可以替换成记录或空实现。
 pub trait EventSink: Send + Sync {

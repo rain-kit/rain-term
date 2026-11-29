@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import type { ConnKind, Connection, TabKind } from "./types";
+import type { ConnKind, Connection, ShellType, TabKind, Tunnel, TunnelState, TunnelType, TunnelView } from "./types";
 
 export const isMac = navigator.userAgent.includes("Mac");
 export const isWindows = navigator.userAgent.includes("Windows");
@@ -100,3 +100,103 @@ export function keyTypeLabel(k: { algorithm: string; bits?: number }): string {
 
 /** 跳板机的连接 ID。 */
 export const jumpRef = (c: Connection): string | undefined => c.jumpId || undefined;
+
+// ---------- 隧道 ----------
+
+/** 从 ISO 时间到现在：12 秒、3 分 4 秒、5 小时 6 分、7 天 8 小时。 */
+export function formatDuration(fromIso: string, now = Date.now()): string {
+  const sec = Math.max(0, Math.floor((now - new Date(fromIso).getTime()) / 1000));
+  if (sec < 60) return t("tunnel.duration.s", { s: sec });
+  const min = Math.floor(sec / 60);
+  if (min < 60) return t("tunnel.duration.ms", { m: min, s: sec % 60 });
+  const h = Math.floor(min / 60);
+  if (h < 24) return t("tunnel.duration.hm", { h, m: min % 60 });
+  return t("tunnel.duration.dh", { d: Math.floor(h / 24), h: h % 24 });
+}
+
+/** ISO 时间 → 本地时间 09:05:07.123，用于日志。 */
+export function formatClock(iso: string): string {
+  const d = new Date(iso);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+}
+
+export const tunnelTypeLabel = (type: TunnelType) => t(`tunnel.type.${type}`);
+
+export const TUNNEL_TYPE_FLAG: Record<TunnelType, string> = { local: "-L", remote: "-R", dynamic: "-D" };
+
+export const tunnelStateLabel = (state: TunnelState) => t(`tunnel.state.${state}`);
+
+/** 已启动（包括连接中、重连中和失败后等待处理）。 */
+export const isTunnelActive = (s: TunnelState) => s !== "stopped";
+
+/** 隧道链路的三段：起点 → SSH 连接 → 终点。conn 为空表示连接已被删除。 */
+export function tunnelRoute(tunnel: TunnelView, conn?: Connection) {
+  const listen = tunnel.status?.listenAddr || hostPort(tunnel.listenHost, tunnel.listenPort);
+  const via = conn ? conn.name : t("conn.missing");
+  const target = hostPort(tunnel.targetHost ?? "", tunnel.targetPort ?? 0);
+  switch (tunnel.type) {
+    case "local":
+      return { from: t("tunnel.route.local", { addr: listen }), via, to: target };
+    case "remote":
+      return {
+        from: t("tunnel.route.server", { addr: hostPort(tunnel.listenHost, tunnel.listenPort) }),
+        via,
+        to: t("tunnel.route.reachable", { addr: target }),
+      };
+    default:
+      return {
+        from: t("tunnel.route.local", { addr: listen }),
+        via,
+        to: t(tunnel.enableHttp ? "tunnel.route.anySocksHttp" : "tunnel.route.anySocks"),
+      };
+  }
+}
+
+/** 动态转发的代理地址，监听 0.0.0.0 时给出本机地址。 */
+export function proxyUrl(tunnel: TunnelView, scheme: "socks5" | "http" = "socks5"): string {
+  let addr = tunnel.status?.listenAddr || hostPort(tunnel.listenHost, tunnel.listenPort);
+  addr = addr.replace(/^0\.0\.0\.0:/, "127.0.0.1:").replace(/^\[::\]:/, "127.0.0.1:");
+  return `${scheme}://${addr}`;
+}
+
+export const SHELL_LABEL: Record<ShellType, string> = {
+  bash: "Bash / Zsh",
+  fish: "Fish",
+  nushell: "Nushell",
+  powershell: "PowerShell",
+  cmd: "CMD",
+};
+
+/** 当前系统可选的终端，与 src-tauri/src/config.rs 的 SHELLS 一致。 */
+export const shellOptions = (): ShellType[] =>
+  isWindows ? ["powershell", "cmd", "bash", "fish", "nushell"] : ["bash", "fish", "nushell"];
+
+/**
+ * 把动态转发设为终端代理的命令，格式参考 Clash Verge Rev 的“复制环境变量”。
+ * 开启 HTTP 代理时 http(s)_proxy 用 HTTP，all_proxy 始终用 SOCKS5。
+ */
+export function proxyEnvCommand(tunnel: TunnelView, shell: ShellType): string {
+  const socks = proxyUrl(tunnel);
+  const http = proxyUrl(tunnel, "http");
+  const vars: [string, string][] = tunnel.enableHttp ? [["http_proxy", http], ["https_proxy", http]] : [];
+  vars.push(["all_proxy", socks]);
+  // IPv6 地址带 []，zsh 会当成通配符。
+  const q = (v: string) => (/[[\]]/.test(v) ? `"${v}"` : v);
+  switch (shell) {
+    case "powershell":
+      return vars.map(([k, v]) => `$env:${k.toUpperCase()}="${v}"`).join("; ");
+    case "cmd":
+      // 引号包住整个赋值，避免 & 前的空格进入变量值。
+      return vars.map(([k, v]) => `set "${k.toUpperCase()}=${v}"`).join(" & ");
+    case "fish":
+      return vars.map(([k, v]) => `set -gx ${k} ${q(v)}`).join("; ");
+    case "nushell":
+      return `load-env {${vars.map(([k, v]) => `${k}: "${v}"`).join(", ")}}`;
+    default:
+      return `export ${vars.map(([k, v]) => `${k}=${q(v)}`).join(" ")}`;
+  }
+}
+
+/** 隧道名为空时后端用“连接名:端口”，编辑器里作为占位提示。 */
+export const defaultTunnelName = (t: Pick<Tunnel, "listenPort">, conn?: Connection) =>
+  conn ? `${conn.name}:${t.listenPort}` : "";

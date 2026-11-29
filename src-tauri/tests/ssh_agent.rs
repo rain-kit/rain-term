@@ -20,6 +20,7 @@ async fn agent_auth() {
         trust: Some(Arc::new(|_q| Box::pin(async { true }))),
         timeout: Duration::from_secs(5),
         keepalive: None,
+        forwarded: false,
     };
     let t = SshTarget {
         host: "127.0.0.1".into(),

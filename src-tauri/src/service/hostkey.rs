@@ -65,6 +65,7 @@ impl HostKeyService {
             trust: Some(self.trust_fn(conn_id, conn_name)),
             timeout: DEFAULT_TIMEOUT,
             keepalive,
+            forwarded: false,
         }
     }
 

@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { tm } from "./i18n";
 import type {
   AccountView,
+  ActiveConn,
   AutoSizeEnd,
   ConnView,
   DirSize,
@@ -14,12 +15,14 @@ import type {
   I18nMsg,
   ImportResult,
   KeyImportReq,
+  LogEntry,
   MonitorEvent,
   RdpInput,
   RdpNotice,
   RdpTransfer,
   SaveAccountReq,
   SaveConnReq,
+  SaveTunnelReq,
   Listing,
   SessionClosed,
   SessionEvent,
@@ -31,8 +34,13 @@ import type {
   SizedDir,
   SshKey,
   TestResult,
+  Traffic,
+  TrafficPoint,
   Transfer,
+  TunnelStatus,
+  TunnelView,
   UpdateInfo,
+  UsageView,
   Workspace,
   WorkspaceTab,
 } from "./types";
@@ -79,7 +87,7 @@ export const connApi = {
   move: (id: string, group: string, ids: string[]) => invoke<void>("conn_move", { id, group, ids }),
   /** 用编辑器里尚未保存的内容测试连接。 */
   test: (req: SaveConnReq) => invoke<TestResult>("conn_test", { req }),
-  /** 弹出保存对话框导出到一个文件，私钥和密码用 password 加密。ids 为空时导出全部连接、密钥、用户、
+  /** 弹出保存对话框导出到一个文件，私钥和密码用 password 加密。ids 为空时导出全部连接、密钥、用户、隧道、
    *  工具配置和系统设置；指定连接时只导出这些连接和它们用到的跳板机、密钥、用户。取消时返回 null。 */
   exportTo: (ids: string[], password: string) => invoke<ExportResult | null>("conn_export", { ids, password }),
   /** 弹出文件选择框，检查是本应用导出的文件后返回路径；取消时返回 null。 */
@@ -251,6 +259,38 @@ export const rdpApi = {
   openDir: (dir: string) => invoke<void>("rdp_open_dir", { dir }),
 };
 
+/** SSH 隧道，见 src-tauri/src/service/tunnel.rs。隧道单独建立 SSH 连接，不和终端共用。 */
+export const tunnelApi = {
+  list: () => invoke<TunnelView[]>("tunnel_list"),
+  get: (id: string) => invoke<TunnelView>("tunnel_get", { id }),
+  /** 运行中的隧道保存后自动重启。 */
+  save: (req: SaveTunnelReq) => invoke<TunnelView>("tunnel_save", { req }),
+  duplicate: (id: string) => invoke<TunnelView>("tunnel_duplicate", { id }),
+  remove: (id: string) => invoke<void>("tunnel_delete", { id }),
+  reorder: (ids: string[]) => invoke<void>("tunnel_reorder", { ids }),
+  start: (id: string) => invoke<void>("tunnel_start", { id }),
+  stop: (id: string) => invoke<void>("tunnel_stop", { id }),
+  /** 返回启动失败的隧道名和原因。 */
+  startAll: () => invoke<Record<string, I18nMsg>>("tunnel_start_all"),
+  stopAll: () => invoke<void>("tunnel_stop_all"),
+  conns: () => invoke<ActiveConn[]>("tunnel_conn_list"),
+  closeConn: (tunnelId: string, connId: number) => invoke<void>("tunnel_conn_close", { tunnelId, connId }),
+  /** 返回断开的连接数。 */
+  closeAllConns: () => invoke<number>("tunnel_conn_close_all"),
+  traffic: () => invoke<Traffic>("tunnel_traffic_current"),
+  /** 最近 90 秒的总速率。 */
+  trafficHistory: () => invoke<TrafficPoint[]>("tunnel_traffic_history"),
+  /** 累计流量和最近 days 天（含今天）的每日流量。 */
+  usage: (days: number) => invoke<UsageView>("tunnel_traffic_usage", { days }),
+};
+
+/** 程序日志（最近 2000 条），见 src-tauri/src/logging.rs。 */
+export const logApi = {
+  list: () => invoke<LogEntry[]>("log_list"),
+  clear: () => invoke<void>("log_clear"),
+  openDir: () => invoke<void>("open_log_dir"),
+};
+
 export const workspaceApi = {
   get: () => invoke<Workspace>("workspace_get"),
   saveTabs: (tabs: WorkspaceTab[], active: number | null) => invoke<void>("workspace_save_tabs", { tabs, active }),
@@ -285,6 +325,11 @@ export const events = {
   onUpdateProgress: (fn: (p: { downloaded: number; total?: number }) => void) => sub("update:progress", fn),
   /** 点击了托盘菜单里的“发现新版本”。 */
   onUpdateOpen: (fn: () => void) => sub<null>("update:open", () => fn()),
+  onTunnelChanged: (fn: () => void) => sub<null>("tunnel:changed", () => fn()),
+  onTunnelStatus: (fn: (s: TunnelStatus) => void) => sub<TunnelStatus>("tunnel:status", fn),
+  /** 有隧道运行时每秒一次。 */
+  onTunnelTraffic: (fn: (t: Traffic) => void) => sub<Traffic>("tunnel:traffic", fn),
+  onLog: (fn: (e: LogEntry) => void) => sub<LogEntry>("log", fn),
 };
 
 /** 订阅事件，返回同步的取消函数，方便在 useEffect 中直接使用。 */

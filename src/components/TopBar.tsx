@@ -1,11 +1,12 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Copy, KeyRound, Minus, Settings, Square, X } from "lucide-react";
+import { Cable, Copy, KeyRound, Minus, Settings, Square, X } from "lucide-react";
 import { useEffect, useState, type ComponentType, type ReactNode } from "react";
-import { isMac, isWindows } from "../lib/format";
+import { isMac, isTunnelActive, isWindows } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { useUpdate } from "../lib/store";
+import { useTunnels, useUpdate } from "../lib/store";
 import KeysDialog from "./KeysDialog";
+import TunnelsDialog from "./tunnel/TunnelsDialog";
 import { cx, IconButton } from "./ui";
 
 export type View = "terminal" | "settings";
@@ -66,10 +67,46 @@ function DialogButton({
   );
 }
 
+/** 顶栏的“隧道”按钮；有隧道在运行时显示“已连接/总数”，有失败或正在重连的隧道时标黄。 */
+function TunnelsButton() {
+  const { t } = useI18n();
+  const { tunnels, dialog, openDialog } = useTunnels();
+  const running = tunnels.filter((x) => isTunnelActive(x.status.state)).length;
+  const connected = tunnels.filter((x) => x.status.state === "connected").length;
+  const problem = tunnels.some((x) => x.status.state === "failed" || x.status.state === "reconnecting");
+  return (
+    <>
+      <button
+        onClick={() => openDialog()}
+        className={cx(
+          "inline-flex items-center transition-colors hover:bg-subtle hover:text-ink",
+          isMac ? "h-6 gap-1 rounded-md px-1.5 text-xs" : "h-8 gap-1.5 rounded-lg px-2.5 text-sm",
+          dialog.open ? "bg-subtle text-ink" : "text-muted",
+        )}
+      >
+        <Cable size={isMac ? 13 : 15} />
+        {t("tunnel.title")}
+        {running > 0 && (
+          <span
+            title={t("tunnel.badgeTitle", { connected, total: tunnels.length })}
+            className={cx(
+              "rounded-full px-1.5 text-[11px] leading-4 font-medium tabular-nums",
+              problem ? "bg-amber-500/15 text-amber-600 dark:text-amber-400" : "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400",
+            )}
+          >
+            {connected}/{tunnels.length}
+          </span>
+        )}
+      </button>
+      <TunnelsDialog />
+    </>
+  );
+}
+
 /**
  * 窗口顶栏，同时作为拖动区域（data-tauri-drag-region="deep" 让非按钮区域都能拖动和双击缩放）：
- * - macOS：左侧留给系统红绿灯按钮，中间显示窗口标题（设置页点击回到终端），右侧是密钥/用户和设置；
- * - Windows / Linux：左侧是名称（点击回到终端）和密钥/用户，右侧是设置和 Windows 的窗口按钮。
+ * - macOS：左侧留给系统红绿灯按钮，中间显示窗口标题（设置页点击回到终端），右侧是密钥/用户、隧道和设置；
+ * - Windows / Linux：左侧是名称（点击回到终端）、密钥/用户和隧道，右侧是设置和 Windows 的窗口按钮。
  */
 export default function TopBar({ view, onChange }: { view: View; onChange: (v: View) => void }) {
   const { t } = useI18n();
@@ -84,6 +121,7 @@ export default function TopBar({ view, onChange }: { view: View; onChange: (v: V
   const dialogs = (
     <div className={cx("flex items-center", isMac ? "gap-0.5" : "-ml-2 gap-1")}>
       <DialogButton icon={<KeyRound size={isMac ? 13 : 15} />} label={t("keys.title")} dialog={KeysDialog} />
+      <TunnelsButton />
     </div>
   );
 

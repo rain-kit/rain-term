@@ -126,6 +126,24 @@ impl ConnService {
         Ok(c)
     }
 
+    /// 影响建立 SSH 连接的参数（含密码和私钥），保存前后不同时需要重启经过它的隧道。
+    pub fn dial_params(&self, id: &str) -> Option<SshParams> {
+        let c = self.resolve(id).ok()?;
+        let p = c.ssh_params().ok()?;
+        Some(SshParams {
+            host: p.host.clone(),
+            port: p.port,
+            user: p.user.clone(),
+            auth: p.auth,
+            key_data: p.key_data.clone(),
+            key_passphrase: p.key_passphrase.clone(),
+            jump_id: p.jump_id.clone(),
+            keepalive_seconds: p.keepalive_seconds,
+            password: p.password.clone(),
+            ..Default::default()
+        })
+    }
+
     fn fill_secrets(&self, c: &mut Connection) -> ApiResult<()> {
         self.secrets
             .fill(c)
@@ -563,8 +581,17 @@ impl ConnService {
         self.commit_import(conns, ImportSource::Sessions)
     }
 
+    fn commit_import(&self, conns: Vec<Connection>, source: ImportSource) -> ApiResult<usize> {
+        self.commit_import_ids(conns, source).map(|(count, _)| count)
+    }
+
     /// 每个连接重新生成 ID，文件内的跳板机引用随之改为新 ID；任何一个连接无效时整体不导入。
-    fn commit_import(&self, mut conns: Vec<Connection>, source: ImportSource) -> ApiResult<usize> {
+    /// 返回导入的数量和旧 ID 到新 ID 的对照表。
+    fn commit_import_ids(
+        &self,
+        mut conns: Vec<Connection>,
+        source: ImportSource,
+    ) -> ApiResult<(usize, HashMap<String, String>)> {
         if conns.is_empty() {
             return Err(error::IMPORT_FAILED.msg(msg!("err.import.empty", "文件中没有连接")));
         }
@@ -619,7 +646,7 @@ impl ConnService {
         })?;
         info!(count, "连接已导入");
         self.changed();
-        Ok(count)
+        Ok((count, ids))
     }
 
     /// 用编辑器里尚未保存的内容测试连接；密码留空时使用已保存的密码。
@@ -713,6 +740,18 @@ impl ConnService {
         p: &SshParams,
         keepalive: bool,
     ) -> ApiResult<ssh::Connected> {
+        let spec = DialSpec {
+            keepalive,
+            ..Default::default()
+        };
+        let hops = self.ssh_hops(c, p, &spec)?;
+        Ok(jump::connect_chain(&hops, &CancellationToken::new()).await?)
+    }
+
+    /// 连接 c 要依次经过的主机：各级跳板机在前，c 在最后，密码和私钥已填好。
+    /// 交给 [`jump::connect_chain`] 建立连接，调用方可以自己控制取消。
+    pub fn ssh_hops(&self, c: &Connection, p: &SshParams, spec: &DialSpec) -> ApiResult<Vec<Hop>> {
+        let keepalive = spec.keepalive;
         let all = self.store.list()?;
         validate_refs(c, &all).map_err(|e| error::CONN_INVALID.msg(e))?;
         // 引用链已校验过不成环，长度不会超过连接总数。
@@ -748,9 +787,30 @@ impl ConnService {
                     .map_err(|m| error::CONN_INVALID.msg(m))
             })
             .collect::<ApiResult<_>>()?;
-        hops.push(hop(c, p));
-        Ok(jump::connect_chain(&hops, &CancellationToken::new()).await?)
+        let mut last = hop(c, p);
+        if spec.last_keepalive.is_some() {
+            last.opts.keepalive = spec.last_keepalive;
+        }
+        last.opts.forwarded = spec.forwarded;
+        hops.push(last);
+        Ok(hops)
     }
+
+    /// 加密保存的密码，隧道的代理密码也存在这里。
+    pub fn secrets(&self) -> &Arc<Secrets> {
+        &self.secrets
+    }
+}
+
+/// 建立 SSH 连接时的选项。
+#[derive(Debug, Clone, Default)]
+pub struct DialSpec {
+    /// 按各级连接自己设置的间隔开启保活。
+    pub keepalive: bool,
+    /// 非空时最后一跳改用这个保活间隔，不管 keepalive 和连接自己的设置。
+    pub last_keepalive: Option<Duration>,
+    /// 最后一跳接收服务器为远程转发开过来的连接。
+    pub forwarded: bool,
 }
 
 fn join_names<S: AsRef<str>>(names: &[S]) -> String {

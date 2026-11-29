@@ -43,6 +43,14 @@ export interface ToolsSettings {
   };
 }
 
+/** 复制代理环境变量命令时使用的终端语法。 */
+export type ShellType = "bash" | "fish" | "nushell" | "powershell" | "cmd";
+
+/** config.yaml 的 tunnel 一节（src-tauri/src/config.rs 的 TunnelConfig）。 */
+export interface TunnelSettings {
+  shell: ShellType;
+}
+
 export interface Settings {
   theme: ThemeMode;
   language: Language;
@@ -50,6 +58,7 @@ export interface Settings {
   systemLanguage: Locale;
   terminal: TerminalSettings;
   tools: ToolsSettings;
+  tunnel: TunnelSettings;
   /** 关闭窗口时留在托盘，而不是退出程序。 */
   closeToTray: boolean;
   minimizeAction: MinimizeAction;
@@ -71,10 +80,11 @@ export interface FontFamily {
   monospace: boolean;
 }
 
-/** terminal、tools 不传时保持不变。开机自启单独用 settings_set_autolaunch。 */
+/** terminal、tools、tunnel 不传时保持不变。开机自启单独用 settings_set_autolaunch。 */
 export type SettingsInput = Pick<Settings, "theme" | "language" | "closeToTray" | "minimizeAction" | "silentStart"> & {
   terminal?: TerminalSettings;
   tools?: ToolsSettings;
+  tunnel?: TunnelSettings;
 };
 
 /** 见 src-tauri/src/update.rs。 */
@@ -170,11 +180,12 @@ export interface TestResult {
   serverVersion?: string;
 }
 
-/** 导出或导入的数量；导入时密钥和用户只算新增的。 */
+/** 导出或导入的数量；导入时密钥和用户只算新增的。隧道只在导出全部时带上。 */
 export interface BackupCounts {
   connections: number;
   keys: number;
   accounts: number;
+  tunnels: number;
 }
 
 export interface ExportResult extends BackupCounts {
@@ -439,6 +450,130 @@ export type RdpInput =
   | { t: "move"; x: number; y: number }
   | { t: "button"; button: number; down: boolean }
   | { t: "wheel"; vertical: boolean; units: number };
+
+// ---------- 隧道，见 src-tauri/src/model/tunnel.rs ----------
+
+export type TunnelType = "local" | "remote" | "dynamic";
+export type TunnelState = "stopped" | "connecting" | "connected" | "reconnecting" | "failed";
+
+export interface Tunnel {
+  /** 新建时为空字符串 */
+  id: string;
+  /** 为空时用“连接名:端口” */
+  name: string;
+  type: TunnelType;
+  /** 经由的 SSH 连接 */
+  connId: string;
+  listenHost: string;
+  listenPort: number;
+  targetHost?: string;
+  targetPort?: number;
+  enableHttp?: boolean;
+  proxyUser?: string;
+  proxyPass?: string;
+  autoStart: boolean;
+  autoReconnect: boolean;
+  keepaliveSeconds?: number;
+  idleTimeoutSeconds?: number;
+  maxConns?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface TunnelStatus {
+  tunnelId: string;
+  state: TunnelState;
+  error?: I18nMsg;
+  since: string;
+  attempt: number;
+  listenAddr: string;
+}
+
+/** 后端返回的隧道不含代理密码，只告诉前端是否已保存。 */
+export interface TunnelView extends Tunnel {
+  hasProxyPass: boolean;
+  status: TunnelStatus;
+  bytesUp: number;
+  bytesDown: number;
+  activeConns: number;
+}
+
+/** 代理密码留空表示不修改，clearProxyPass 为 true 时删除。 */
+export interface SaveTunnelReq extends Tunnel {
+  clearProxyPass?: boolean;
+}
+
+export interface TunnelTraffic {
+  up: number;
+  down: number;
+  /** 本次运行以来的上传、下载。 */
+  totalUp: number;
+  totalDown: number;
+  active: number;
+}
+
+/** 每秒推送一次，速率单位为字节/秒。 */
+export interface Traffic {
+  time?: string;
+  up: number;
+  down: number;
+  /** 运行中隧道本次运行以来的上传、下载之和。 */
+  totalUp: number;
+  totalDown: number;
+  active: number;
+  tunnels: Record<string, TunnelTraffic>;
+}
+
+export interface TrafficPoint {
+  /** 毫秒时间戳 */
+  t: number;
+  up: number;
+  down: number;
+}
+
+export interface ByteCount {
+  up: number;
+  down: number;
+}
+
+export interface TunnelUsage {
+  total: ByteCount;
+  /** 键为本地日期 YYYY-MM-DD，没有流量的日期不出现。 */
+  days: Record<string, ByteCount>;
+}
+
+/** 各隧道的累计流量和最近若干天的每日流量。 */
+export interface UsageView {
+  today: string;
+  tunnels: Record<string, TunnelUsage>;
+}
+
+/** 隧道上的一条活动连接。 */
+export interface ActiveConn {
+  id: string;
+  tunnelId: string;
+  tunnelName: string;
+  /** 在隧道内的编号，断开时使用。 */
+  connId: number;
+  proto: string;
+  client: string;
+  target: string;
+  start: string;
+  bytesUp: number;
+  bytesDown: number;
+}
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+
+export interface LogEntry {
+  seq: number;
+  time: string;
+  level: LogLevel;
+  message: string;
+  fields: string;
+  /** 隧道的日志带有隧道名。 */
+  tunnel?: string;
+}
 
 // ---------- 工作区 ----------
 

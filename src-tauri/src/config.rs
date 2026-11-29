@@ -115,6 +115,22 @@ impl Default for SftpToolsConfig {
     }
 }
 
+/// 设置页“隧道”分类。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TunnelConfig {
+    /// 复制代理环境变量命令时使用的语法 bash/fish/nushell，Windows 另有 powershell/cmd
+    pub shell: String,
+}
+
+impl Default for TunnelConfig {
+    fn default() -> Self {
+        TunnelConfig {
+            shell: if cfg!(windows) { "powershell" } else { "bash" }.into(),
+        }
+    }
+}
+
 /// 启动和窗口行为。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -145,10 +161,15 @@ pub struct AppConfig {
     pub ui: UiConfig,
     pub terminal: TerminalConfig,
     pub tools: ToolsConfig,
+    pub tunnel: TunnelConfig,
     pub app: AppSection,
 }
 
 pub const LOG_LEVELS: [&str; 4] = ["debug", "info", "warn", "error"];
+#[cfg(windows)]
+pub const SHELLS: &[&str] = &["powershell", "cmd", "bash", "fish", "nushell"];
+#[cfg(not(windows))]
+pub const SHELLS: &[&str] = &["bash", "fish", "nushell"];
 pub const THEMES: [&str; 3] = ["system", "light", "dark"];
 pub const MINIMIZE_ACTIONS: [&str; 2] = ["minimize", "close"];
 /// 与前端 src/lib/terminalThemes.ts 对应。
@@ -223,6 +244,13 @@ impl AppConfig {
                 value = self.terminal.cursor_style
             ));
         }
+        if !SHELLS.contains(&self.tunnel.shell.as_str()) {
+            return Err(msg!(
+                "err.config.shellInvalid",
+                "终端类型无效: {value}",
+                value = self.tunnel.shell
+            ));
+        }
         check_range("terminal.fontSize", self.terminal.font_size, FONT_SIZES)?;
         check_range("terminal.scrollback", self.terminal.scrollback, SCROLLBACK)?;
         Ok(())
@@ -248,6 +276,9 @@ impl AppConfig {
         }
         if !CURSOR_STYLES.contains(&self.terminal.cursor_style.as_str()) {
             self.terminal.cursor_style = def.terminal.cursor_style;
+        }
+        if !SHELLS.contains(&self.tunnel.shell.as_str()) {
+            self.tunnel.shell = def.tunnel.shell;
         }
         let fix = |v: &mut u32, range: RangeInclusive<u32>, default: u32| {
             if !range.contains(v) {
@@ -439,7 +470,7 @@ mod tests {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         // 旧版本写入的 editor 段会被忽略。
-        let yaml = "ui:\n    theme: neon\nterminal:\n    fontSize: 99\n    colorScheme: neon\n    cursorStyle: bar\n    scrollback: 500\neditor:\n    maxRows: 0\napp:\n    minimizeAction: drop\n";
+        let yaml = "ui:\n    theme: neon\nterminal:\n    fontSize: 99\n    colorScheme: neon\n    cursorStyle: bar\n    scrollback: 500\neditor:\n    maxRows: 0\napp:\n    minimizeAction: drop\ntunnel:\n    shell: zsh\n";
         std::fs::write(config_file(&dir), yaml).unwrap();
         let cfg = load(&dir).unwrap();
         assert_eq!(cfg.ui.theme, "system");
@@ -456,6 +487,7 @@ mod tests {
             cfg.app.minimize_action, "minimize",
             "无效的最小化方式恢复默认"
         );
+        assert_eq!(cfg.tunnel, TunnelConfig::default(), "无效的终端类型恢复默认");
         let _ = std::fs::remove_dir_all(dir);
     }
 

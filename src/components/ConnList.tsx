@@ -1,10 +1,10 @@
-import { ChevronRight, CopyPlus, Download, FileInput, FolderInput, FolderPlus, Import, MoreHorizontal, Pencil, Play, Plus, Search, Trash2, Upload, Waypoints, X } from "lucide-react";
+import { Cable, ChevronRight, CopyPlus, Download, FileInput, FolderInput, FolderPlus, Import, MoreHorizontal, Pencil, Play, Plus, Search, Trash2, Upload, Waypoints, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import { connApi } from "../lib/api";
 import { loadGroups, saveGroups } from "../lib/groups";
 import { colorClass, connAddress, isIncognito, jumpRef } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { useConns, useToast } from "../lib/store";
+import { useConns, useToast, useTunnels } from "../lib/store";
 import type { MessageKey } from "../locales/zh-CN";
 import type { ConnView } from "../lib/types";
 import BackupDialog, { type BackupTask } from "./BackupDialog";
@@ -61,6 +61,7 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
   const { t, tx } = useI18n();
   const toast = useToast();
   const { conns, loaded, reorder, move } = useConns();
+  const { tunnels, openDialog: openTunnels } = useTunnels();
   const listRef = useRef<HTMLDivElement>(null);
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
@@ -73,6 +74,7 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
   const [editor, setEditor] = useState<{ open: boolean; conn: ConnView | null; group?: string }>({ open: false, conn: null });
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; conn: ConnView } | null>(null);
   const [deleting, setDeleting] = useState<ConnView | null>(null);
+  const deletingTunnels = useMemo(() => (deleting ? tunnels.filter((x) => x.connId === deleting.id) : []), [deleting, tunnels]);
   const [inUse, setInUse] = useState<{ conn: ConnView; users: ConnView[] } | null>(null);
   const [collapsed, toggleGroup] = useCollapsed("ssh");
   /** 拖动中的连接、临时顺序、原分组和要放进的分组。 */
@@ -209,6 +211,7 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
     { label: t("common.open"), icon: <Play size={14} />, onClick: () => onOpen(c) },
     { label: t("common.edit"), icon: <Pencil size={14} />, onClick: () => setEditor({ open: true, conn: c }) },
     { label: t("conn.duplicate"), icon: <CopyPlus size={14} />, onClick: () => run(() => connApi.duplicate(c.id), t("conn.duplicated")) },
+    ...(c.kind === "ssh" ? [{ label: t("conn.newTunnel"), icon: <Cable size={14} />, onClick: () => openTunnels(c.id) }] : []),
     { label: t("conn.export"), icon: <Upload size={14} />, onClick: () => exportConns([c.id]) },
     { label: t("common.delete"), icon: <Trash2 size={14} />, danger: true, divider: true, onClick: () => askDelete(c) },
   ];
@@ -501,7 +504,24 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
       <Confirm
         open={!!deleting}
         title={t("conn.deleteTitle")}
-        message={tx("conn.deleteMessage", { name: <span className="font-medium text-ink">{deleting?.name}</span> })}
+        message={
+          <>
+            {tx("conn.deleteMessage", { name: <span className="font-medium text-ink">{deleting?.name}</span> })}
+            {deletingTunnels.length > 0 && (
+              <>
+                <div className="mt-2.5">{t("conn.deleteTunnels", { count: deletingTunnels.length })}</div>
+                <ul className="mt-1.5 flex max-h-40 flex-col gap-1 overflow-y-auto">
+                  {deletingTunnels.map((x) => (
+                    <li key={x.id} className="flex items-center gap-2 rounded-lg bg-subtle/60 px-2.5 py-1.5 text-ink">
+                      <Cable size={13} className="shrink-0 text-muted" />
+                      <span className="truncate">{x.name}</span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </>
+        }
         confirmText={t("common.delete")}
         danger
         onConfirm={() => deleting && run(() => connApi.remove(deleting.id), t("conn.deleted"))}

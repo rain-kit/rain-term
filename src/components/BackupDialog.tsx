@@ -1,12 +1,15 @@
 import { Download, Loader2, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { connApi, ErrorCode, errorCode } from "../lib/api";
-import { useI18n } from "../lib/i18n";
+import { t, useI18n } from "../lib/i18n";
 import { useToast } from "../lib/store";
 import { Button, Dialog, Field, PasswordInput } from "./ui";
 
 /** 导出时 ids 为空表示全部；导入时 path 是已经选好并检查过格式的文件。 */
 export type BackupTask = { mode: "export"; ids: string[] } | { mode: "import"; path: string };
+
+/** 导出、导入提示里的隧道数量，没有隧道时不提。 */
+const tunnelsPart = (count: number) => (count > 0 ? t("backup.tunnels", { count }) : "");
 
 /** 导出时设置、导入时输入导出密码：私钥和各类密码用它加密后放在导出文件里。 */
 export default function BackupDialog({ task, onClose }: { task: BackupTask | null; onClose: () => void }) {
@@ -40,10 +43,10 @@ export default function BackupDialog({ task, onClose }: { task: BackupTask | nul
     try {
       if (task.mode === "export") {
         const r = await connApi.exportTo(task.ids, password);
-        if (r) toast.success(t("backup.exported", { ...r }));
+        if (r) toast.success(t("backup.exported", { ...r, tunnels: tunnelsPart(r.tunnels) }));
       } else {
         const { settings, ...counts } = await connApi.importFrom(task.path, password);
-        toast.success(t(settings ? "backup.importedWithSettings" : "backup.imported", counts));
+        toast.success(t(settings ? "backup.importedWithSettings" : "backup.imported", { ...counts, tunnels: tunnelsPart(counts.tunnels) }));
       }
       onClose();
     } catch (e) {

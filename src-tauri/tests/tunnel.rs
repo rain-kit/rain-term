@@ -1,0 +1,472 @@
+//! 用进程内的 SSH 服务器端到端测试隧道：本地 / 远程 / 动态转发、跳板机、重连、连接联动。
+
+mod common;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rain_term::core::rdp::cert::CertStore;
+use rain_term::core::ssh::known_hosts::HostKeyStore;
+use rain_term::error;
+use rain_term::events::NoopSink;
+use rain_term::model::tunnel::{SaveTunnelReq, Tunnel, TunnelState, TunnelType};
+use rain_term::model::{ConnParams, Connection, SaveConnReq, SshParams};
+use rain_term::secrets::{MemoryBackend, Secrets};
+use rain_term::service::conn::ConnService;
+use rain_term::service::hostkey::HostKeyService;
+use rain_term::service::tunnel::{TunnelService, Tuning};
+use rain_term::store::{ConnStore, TunnelStore};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use common::{PASSWORD, TestServer, USER, echo_server, temp_dir};
+
+struct Fixture {
+    svc: Arc<TunnelService>,
+    conns: Arc<ConnService>,
+    host_keys: Arc<HostKeyService>,
+    dir: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// trusted 里的服务器指纹预先信任，其他服务器连接时会询问。
+fn fixture(trusted: &[&TestServer]) -> Fixture {
+    let dir = temp_dir();
+    let known = dir.join("known_hosts");
+    let store = HostKeyStore::new(known.clone(), vec![]);
+    for srv in trusted {
+        store
+            .add("127.0.0.1", srv.addr.port(), srv.key.public_key())
+            .unwrap();
+    }
+    let host_keys = HostKeyService::new(
+        HostKeyStore::new(known, vec![]),
+        CertStore::new(dir.join("rdp_known_hosts")),
+        Arc::new(NoopSink),
+    );
+    let conns = Arc::new(ConnService::new(
+        ConnStore::new(dir.join("connections.json")),
+        Secrets::new(Box::new(MemoryBackend::default())),
+        host_keys.clone(),
+        Arc::new(NoopSink),
+    ));
+    let svc = TunnelService::new(
+        TunnelStore::new(dir.join("tunnels.json")),
+        conns.clone(),
+        Arc::new(NoopSink),
+        Tuning {
+            wait_connected: Duration::from_secs(3),
+            keepalive_interval: None,
+            min_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_millis(300),
+        },
+    );
+    Fixture {
+        svc,
+        conns,
+        host_keys,
+        dir,
+    }
+}
+
+impl Fixture {
+    /// 保存一个 SSH 连接，返回连接 ID。
+    fn add_conn(&self, name: &str, port: u16, password: &str, jump_id: &str) -> String {
+        let conn = Connection {
+            name: name.into(),
+            params: ConnParams::Ssh(SshParams {
+                host: "127.0.0.1".into(),
+                port: port as i32,
+                user: USER.into(),
+                password: password.into(),
+                jump_id: jump_id.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        self.conns
+            .save(SaveConnReq {
+                conn,
+                ..Default::default()
+            })
+            .unwrap()
+            .conn
+            .id
+    }
+
+    fn set_password(&self, conn_id: &str, password: &str) {
+        let mut conn = self.conns.get(conn_id).unwrap().conn;
+        if let ConnParams::Ssh(p) = &mut conn.params {
+            p.password = password.into();
+        }
+        self.conns
+            .save(SaveConnReq {
+                conn,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    async fn add(&self, t: Tunnel) -> String {
+        self.svc
+            .save(SaveTunnelReq {
+                tunnel: t,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .tunnel
+            .id
+    }
+
+    fn listen_addr(&self, id: &str) -> String {
+        self.svc.snapshot_running()[id].listen_addr()
+    }
+
+    async fn wait_state(&self, id: &str, want: TunnelState) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = self.svc.get(id).unwrap().status;
+            if st.state == want {
+                return;
+            }
+            if tokio::time::Instant::now() > deadline {
+                panic!("等待状态 {want:?} 超时，当前 {:?}：{:?}", st.state, st.error);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn tunnel(kind: TunnelType, conn_id: &str) -> Tunnel {
+    Tunnel {
+        name: "test".into(),
+        kind,
+        conn_id: conn_id.into(),
+        listen_host: "127.0.0.1".into(),
+        listen_port: 0,
+        auto_reconnect: true,
+        ..Default::default()
+    }
+}
+
+fn to_echo(kind: TunnelType, conn_id: &str, echo: SocketAddr) -> Tunnel {
+    let mut t = tunnel(kind, conn_id);
+    t.target_host = "127.0.0.1".into();
+    t.target_port = echo.port() as i32;
+    t
+}
+
+async fn echo_roundtrip(s: &mut TcpStream, msg: &[u8]) {
+    s.write_all(msg).await.unwrap();
+    let mut buf = vec![0u8; msg.len()];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf))
+        .await
+        .expect("读取超时")
+        .unwrap();
+    assert_eq!(buf, msg);
+}
+
+async fn assert_closed(s: &mut TcpStream) {
+    let mut buf = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf))
+        .await
+        .expect("连接未关闭");
+    assert!(matches!(n, Ok(0) | Err(_)));
+}
+
+async fn socks5_connect(
+    proxy: &str,
+    target: SocketAddr,
+    auth: Option<(&str, &str)>,
+) -> std::io::Result<TcpStream> {
+    let mut s = TcpStream::connect(proxy).await?;
+    match auth {
+        None => s.write_all(&[5, 1, 0]).await?,
+        Some(_) => s.write_all(&[5, 1, 2]).await?,
+    }
+    let mut r = [0u8; 2];
+    s.read_exact(&mut r).await?;
+    if let Some((u, p)) = auth {
+        assert_eq!(r, [5, 2]);
+        let mut req = vec![1, u.len() as u8];
+        req.extend_from_slice(u.as_bytes());
+        req.push(p.len() as u8);
+        req.extend_from_slice(p.as_bytes());
+        s.write_all(&req).await?;
+        s.read_exact(&mut r).await?;
+        if r[1] != 0 {
+            return Err(std::io::Error::other("代理认证失败"));
+        }
+    } else if r != [5, 0] {
+        return Err(std::io::Error::other("代理要求认证"));
+    }
+    let std::net::IpAddr::V4(ip) = target.ip() else {
+        unreachable!()
+    };
+    let mut req = vec![5, 1, 0, 1];
+    req.extend_from_slice(&ip.octets());
+    req.extend_from_slice(&target.port().to_be_bytes());
+    s.write_all(&req).await?;
+    let mut rep = [0u8; 10];
+    s.read_exact(&mut rep).await?;
+    if rep[1] != 0 {
+        return Err(std::io::Error::other(format!("SOCKS5 回复 {}", rep[1])));
+    }
+    Ok(s)
+}
+
+#[tokio::test]
+async fn local_forward() {
+    let srv = TestServer::start().await;
+    let echo = echo_server().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let id = f.add(to_echo(TunnelType::Local, &c, echo)).await;
+
+    f.svc.start(&id).await.unwrap();
+    // 不等连上就连本地端口，SSH 连上后再转发。
+    let mut s = TcpStream::connect(f.listen_addr(&id)).await.unwrap();
+    echo_roundtrip(&mut s, b"hello local").await;
+    f.wait_state(&id, TunnelState::Connected).await;
+    assert_eq!(f.svc.get(&id).unwrap().active_conns, 1);
+    assert_eq!(f.svc.running_count(), (1, 1));
+
+    f.svc.stop(&id).await;
+    assert_closed(&mut s).await;
+    assert_eq!(f.svc.get(&id).unwrap().status.state, TunnelState::Stopped);
+}
+
+#[tokio::test]
+async fn dynamic_socks5_http_and_auth() {
+    let srv = TestServer::start().await;
+    let echo = echo_server().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let mut t = tunnel(TunnelType::Dynamic, &c);
+    t.enable_http = true;
+    let id = f.add(t).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Connected).await;
+    let proxy = f.listen_addr(&id);
+
+    let mut s = socks5_connect(&proxy, echo, None).await.unwrap();
+    echo_roundtrip(&mut s, b"via socks5").await;
+
+    let mut h = TcpStream::connect(&proxy).await.unwrap();
+    h.write_all(format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut b = [0u8; 1];
+        h.read_exact(&mut b).await.unwrap();
+        head.push(b[0]);
+    }
+    assert!(
+        String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    echo_roundtrip(&mut h, b"via http connect").await;
+
+    let dead = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    assert!(socks5_connect(&proxy, dead, None).await.is_err());
+
+    // 加上代理认证：运行中的隧道保存后自动重启。
+    let mut t = f.svc.get(&id).unwrap().tunnel;
+    t.proxy_user = "pu".into();
+    t.proxy_pass = "pp".into();
+    f.add(t).await;
+    f.wait_state(&id, TunnelState::Connected).await;
+    let proxy = f.listen_addr(&id);
+    assert!(socks5_connect(&proxy, echo, None).await.is_err());
+    assert!(socks5_connect(&proxy, echo, Some(("pu", "bad"))).await.is_err());
+    let mut s = socks5_connect(&proxy, echo, Some(("pu", "pp"))).await.unwrap();
+    echo_roundtrip(&mut s, b"authed").await;
+
+    // 活动连接可以单独断开。
+    let conns = f.svc.connections();
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].target, echo.to_string());
+    f.svc.close_connection(&id, conns[0].conn_id).unwrap();
+    assert_closed(&mut s).await;
+    assert_eq!(
+        f.svc.close_connection(&id, conns[0].conn_id).unwrap_err().code,
+        error::TUNNEL_CONN_NOT_FOUND.0
+    );
+    f.svc.stop_all().await;
+}
+
+#[tokio::test]
+async fn remote_forward() {
+    let srv = TestServer::start().await;
+    let echo = echo_server().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut t = to_echo(TunnelType::Remote, &c, echo);
+    t.listen_port = port as i32;
+    let id = f.add(t).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Connected).await;
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    echo_roundtrip(&mut s, b"hello remote").await;
+
+    // 重连后重新申请远程转发。
+    srv.kick_all().await;
+    f.wait_state(&id, TunnelState::Reconnecting).await;
+    f.wait_state(&id, TunnelState::Connected).await;
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    echo_roundtrip(&mut s, b"after reconnect").await;
+    f.svc.stop(&id).await;
+}
+
+#[tokio::test]
+async fn via_jump_host() {
+    let (jump, target) = (TestServer::start().await, TestServer::start().await);
+    let echo = echo_server().await;
+    let f = fixture(&[&jump, &target]);
+    let j = f.add_conn("跳板", jump.addr.port(), PASSWORD, "");
+    let t = f.add_conn("内网", target.addr.port(), PASSWORD, &j);
+    let id = f.add(to_echo(TunnelType::Local, &t, echo)).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Connected).await;
+    let mut s = TcpStream::connect(f.listen_addr(&id)).await.unwrap();
+    echo_roundtrip(&mut s, b"via jump").await;
+    assert_eq!(jump.accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    f.svc.stop(&id).await;
+}
+
+#[tokio::test]
+async fn conn_password_change_restarts_tunnel() {
+    let srv = TestServer::start().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), "wrong", "");
+    let id = f.add(tunnel(TunnelType::Dynamic, &c)).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Failed).await;
+    let st = f.svc.get(&id).unwrap().status;
+    assert_eq!(st.error.map(|e| e.i18n), Some("err.ssh.authDenied"));
+    // 失败后释放本地端口。
+    let addr = f.listen_addr(&id);
+    drop(TcpListener::bind(&addr).await.expect("失败后应释放本地端口"));
+
+    // 改了连接的密码，经过它的隧道重启后用上新密码。
+    f.set_password(&c, PASSWORD);
+    f.svc.restart_by_conn(&c).await;
+    f.wait_state(&id, TunnelState::Connected).await;
+    f.svc.stop(&id).await;
+}
+
+#[tokio::test]
+async fn only_dial_changes_need_restart() {
+    let f = fixture(&[]);
+    let c = f.add_conn("srv", 22, PASSWORD, "");
+    let before = f.conns.dial_params(&c).unwrap();
+    let mut conn = f.conns.get(&c).unwrap().conn;
+    conn.name = "renamed".into();
+    conn.group = "g".into();
+    f.conns
+        .save(SaveConnReq {
+            conn,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(f.conns.dial_params(&c).unwrap(), before, "改名不影响隧道");
+    f.set_password(&c, "new");
+    assert_ne!(f.conns.dial_params(&c).unwrap(), before);
+}
+
+#[tokio::test]
+async fn jump_change_restarts_tunnel() {
+    let (jump, target) = (TestServer::start().await, TestServer::start().await);
+    let f = fixture(&[&jump, &target]);
+    let j = f.add_conn("跳板", jump.addr.port(), "wrong", "");
+    let t = f.add_conn("内网", target.addr.port(), PASSWORD, &j);
+    let id = f.add(tunnel(TunnelType::Dynamic, &t)).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Failed).await;
+
+    f.set_password(&j, PASSWORD);
+    f.svc.restart_by_conn(&j).await;
+    f.wait_state(&id, TunnelState::Connected).await;
+    f.svc.stop(&id).await;
+}
+
+#[tokio::test]
+async fn host_key_rejected_fails() {
+    let srv = TestServer::start().await;
+    let f = fixture(&[]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let id = f.add(tunnel(TunnelType::Dynamic, &c)).await;
+    f.svc.start(&id).await.unwrap();
+    let hk = f.host_keys.clone();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(p) = hk.pending().first() {
+                hk.answer(&p.request_id, false).unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("应询问主机指纹");
+    f.wait_state(&id, TunnelState::Failed).await;
+    f.svc.stop(&id).await;
+}
+
+#[tokio::test]
+async fn port_in_use_fails_fast() {
+    let srv = TestServer::start().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut t = tunnel(TunnelType::Dynamic, &c);
+    t.listen_port = busy.local_addr().unwrap().port() as i32;
+    let id = f.add(t).await;
+    let err = f.svc.start(&id).await.unwrap_err();
+    assert_eq!(
+        (err.code, err.msg.i18n),
+        (error::TUNNEL_START_FAILED.0, "err.listen.addrInUse")
+    );
+    assert_eq!(f.svc.running_count(), (0, 0));
+}
+
+#[tokio::test]
+async fn deleting_conn_stops_and_deletes_tunnels() {
+    let srv = TestServer::start().await;
+    let echo = echo_server().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let id = f.add(to_echo(TunnelType::Local, &c, echo)).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Connected).await;
+    let addr = f.listen_addr(&id);
+    let mut s = TcpStream::connect(&addr).await.unwrap();
+    echo_roundtrip(&mut s, b"x").await;
+
+    f.conns.delete(&c).unwrap();
+    assert_eq!(f.svc.delete_by_conn(&c).await, vec![id.clone()]);
+    assert_closed(&mut s).await;
+    assert!(f.svc.list().unwrap().is_empty());
+    assert_eq!(f.svc.running_count(), (0, 0));
+    drop(TcpListener::bind(&addr).await.expect("删除后应释放本地端口"));
+}

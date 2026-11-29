@@ -16,6 +16,7 @@ use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicK
 use russh::{Channel, ChannelId, Disconnect, Pty};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
 
 pub const USER: &str = "tester";
 pub const PASSWORD: &str = "pa55";
@@ -82,6 +83,7 @@ impl TestServer {
                     sftp_root: root.clone(),
                     sftp_off: off.clone(),
                     sftp_delay_ms: delay.clone(),
+                    token: CancellationToken::new(),
                 };
                 let (cfg, hs) = (cfg.clone(), hs.clone());
                 tokio::spawn(async move {
@@ -152,6 +154,14 @@ struct ServerHandler {
     sftp_root: PathBuf,
     sftp_off: Arc<AtomicBool>,
     sftp_delay_ms: Arc<AtomicU64>,
+    /// 连接断开时取消，关闭远程转发的监听。
+    token: CancellationToken,
+}
+
+impl Drop for ServerHandler {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
 }
 
 impl ServerHandler {
@@ -315,6 +325,47 @@ impl server::Handler for ServerHandler {
         Ok(())
     }
 
+    /// 远程转发：在服务器上监听，把连进来的连接转给客户端。
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let Ok(ln) = TcpListener::bind((address, *port as u16)).await else {
+            return Ok(false);
+        };
+        if *port == 0 {
+            *port = ln.local_addr().unwrap().port() as u32;
+        }
+        let handle = session.handle();
+        let (addr, p, token) = (address.to_string(), *port, self.token.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut s, peer) = tokio::select! {
+                    _ = token.cancelled() => break,
+                    r = ln.accept() => match r { Ok(x) => x, Err(_) => break },
+                };
+                let Ok(ch) = handle
+                    .channel_open_forwarded_tcpip(
+                        addr.clone(),
+                        p,
+                        peer.ip().to_string(),
+                        peer.port() as u32,
+                    )
+                    .await
+                else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut cs = ch.into_stream();
+                    let _ = copy_bidirectional(&mut s, &mut cs).await;
+                });
+            }
+        });
+        Ok(true)
+    }
+
     async fn pty_request(
         &mut self,
         ch: ChannelId,
@@ -396,6 +447,21 @@ impl server::Handler for ServerHandler {
         }
         Ok(())
     }
+}
+
+/// 原样返回收到数据的 TCP 服务器。
+pub async fn echo_server() -> SocketAddr {
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = ln.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    addr
 }
 
 pub fn temp_dir() -> PathBuf {

@@ -1,12 +1,22 @@
-import { ArrowLeft, ArrowUpCircle, FolderTree, Monitor, Moon, RefreshCw, Settings2, SquareTerminal, Sun } from "lucide-react";
+import { ArrowLeft, ArrowUpCircle, Cable, FolderTree, Monitor, Moon, RefreshCw, Settings2, SquareTerminal, Sun } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import FontSelect from "../components/FontSelect";
 import PageHeader from "../components/PageHeader";
 import UpdateRouteMenu from "../components/UpdateRouteMenu";
 import { Button, Card, cx, Segmented, Select, SwitchRow } from "../components/ui";
+import { SHELL_LABEL, shellOptions } from "../lib/format";
 import { useI18n, type Language } from "../lib/i18n";
 import { useSettings, useToast, useUpdate } from "../lib/store";
-import type { ColorScheme, CursorStyle, MinimizeAction, SettingsInput, TerminalSettings, ThemeMode, ToolsSettings } from "../lib/types";
+import type {
+  ColorScheme,
+  CursorStyle,
+  MinimizeAction,
+  SettingsInput,
+  ShellType,
+  TerminalSettings,
+  ThemeMode,
+  ToolsSettings,
+} from "../lib/types";
 
 const FONT_SIZES = Array.from({ length: 25 }, (_, i) => i + 8);
 const SCROLLBACKS = [1000, 5000, 10000, 20000, 50000, 100000];
@@ -18,7 +28,7 @@ const SCHEMES: { value: Exclude<ColorScheme, "auto">; label: string }[] = [
   { value: "solarizedLight", label: "Solarized Light" },
 ];
 
-type Section = "system" | "terminal" | "sftp";
+type Section = "system" | "terminal" | "sftp" | "tunnel";
 
 /** 离开设置页再回来时停在上次看的分类。 */
 let lastSection: Section = "system";
@@ -247,10 +257,24 @@ export default function Settings({ onBack }: { onBack: () => void }) {
     </Group>
   );
 
+  const tunnel = (
+    <Group title={t("settings.tunnel")}>
+      <Row title={t("settings.shell")} desc={t("settings.shellDesc")}>
+        <Select<ShellType>
+          className="w-36"
+          value={s.tunnel.shell}
+          onChange={(shell) => update({ tunnel: { ...s.tunnel, shell } })}
+          options={shellOptions().map((v) => ({ value: v, label: SHELL_LABEL[v] }))}
+        />
+      </Row>
+    </Group>
+  );
+
   const sections: { id: Section; icon: ReactNode; label: string; badge?: boolean; content: ReactNode }[] = [
     { id: "system", icon: <Settings2 size={15} />, label: t("settings.system"), badge: !!newVersion, content: system },
     { id: "terminal", icon: <SquareTerminal size={15} />, label: t("settings.terminal"), content: terminal },
     { id: "sftp", icon: <FolderTree size={15} />, label: t("settings.sftp"), content: sftp },
+    { id: "tunnel", icon: <Cable size={15} />, label: t("settings.tunnel"), content: tunnel },
   ];
   const current = sections.find((x) => x.id === section) ?? sections[0];
 

@@ -10,19 +10,22 @@ pub mod shell;
 use std::borrow::Cow;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use russh::client::{self, DisconnectReason, Handle};
+use russh::client::{self, DisconnectReason, Handle, Session};
 use russh::keys::PublicKeyOrCertificate;
+use russh::{Channel, ChannelOpenFailure};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
+use crate::core::forward::DialError;
 use crate::i18n::Msg;
 use crate::model::{AuthType, SshParams};
 use crate::util::join_host_port;
@@ -162,6 +165,15 @@ pub struct DialOptions {
     pub trust: Option<TrustFn>,
     pub timeout: Duration,
     pub keepalive: Option<Duration>,
+    /// 接收服务器为远程转发开过来的连接，见 [`Connected::forwarded`]；为 false 时一律拒绝。
+    pub forwarded: bool,
+}
+
+/// 服务器为远程转发开过来的连接。
+pub struct Forwarded {
+    pub channel: Channel<client::Msg>,
+    /// 连接到服务器监听端口的客户端地址。
+    pub origin: String,
 }
 
 /// 握手超时计时器：等用户确认指纹的时间不计入。
@@ -211,6 +223,7 @@ pub struct ClientHandler {
     cancel: CancellationToken,
     clock: Arc<PauseClock>,
     disconnect_tx: Option<oneshot::Sender<Msg>>,
+    forwarded_tx: Option<mpsc::UnboundedSender<Forwarded>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -255,6 +268,28 @@ impl client::Handler for ClientHandler {
                 Ok(true)
             }
         }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        _connected_address: &str,
+        _connected_port: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), SshError> {
+        let Some(tx) = self.forwarded_tx.as_ref().filter(|tx| !tx.is_closed()) else {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        let origin = join_host_port(originator_address, originator_port);
+        let _ = tx.send(Forwarded { channel, origin });
+        Ok(())
     }
 
     async fn disconnected(&mut self, reason: DisconnectReason<SshError>) -> Result<(), SshError> {
@@ -377,6 +412,8 @@ pub struct SshClient {
 pub struct Connected {
     pub client: Arc<SshClient>,
     pub disconnected: oneshot::Receiver<Msg>,
+    /// 服务器为远程转发开过来的连接，只有 [`DialOptions::forwarded`] 为 true 时才有。
+    pub forwarded: Option<mpsc::UnboundedReceiver<Forwarded>>,
     /// 从发起 TCP 连接到认证完成的耗时，不含等待用户确认指纹的时间。
     pub elapsed: Duration,
 }
@@ -482,6 +519,39 @@ impl SshClient {
         };
         Ok(channel.into_stream())
     }
+
+    /// 通过 direct-tcpip 让服务器连接 host:port；origin 是发起连接的本机客户端地址。
+    /// 错误区分禁止、不可达和未连接，SOCKS5 据此回复对应的错误码。
+    pub async fn open_direct(
+        &self,
+        host: &str,
+        port: u16,
+        origin: Option<SocketAddr>,
+    ) -> Result<Channel<client::Msg>, DialError> {
+        let (oh, op) = origin
+            .map(|a| (a.ip().to_string(), a.port() as u32))
+            .unwrap_or(("127.0.0.1".into(), 0));
+        self.handle
+            .channel_open_direct_tcpip(host, port as u32, oh, op)
+            .await
+            .map_err(|e| match e {
+                russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited) => {
+                    DialError::Prohibited(join_host_port(host, port))
+                }
+                russh::Error::ChannelOpenFailure(f) => {
+                    DialError::Unreachable(f.description().to_string())
+                }
+                russh::Error::SendError | russh::Error::Disconnect | russh::Error::RecvError => {
+                    DialError::NotConnected
+                }
+                other => DialError::Other(describe(&other).text().to_string()),
+            })
+    }
+
+    /// 请求服务器监听 host:port（远程转发），返回实际监听的端口。
+    pub async fn tcpip_forward(&self, host: &str, port: u16) -> Result<u32, SshError> {
+        Ok(self.handle.tcpip_forward(host, port as u32).await?)
+    }
 }
 
 impl Drop for SshClient {
@@ -530,6 +600,13 @@ where
     let guard = kill.clone().drop_guard();
     let clock = Arc::new(PauseClock::default());
     let (disconnect_tx, disconnected) = oneshot::channel();
+    let (forwarded_tx, forwarded) = match opts.forwarded {
+        true => {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (Some(tx), Some(rx))
+        }
+        false => (None, None),
+    };
     let handler = ClientHandler {
         host: t.host.clone(),
         port: t.port,
@@ -538,6 +615,7 @@ where
         cancel: kill.clone(),
         clock: clock.clone(),
         disconnect_tx: Some(disconnect_tx),
+        forwarded_tx,
     };
 
     let mut config = client::Config {
@@ -579,6 +657,7 @@ where
             via,
         }),
         disconnected,
+        forwarded,
         elapsed: clock.active(begin),
     })
 }

@@ -2,7 +2,7 @@
 
 # Rain Term
 
-A lightweight SSH and remote desktop client built with Tauri: tabbed terminals, Windows remote desktop (RDP), jump hosts and SFTP.
+A lightweight SSH and remote desktop client built with Tauri: tabbed terminals, Windows remote desktop (RDP), jump hosts, SFTP and SSH tunnels.
 
 Languages: English · [简体中文](./docs/README_zh-CN.md) · [繁體中文](./docs/README_zh-TW.md)
 
@@ -54,13 +54,17 @@ When you run a newer Windows installer over an existing installation, it recomme
   - Shares the terminal's connection. Browsing stays smooth even in folders with tens of thousands of files.
   - Create folders, rename, delete and copy paths.
   - Upload and download files and whole folders, or drag files in from your system. Transfers are queued with progress and speed, can be cancelled at any time, and incomplete files are removed. Uploading over an existing file or folder asks for confirmation first.
+- **SSH tunnels**
+  - Local (`-L`), remote (`-R`) and dynamic (`-D`, SOCKS5 / HTTP proxy with optional authentication) forwarding over any saved SSH connection, including ones behind jump hosts.
+  - Start with the app, reconnect automatically, and keep running in the tray. Editing the connection restarts its running tunnels.
+  - Live and daily traffic charts, active connections you can close, and the app log.
 - **Flexible authentication**: password, private key (with passphrase), or the system SSH agent.
 - **Safe by default**
   - Server fingerprints are verified on first connection and saved. Connections are refused if the fingerprint changes. Fingerprints in `~/.ssh/known_hosts` are trusted as well.
   - Passwords are stored encrypted on your device, separate from connection configs, and never in exported files.
   - Mark a connection as production: it is shown in red, and pasting anything into its terminal asks for confirmation. Pasting multi-line text into any terminal asks too.
 - **Personalization**: terminal font, size, color schemes (One Dark, Dracula, Nord, Solarized and more), cursor style and scrollback; light / dark / system theme; English, Simplified Chinese and Traditional Chinese.
-- **More**: system tray with recent connections, in-app updates.
+- **More**: system tray with recent connections and tunnel controls, in-app updates.
 
 ## Privacy
 

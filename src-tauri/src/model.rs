@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::Msg;
 
+pub mod tunnel;
+
 pub const DEFAULT_SSH_PORT: i32 = 22;
 pub const DEFAULT_KEEPALIVE: i32 = 30;
 pub const MAX_KEEPALIVE: i32 = 3600;

@@ -18,6 +18,8 @@ pub const KINDS: [&str; 1] = [PASSWORD];
 /// 密钥管理里的私钥内容和私钥密码，按密钥 ID 保存。
 pub const PRIVATE_KEY: &str = "privateKey";
 pub const KEY_PASSPHRASE: &str = "keyPassphrase";
+/// 隧道的代理密码，按隧道 ID 保存。
+pub const PROXY_PASS: &str = "proxyPass";
 
 /// 密码存储后端：正式运行用加密文件，测试用内存实现。
 pub trait SecretBackend: Send + Sync {

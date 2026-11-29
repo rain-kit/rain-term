@@ -13,7 +13,7 @@ import { Button, Confirm, cx, Empty, IconButton, type MenuItem } from "../compon
 import { events, workspaceApi } from "../lib/api";
 import { defaultTab, isIncognito } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { useConns, useSettings } from "../lib/store";
+import { onOpenConnRequest, useConns, useSettings } from "../lib/store";
 import type { ConnView, PanelMode, PanelPosition, TabKind } from "../lib/types";
 import type { MessageKey } from "../locales/zh-CN";
 
@@ -175,6 +175,7 @@ export default function Terminal({
     onShow();
   };
   useEffect(() => events.onTrayOpen((id) => trayOpen.current(id)), []);
+  useEffect(() => onOpenConnRequest((id) => trayOpen.current(id)), []);
 
   const connect = (tab: Tab) => {
     update(tab.key, { status: "connecting" });

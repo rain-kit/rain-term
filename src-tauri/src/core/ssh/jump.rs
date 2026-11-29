@@ -55,6 +55,7 @@ pub async fn connect_chain(
     Ok(Connected {
         client: c.client,
         disconnected: merge(c.disconnected, watch),
+        forwarded: c.forwarded,
         elapsed: elapsed + c.elapsed,
     })
 }
