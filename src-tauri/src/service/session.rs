@@ -20,6 +20,7 @@ use crate::i18n::Msg;
 use crate::util::new_id;
 
 /// 输出攒够这么多字节，或者从第一个字节起等了 FLUSH_INTERVAL，就合并发给前端。
+/// 距上次发送已超过 FLUSH_INTERVAL 时，新到的第一包直接发出，打字回显不用等。
 pub const FLUSH_BYTES: usize = 32 * 1024;
 pub const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 /// 已发给前端、还没确认处理完的字节数达到它时暂停读取，前端处理不过来时内存不会一直涨。
@@ -285,6 +286,7 @@ async fn pump(
 ) -> Option<Closed> {
     let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_BYTES);
     let mut deadline: Option<Instant> = None;
+    let mut last_flush: Option<Instant> = None;
     let mut exit = None;
     let flush = |buf: &mut Vec<u8>| {
         if !buf.is_empty() {
@@ -307,9 +309,12 @@ async fn pump(
             _ = cancel.cancelled() => break End::Closed,
             ev = reader.next() => match ev {
                 Some(ShellEvent::Output(d)) => {
+                    let idle = buf.is_empty()
+                        && last_flush.is_none_or(|t| t.elapsed() >= FLUSH_INTERVAL);
                     buf.extend_from_slice(&d);
-                    if buf.len() >= FLUSH_BYTES {
+                    if idle || buf.len() >= FLUSH_BYTES {
                         flush(&mut buf);
+                        last_flush = Some(Instant::now());
                         deadline = None;
                     } else if deadline.is_none() {
                         deadline = Some(Instant::now() + FLUSH_INTERVAL);
@@ -320,6 +325,7 @@ async fn pump(
             },
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                 flush(&mut buf);
+                last_flush = Some(Instant::now());
                 deadline = None;
             }
             _ = client.dead.cancelled() => break End::Dead,

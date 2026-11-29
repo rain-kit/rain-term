@@ -10,6 +10,7 @@ import { ArrowDown, ArrowUp, CaseSensitive, ClipboardPaste, Copy, X } from "luci
 import { useEffect, useRef, useState } from "react";
 import { errorMessage, sessionApi, settingsApi } from "../lib/api";
 import { clickMovesCursor } from "../lib/clickMove";
+import { devTimer } from "../lib/devTimer";
 import { useI18n } from "../lib/i18n";
 import { useSettings, useToast } from "../lib/store";
 import { isLightScheme, terminalTheme } from "../lib/terminalThemes";
@@ -21,6 +22,15 @@ export type TermStatus = "connecting" | "connected" | "closed";
 
 /** 处理完这么多字节输出就告诉后端一次，见 src-tauri/src/service/session.rs 的 MAX_UNACKED。 */
 const ACK_BYTES = 64 * 1024;
+/**
+ * 标签隐藏时输出先暂存，不到这么多字节时收到就确认，同一连接上的其他标签不会被它拖住；
+ * 超过后等写进终端再确认，暂存不会无限增长。
+ */
+const STASH_LIMIT = 8 * 1024 * 1024;
+/** 切回标签时每帧最多写入这么多暂存的输出。 */
+const DRAIN_SLICE = 256 * 1024;
+/** 从按键发出到下一次输出写进终端的间隔。 */
+const echoTimer = devTimer("终端回显");
 const RESIZE_DELAY = 80;
 const FONT = '"Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, "Microsoft YaHei UI", "PingFang SC", "Noto Sans Mono CJK SC", monospace';
 const isMac = navigator.platform.toUpperCase().includes("MAC");
@@ -141,6 +151,9 @@ export default function TerminalView({
   const session = useRef<string | null>(null);
   /** 每次连接加一，旧连接迟到的消息据此丢弃。 */
   const gen = useRef(0);
+  /** 把隐藏期间暂存的输出写进终端，属于当前这次连接。 */
+  const drain = useRef<(() => void) | null>(null);
+  const echoed = useRef<(() => void) | null>(null);
   const input = useRef<{ queue: (string | Uint8Array)[]; busy: boolean }>({ queue: [], busy: false });
   const clickMoves = useRef(false);
   clickMoves.current = settings?.tools.enhance.clickMovesCursor ?? false;
@@ -161,6 +174,7 @@ export default function TerminalView({
   // 输入按顺序逐个发送：并发的 invoke 不保证到达顺序。连续的文本合并成一次发送。
   const send = (d: string | Uint8Array) => {
     if (!session.current) return;
+    if (echoTimer && !echoed.current) echoed.current = echoTimer.start();
     const q = input.current;
     const last = q.queue[q.queue.length - 1];
     if (typeof d === "string" && typeof last === "string") q.queue[q.queue.length - 1] = last + d;
@@ -193,19 +207,66 @@ export default function TerminalView({
     let sid: string | null = null;
     let ended = false;
     let done = 0;
+    const processed = (n: number) => {
+      done += n;
+      if (done >= ACK_BYTES && sid) {
+        sessionApi.ack(sid, done).catch(() => {});
+        done = 0;
+      }
+    };
+    // 隐藏期间的输出按顺序暂存；acked 表示收到时已经确认过。
+    const stash: { data: Uint8Array; acked: boolean }[] = [];
+    let stashed = 0;
+    let draining = false;
+    const step = () => {
+      if (gen.current !== my) return;
+      if (!activeRef.current || !stash.length) {
+        draining = false;
+        return;
+      }
+      let size = 0;
+      let unacked = 0;
+      const slice: Uint8Array[] = [];
+      while (stash.length && size < DRAIN_SLICE) {
+        const item = stash.shift()!;
+        slice.push(item.data);
+        size += item.data.length;
+        if (!item.acked) unacked += item.data.length;
+      }
+      stashed -= size;
+      slice.forEach((d, i) => xt.write(d, i < slice.length - 1 ? undefined : () => {
+        processed(unacked);
+        requestAnimationFrame(step);
+      }));
+    };
+    const startDrain = () => {
+      if (draining || !stash.length) return;
+      draining = true;
+      step();
+    };
+    drain.current = startDrain;
     setStatus({ s: "connecting" });
     sessionApi
       .open(connId, xt.cols, xt.rows, (e) => {
         if (gen.current !== my) return;
         if (e.type === "output") {
           const n = e.data.length;
-          xt.write(e.data, () => {
-            done += n;
-            if (done >= ACK_BYTES && sid) {
-              sessionApi.ack(sid, done).catch(() => {});
-              done = 0;
-            }
-          });
+          if (!activeRef.current) {
+            const acked = stashed < STASH_LIMIT;
+            stash.push({ data: e.data, acked });
+            stashed += n;
+            if (acked) processed(n);
+          } else if (stash.length) {
+            stash.push({ data: e.data, acked: false });
+            stashed += n;
+            startDrain();
+          } else {
+            xt.write(e.data, () => {
+              processed(n);
+              echoed.current?.();
+              echoed.current = null;
+            });
+          }
           return;
         }
         ended = true;
@@ -369,12 +430,13 @@ export default function TerminalView({
     if (box.current && box.current.clientWidth > 0) fit.current?.fit();
   }, [settings?.terminal, dark]);
 
-  // 切换到这个标签时开 WebGL、重新适配尺寸并聚焦；切走时释放 WebGL。
+  // 切换到这个标签时开 WebGL、重新适配尺寸、写入隐藏期间的输出并聚焦；切走时释放 WebGL。
   useEffect(() => {
     if (term.current) setWebgl(term.current, gl, active);
     if (!active) return;
     const id = requestAnimationFrame(() => {
       if (box.current && box.current.clientWidth > 0) fit.current?.fit();
+      drain.current?.();
       term.current?.focus();
     });
     return () => cancelAnimationFrame(id);

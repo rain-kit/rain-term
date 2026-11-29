@@ -3,6 +3,7 @@ import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { LoaderCircle, Maximize, Minimize, RotateCw } from "lucide-react";
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { errorMessage, rdpApi } from "../lib/api";
+import { devTimer } from "../lib/devTimer";
 import { formatResolution, isMac } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "../lib/store";
@@ -24,6 +25,9 @@ const WHEEL_RATIO = 1.2;
 /** RDP 一次滚动的取值范围是 9 位有符号数。 */
 const MAX_WHEEL = 255;
 const FALLBACK_SIZE = { w: 1920, h: 1080 };
+/** 取帧耗时包含画面没有变化时的等待，画面持续变化时才能反映传输耗时。 */
+const fetchTimer = devTimer("RDP 取帧");
+const drawTimer = devTimer("RDP 绘制");
 
 const dpr = () => window.devicePixelRatio || 1;
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
@@ -167,12 +171,27 @@ export default function RdpView({
     if (!el || !c || !ctx) return;
     const my = ++gen.current;
     let ended = false;
-    // 画完一条再取下一条；会话结束或被关闭时取到 null。
+    // 取到一条先发起下一次取帧再画，传输和绘制同时进行，始终只有一个请求在等；会话结束或被关闭时取到 null。
     const pull = async (id: string) => {
+      const fetchFrame = () => {
+        const fetched = fetchTimer?.start();
+        return rdpApi.frame(id).then(
+          (d) => {
+            fetched?.();
+            return d;
+          },
+          () => null,
+        );
+      };
+      let next = fetchFrame();
       for (;;) {
-        const d = await rdpApi.frame(id).catch(() => null);
+        const d = await next;
         if (!d || gen.current !== my) return;
-        if (drawFrame(c, ctx, d)) {
+        next = fetchFrame();
+        const drawn = drawTimer?.start();
+        const resized = drawFrame(c, ctx, d);
+        drawn?.();
+        if (resized) {
           layout();
           setSize({ width: c.width, height: c.height });
         }

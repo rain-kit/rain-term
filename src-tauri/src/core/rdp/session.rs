@@ -240,6 +240,37 @@ struct Session<E> {
     local_text: Option<String>,
     /// 等显示控制通道就绪后再发的分辨率。
     pending_resize: Option<(u32, u32, u32)>,
+    #[cfg(debug_assertions)]
+    stats: FrameStats,
+}
+
+/// 调试版每秒汇总一次画面的数量、大小和编码耗时，正式版不统计。
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct FrameStats {
+    since: Option<Instant>,
+    frames: u32,
+    bytes: usize,
+    encode: Duration,
+}
+
+#[cfg(debug_assertions)]
+impl FrameStats {
+    fn record(&mut self, bytes: usize, encode: Duration) {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.frames += 1;
+        self.bytes += bytes;
+        self.encode += encode;
+        if since.elapsed() >= Duration::from_secs(1) {
+            debug!(
+                frames = self.frames,
+                avg_bytes = self.bytes / self.frames as usize,
+                avg_encode_us = (self.encode / self.frames).as_micros() as u64,
+                "远程桌面画面统计"
+            );
+            *self = Self::default();
+        }
+    }
 }
 
 /// 会话结束的原因，None 表示是本地关闭的。
@@ -311,7 +342,12 @@ impl<E: FnMut(Event) + Send> Session<E> {
         if rects.is_empty() {
             return;
         }
-        self.frames.put(encode_frame(&self.image, &rects));
+        #[cfg(debug_assertions)]
+        let begin = Instant::now();
+        let frame = encode_frame(&self.image, &rects);
+        #[cfg(debug_assertions)]
+        self.stats.record(frame.len(), begin.elapsed());
+        self.frames.put(frame);
     }
 
     /// 分辨率调整后（重新激活或图形管道重置）画面被清空，整屏重发。
@@ -556,6 +592,8 @@ pub async fn run(
         clipboard,
         local_text: None,
         pending_resize: None,
+        #[cfg(debug_assertions)]
+        stats: FrameStats::default(),
     };
 
     loop {

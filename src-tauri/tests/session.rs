@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rain_term::core::rdp::cert::CertStore;
 use rain_term::core::ssh::known_hosts::HostKeyStore;
@@ -16,7 +16,9 @@ use rain_term::secrets::{MemoryBackend, Secrets};
 use rain_term::service::conn::ConnService;
 use rain_term::service::hostkey::HostKeyService;
 use rain_term::service::pool::ClientPool;
-use rain_term::service::session::{Closed, FLUSH_BYTES, MAX_UNACKED, SessionEvent, SessionService};
+use rain_term::service::session::{
+    Closed, FLUSH_BYTES, FLUSH_INTERVAL, MAX_UNACKED, SessionEvent, SessionService,
+};
 use rain_term::store::ConnStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -326,8 +328,9 @@ async fn output_batched_and_flow_controlled() {
         "暂停时未确认 {unacked} 字节"
     );
 
+    // 命令回显和空闲后的第一包各自单独发出。
     assert!(
-        chunks <= MAX_UNACKED / FLUSH_BYTES + 1,
+        chunks <= MAX_UNACKED / FLUSH_BYTES + 3,
         "暂停前发了 {chunks} 条，应合并成约 32KB 一条"
     );
 
@@ -350,6 +353,33 @@ async fn output_batched_and_flow_controlled() {
     .await
     .expect("接收大量输出超时");
     assert_eq!(got, TOTAL);
+}
+
+#[tokio::test]
+async fn idle_output_sent_immediately() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(srv.addr.port(), 30, "");
+    let mut t = f.open(&id).await;
+    t.read_until("$ ").await;
+
+    // 取几次里最快的一次，偶尔调度慢不会误报；原来每次都要等满 FLUSH_INTERVAL。
+    let mut best = Duration::MAX;
+    for i in 0..5 {
+        tokio::time::sleep(FLUSH_INTERVAL * 2).await;
+        let start = Instant::now();
+        t.send(&format!("echo {i}")).await;
+        let first = match tokio::time::timeout(WAIT, t.rx.recv()).await {
+            Ok(Some(SessionEvent::Output(d))) => d,
+            other => panic!("收到 {other:?}"),
+        };
+        best = best.min(start.elapsed());
+        t.svc.ack(&t.id, first.len());
+        if !String::from_utf8_lossy(&first).ends_with("$ ") {
+            t.read_until("$ ").await;
+        }
+    }
+    assert!(best < FLUSH_INTERVAL / 2, "空闲后的输出等了 {best:?} 才发出");
 }
 
 /// 转发到 target 的 TCP 代理；freeze 后不再转发任何数据，模拟网络中断。
@@ -408,7 +438,7 @@ async fn keepalive_timeout_detected() {
     t.read_until("ok\r\n").await;
 
     frozen.store(true, Ordering::SeqCst);
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let c = t.wait_closed().await;
     assert_eq!(c.error.map(|e| e.i18n), Some("err.ssh.keepaliveTimeout"));
     assert!(
