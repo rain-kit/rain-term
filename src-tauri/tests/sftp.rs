@@ -581,6 +581,51 @@ async fn cancel_removes_partial_file() {
     );
 }
 
+/// 目录里的几个文件同时在传时取消，两边都不留下写了一半的文件。
+#[tokio::test]
+async fn cancel_tree_leaves_no_partial_files() {
+    let srv = TestServer::start().await;
+    srv.sftp_delay_ms.store(5, Ordering::SeqCst);
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+
+    let src = f.local("many");
+    for i in 0..8 {
+        write(&src.join(format!("f{i}.bin")), &pattern(4 * 1024 * 1024, i));
+    }
+    let complete_or_absent = |dir: &Path| {
+        for i in 0..8 {
+            let path = dir.join(format!("f{i}.bin"));
+            if path.exists() {
+                assert_eq!(std::fs::read(&path).unwrap(), pattern(4 * 1024 * 1024, i), "{path:?} 不完整");
+            }
+        }
+    };
+
+    let t = single(f.sftp.upload(&p.id, &[src.display().to_string()], HOME).unwrap());
+    p.wait_progress(&t.id).await;
+    f.sftp.cancel(&p.id, &t.id).unwrap();
+    assert_eq!(p.finish(&t.id).await.end, SftpEvent::Cancelled { id: t.id.clone() });
+    complete_or_absent(&srv.remote_file("/home/tester/many"));
+
+    let remote = srv.remote_file("/home/tester/many");
+    for i in 0..8 {
+        write(&remote.join(format!("f{i}.bin")), &pattern(4 * 1024 * 1024, i));
+    }
+    let dl = f.local("dl");
+    std::fs::create_dir_all(&dl).unwrap();
+    let t = single(
+        f.sftp
+            .download(&p.id, &["/home/tester/many".into()], &dl.display().to_string())
+            .unwrap(),
+    );
+    p.wait_progress(&t.id).await;
+    f.sftp.cancel(&p.id, &t.id).unwrap();
+    assert_eq!(p.finish(&t.id).await.end, SftpEvent::Cancelled { id: t.id.clone() });
+    complete_or_absent(&dl.join("many"));
+}
+
 #[tokio::test]
 async fn shares_connection_with_terminal() {
     let srv = TestServer::start().await;

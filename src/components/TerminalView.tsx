@@ -7,7 +7,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { ArrowDown, ArrowUp, CaseSensitive, ClipboardPaste, Copy, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { errorMessage, sessionApi, settingsApi } from "../lib/api";
 import { clickMovesCursor } from "../lib/clickMove";
 import { devTimer } from "../lib/devTimer";
@@ -118,7 +118,7 @@ function setWebgl(xt: Terminal, gl: { current: WebglAddon | null }, on: boolean)
 }
 
 /** 一个 SSH 终端标签：xterm 加上后端会话，断开后可以重新连接。 */
-export default function TerminalView({
+function TerminalView({
   connId,
   name,
   active,
@@ -592,3 +592,5 @@ function SearchBar({ addon, light, onClose }: { addon: SearchAddon | null; light
     </div>
   );
 }
+
+export default memo(TerminalView);

@@ -1,11 +1,12 @@
 //! SFTP 文件管理：每个面板在连接池的 SSH 连接上开一个 sftp channel；传输任务按面板排队，一次执行一个。
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,8 +15,8 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, FileType};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{OnceCell, mpsc};
-use tokio::task::JoinSet;
+use tokio::sync::{OnceCell, Semaphore, mpsc};
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -37,8 +38,10 @@ pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 预览最多读取文件开头的这么多字节。
 pub const PREVIEW_LIMIT: usize = 1024 * 1024;
-/// 计算目录大小时同时读取的目录数。
-const SIZE_CONCURRENCY: usize = 16;
+/// 同时在途的目录读取、文件信息查询和删除请求数。高延迟链路上逐个等回复太慢。
+const META_CONCURRENCY: usize = 16;
+/// 一个传输任务里同时传的文件数；大量小文件时时间主要花在 open、close 的往返上。
+const FILE_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -369,36 +372,38 @@ impl SftpService {
             .canonicalize(path)
             .await
             .map_err(|e| failed(path, &e))?;
-        let mut entries = Vec::new();
-        for e in p
+        let mut entries: Vec<FileEntry> = p
             .sftp
             .read_dir(path.as_str())
             .await
             .map_err(|e| failed(&path, &e))?
-        {
-            let meta = e.metadata();
-            let full = e.path();
-            let kind = kind_of(&meta);
-            let link_dir = kind == FileKind::Symlink
-                && p.sftp
-                    .metadata(full.as_str())
-                    .await
-                    .is_ok_and(|m| m.file_type().is_dir());
-            entries.push(FileEntry {
-                name: e.file_name(),
-                path: full,
-                kind,
-                link_dir,
-                size: meta.len(),
-                mtime: meta.mtime,
-                perm: perm_string(&meta),
-            });
+            .map(|e| {
+                let meta = e.metadata();
+                FileEntry {
+                    name: e.file_name(),
+                    path: e.path(),
+                    kind: kind_of(&meta),
+                    link_dir: false,
+                    size: meta.len(),
+                    mtime: meta.mtime,
+                    perm: perm_string(&meta),
+                }
+            })
+            .collect();
+        // /usr/bin 这类目录里有大量符号链接，逐个查询它是否指向目录太慢。
+        let links: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == FileKind::Symlink)
+            .map(|(i, e)| {
+                let (sftp, full) = (p.sftp.clone(), e.path.clone());
+                async move { (i, sftp.metadata(full).await.is_ok_and(|m| m.file_type().is_dir())) }
+            })
+            .collect();
+        for (i, dir) in concurrent(links, META_CONCURRENCY).await {
+            entries[i].link_dir = dir;
         }
-        entries.sort_by(|a, b| {
-            b.is_dir_like()
-                .cmp(&a.is_dir_like())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        entries.sort_by_cached_key(|e| (!e.is_dir_like(), e.name.to_lowercase()));
         Ok(Listing { path, entries })
     }
 
@@ -426,9 +431,12 @@ impl SftpService {
     pub async fn remove(&self, id: &str, paths: &[String]) -> ApiResult<()> {
         let p = self.panel(id)?;
         for path in paths {
-            remove_tree(&p.sftp, path)
+            remove_tree(p.sftp.clone(), path.clone(), p.closed.clone())
                 .await
-                .map_err(|(at, e)| failed(&at, &e))?;
+                .map_err(|e| match e {
+                    Some((at, e)) => failed(&at, &e),
+                    None => error::SFTP_NOT_FOUND.err(),
+                })?;
             info!(conn = %p.conn_name, path = %path, "已删除");
         }
         Ok(())
@@ -788,61 +796,189 @@ fn perm_string(m: &FileAttributes) -> String {
 
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// 删除文件或目录（递归），失败时返回出错的路径。符号链接只删链接本身。
-fn remove_tree<'a>(
-    sftp: &'a SftpSession,
-    path: &'a str,
-) -> Fut<'a, Result<(), (String, SftpError)>> {
-    Box::pin(async move {
-        let at = |e| (path.to_string(), e);
-        let meta = sftp.symlink_metadata(path).await.map_err(at)?;
-        if meta.file_type().is_dir() {
-            for e in sftp.read_dir(path).await.map_err(at)? {
-                remove_tree(sftp, &e.path()).await?;
-            }
-            sftp.remove_dir(path).await.map_err(at)
-        } else {
-            sftp.remove_file(path).await.map_err(at)
+fn unwind<T>(r: Result<T, JoinError>) -> T {
+    r.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+/// 最多同时执行 limit 个，结果按完成顺序返回。
+async fn concurrent<T, F>(futs: impl IntoIterator<Item = F>, limit: usize) -> Vec<T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut futs = futs.into_iter();
+    let mut set = JoinSet::new();
+    let mut out = Vec::new();
+    loop {
+        while set.len() < limit
+            && let Some(f) = futs.next()
+        {
+            set.spawn(f);
         }
+        match set.join_next().await {
+            Some(r) => out.push(unwind(r)),
+            None => return out,
+        }
+    }
+}
+
+/// 最多同时执行 limit 个，遇到第一个错误或被取消时停下其余的；取消时返回 Err(None)。
+/// 返回前等已开始的都停下，调用方随后清理未写完的文件不会和它们冲突。
+async fn try_concurrent<E, F>(
+    futs: impl IntoIterator<Item = F>,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<(), Option<E>>
+where
+    F: Future<Output = Result<(), E>> + Send + 'static,
+    E: Send + 'static,
+{
+    let mut futs = futs.into_iter();
+    let mut set = JoinSet::new();
+    let r = loop {
+        while set.len() < limit
+            && !cancel.is_cancelled()
+            && let Some(f) = futs.next()
+        {
+            set.spawn(f);
+        }
+        let joined = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break Err(None),
+            j = set.join_next() => j,
+        };
+        match joined.map(unwind) {
+            None => break Ok(()),
+            Some(Ok(())) => {}
+            Some(Err(e)) => break Err(Some(e)),
+        }
+    };
+    set.abort_all();
+    while let Some(r) = set.join_next().await {
+        if let Err(e) = r
+            && e.is_panic()
+        {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+    r
+}
+
+/// 删除失败的路径和原因；None 表示面板已关闭，删除被中止。
+type RemoveErr = Option<(String, SftpError)>;
+
+/// 删除文件或目录（递归），失败时返回出错的路径。符号链接只删链接本身。
+async fn remove_tree(sftp: Arc<SftpSession>, path: String, cancel: CancellationToken) -> Result<(), RemoveErr> {
+    let meta = sftp
+        .symlink_metadata(path.as_str())
+        .await
+        .map_err(|e| Some((path.clone(), e)))?;
+    if meta.file_type().is_dir() {
+        let permits = Arc::new(Semaphore::new(META_CONCURRENCY));
+        remove_dir_tree(sftp, path, permits, cancel).await
+    } else {
+        sftp.remove_file(path.as_str())
+            .await
+            .map_err(|e| Some((path, e)))
+    }
+}
+
+/// 同一目录下的子项并发删除，都删完再删目录本身。整棵树同时在途的请求数受 permits 限制；
+/// 等子项时不占名额，不会互相卡住。
+fn remove_dir_tree(
+    sftp: Arc<SftpSession>,
+    path: String,
+    permits: Arc<Semaphore>,
+    cancel: CancellationToken,
+) -> Fut<'static, Result<(), RemoveErr>> {
+    Box::pin(async move {
+        let at = |e| Some((path.clone(), e));
+        let entries = {
+            let _permit = permits.acquire().await;
+            sftp.read_dir(path.as_str()).await.map_err(at)?
+        };
+        let children = entries.map(|e| {
+            let (sftp, permits, cancel) = (sftp.clone(), permits.clone(), cancel.clone());
+            let (child, dir) = (e.path(), e.file_type().is_dir());
+            async move {
+                // 有的服务器列目录时给的是跟随符号链接后的类型，进去删之前再确认一次，免得删掉链接指向的内容。
+                if dir {
+                    let meta = {
+                        let _permit = permits.acquire().await;
+                        sftp.symlink_metadata(child.as_str()).await
+                    };
+                    match meta {
+                        Ok(m) if m.file_type().is_dir() => {
+                            return remove_dir_tree(sftp, child, permits, cancel).await;
+                        }
+                        Ok(_) => {}
+                        Err(e) => return Err(Some((child, e))),
+                    }
+                }
+                let _permit = permits.acquire().await;
+                sftp.remove_file(child.as_str())
+                    .await
+                    .map_err(|e| Some((child, e)))
+            }
+        });
+        try_concurrent(children, META_CONCURRENCY, &cancel)
+            .await
+            .map_err(Option::flatten)?;
+        let _permit = permits.acquire().await;
+        sftp.remove_dir(path.as_str()).await.map_err(at)
     })
 }
 
 /// 传输中断时要删掉的未写完的文件。
+#[derive(Debug, PartialEq)]
 enum Partial {
     Local(PathBuf),
     Remote(String),
 }
 
-/// 一个传输任务的执行状态。
+/// 一个传输任务的执行状态，同时传的几个文件共用。
 struct Ctx {
     sftp: Arc<SftpSession>,
     sink: Arc<Sink>,
     id: String,
-    done: u64,
-    total: u64,
-    last: Instant,
-    partial: Option<Partial>,
+    done: AtomicU64,
+    total: AtomicU64,
+    last: Mutex<Instant>,
+    /// 正在写的文件，传输中断时删掉。
+    partial: Mutex<Vec<Partial>>,
 }
 
 impl Ctx {
-    fn started(&mut self) {
-        self.last = Instant::now();
+    fn started(&self, total: u64) {
+        self.total.store(total, Ordering::Relaxed);
+        *self.last.lock().unwrap() = Instant::now();
         self.sink.send(SftpEvent::Started {
             id: self.id.clone(),
-            total: self.total,
+            total,
         });
     }
 
-    fn advance(&mut self, n: u64) {
-        self.done += n;
-        if self.last.elapsed() >= PROGRESS_INTERVAL {
-            self.last = Instant::now();
+    fn advance(&self, n: u64) {
+        self.done.fetch_add(n, Ordering::Relaxed);
+        let mut last = self.last.lock().unwrap();
+        if last.elapsed() >= PROGRESS_INTERVAL {
+            *last = Instant::now();
+            // 持锁读取并发送，几个文件同时推进时进度不会倒退。
+            let done = self.done.load(Ordering::Relaxed);
             self.sink.send(SftpEvent::Progress {
                 id: self.id.clone(),
-                done: self.done,
-                total: self.total.max(self.done),
+                done,
+                total: self.total.load(Ordering::Relaxed).max(done),
             });
         }
+    }
+
+    fn track(&self, p: Partial) {
+        self.partial.lock().unwrap().push(p);
+    }
+
+    fn untrack(&self, p: Partial) {
+        self.partial.lock().unwrap().retain(|x| *x != p);
     }
 }
 
@@ -876,27 +1012,24 @@ async fn worker(panel: Arc<Panel>, mut rx: mpsc::UnboundedReceiver<Job>, pool: A
         let ev = if job.cancel.is_cancelled() {
             SftpEvent::Cancelled { id: id.clone() }
         } else {
-            let mut ctx = Ctx {
+            let ctx = Arc::new(Ctx {
                 sftp: panel.sftp.clone(),
                 sink: panel.sink.clone(),
                 id: id.clone(),
-                done: 0,
-                total: 0,
-                last: Instant::now(),
-                partial: None,
-            };
+                done: AtomicU64::new(0),
+                total: AtomicU64::new(0),
+                last: Mutex::new(Instant::now()),
+                partial: Mutex::default(),
+            });
             let start = Instant::now();
-            let r = tokio::select! {
-                biased;
-                _ = job.cancel.cancelled() => Err(None),
-                r = run(&mut ctx, &job) => r.map_err(Some),
-            };
-            if r.is_err()
-                && let Some(partial) = ctx.partial.take()
-            {
-                match partial {
-                    Partial::Local(p) => drop(tokio::fs::remove_file(p).await),
-                    Partial::Remote(p) => drop(panel.sftp.remove_file(p).await),
+            let r = run(&ctx, &job).await;
+            if r.is_err() {
+                let partial = std::mem::take(&mut *ctx.partial.lock().unwrap());
+                for p in partial {
+                    match p {
+                        Partial::Local(p) => drop(tokio::fs::remove_file(p).await),
+                        Partial::Remote(p) => drop(panel.sftp.remove_file(p).await),
+                    }
                 }
             }
             let what = match job.direction {
@@ -906,7 +1039,8 @@ async fn worker(panel: Arc<Panel>, mut rx: mpsc::UnboundedReceiver<Job>, pool: A
             match r {
                 Ok(()) => {
                     let ms = start.elapsed().as_millis() as u64;
-                    info!(conn = %panel.conn_name, src = %job.src, dst = %job.dst, bytes = ctx.done, ms, "{what}完成");
+                    let bytes = ctx.done.load(Ordering::Relaxed);
+                    info!(conn = %panel.conn_name, src = %job.src, dst = %job.dst, bytes, ms, "{what}完成");
                     SftpEvent::Done { id: id.clone() }
                 }
                 Err(None) => {
@@ -929,30 +1063,114 @@ async fn worker(panel: Arc<Panel>, mut rx: mpsc::UnboundedReceiver<Job>, pool: A
     pool.release(&panel.client);
 }
 
-async fn run(ctx: &mut Ctx, job: &Job) -> Result<(), Msg> {
+/// 执行一个传输任务；取消时返回 Err(None)。先遍历一次得到清单和总大小，再建目录、传文件。
+async fn run(ctx: &Arc<Ctx>, job: &Job) -> Result<(), Option<Msg>> {
     match job.direction {
         Direction::Upload => {
-            let src = Path::new(&job.src);
-            ctx.total = local_size(src, true).await.map_err(|e| local_err(src, e))?;
-            ctx.started();
-            upload_tree(ctx, src, &job.dst, true).await
+            let plan = tokio::select! {
+                biased;
+                _ = job.cancel.cancelled() => return Err(None),
+                r = plan_upload(Path::new(&job.src), &job.dst) => r?,
+            };
+            ctx.started(plan.total());
+            // 同一层的目录互不依赖，可以一起建。
+            for level in plan.dirs {
+                let mkdirs = level.into_iter().map(|d| {
+                    let sftp = ctx.sftp.clone();
+                    async move { ensure_remote_dir(&sftp, &d).await }
+                });
+                try_concurrent(mkdirs, META_CONCURRENCY, &job.cancel).await?;
+            }
+            let files = batches(plan.files, |d| d.to_lowercase()).into_iter().map(|b| {
+                let ctx = ctx.clone();
+                async move {
+                    for f in b {
+                        upload_file(&ctx, f).await?;
+                    }
+                    Ok(())
+                }
+            });
+            try_concurrent(files, FILE_CONCURRENCY, &job.cancel).await
         }
         Direction::Download => {
-            let meta = ctx
-                .sftp
-                .metadata(job.src.as_str())
-                .await
-                .map_err(|e| remote_err(&job.src, &e))?;
-            let is_dir = meta.file_type().is_dir();
-            ctx.total = if is_dir {
-                remote_size(&ctx.sftp, &job.src).await?
-            } else {
-                meta.len()
+            let plan = tokio::select! {
+                biased;
+                _ = job.cancel.cancelled() => return Err(None),
+                r = plan_download(ctx.sftp.clone(), &job.src, Path::new(&job.dst)) => r?,
             };
-            ctx.started();
-            download_tree(ctx, &job.src, is_dir, Path::new(&job.dst)).await
+            ctx.started(plan.total());
+            for d in plan.dirs.iter().flatten() {
+                tokio::fs::create_dir_all(d)
+                    .await
+                    .map_err(|e| local_err(d, e))?;
+            }
+            let files = batches(plan.files, |d| d.to_string_lossy().to_lowercase())
+                .into_iter()
+                .map(|b| {
+                    let ctx = ctx.clone();
+                    async move {
+                        for f in b {
+                            download_file(&ctx, f).await?;
+                        }
+                        Ok(())
+                    }
+                });
+            try_concurrent(files, FILE_CONCURRENCY, &job.cancel).await
         }
     }
+}
+
+/// 传输清单里的一个文件。
+#[derive(Debug, PartialEq)]
+struct FileItem<S, D> {
+    src: S,
+    dst: D,
+    size: u64,
+}
+
+/// 遍历一次得到的传输清单。
+#[derive(Debug, PartialEq)]
+struct Plan<S, D> {
+    /// 要新建的目录，按层级分组，上层在前。
+    dirs: Vec<Vec<D>>,
+    files: Vec<FileItem<S, D>>,
+}
+
+impl<S, D> Plan<S, D> {
+    fn new() -> Self {
+        Plan {
+            dirs: Vec::new(),
+            files: Vec::new(),
+        }
+    }
+
+    fn add_dir(&mut self, depth: usize, d: D) {
+        if self.dirs.len() <= depth {
+            self.dirs.resize_with(depth + 1, Vec::new);
+        }
+        self.dirs[depth].push(d);
+    }
+
+    fn total(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+}
+
+/// 按目标路径分组，不撞名的各成一组。本地文件系统不区分大小写时，远程的 README 和 readme
+/// 会写到同一个文件，撞名的放在一组按顺序传，结果和逐个传时一样是后传的覆盖先传的。
+fn batches<S, D>(files: Vec<FileItem<S, D>>, key: impl Fn(&D) -> String) -> Vec<Vec<FileItem<S, D>>> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<Vec<FileItem<S, D>>> = Vec::new();
+    for f in files {
+        match index.entry(key(&f.dst)) {
+            Entry::Occupied(e) => out[*e.get()].push(f),
+            Entry::Vacant(e) => {
+                e.insert(out.len());
+                out.push(vec![f]);
+            }
+        }
+    }
+    out
 }
 
 /// 本地文件信息：符号链接取它指向的文件；目录里指向目录的符号链接跳过（返回 None），避免循环。
@@ -965,43 +1183,112 @@ async fn local_meta(path: &Path, top: bool) -> io::Result<Option<std::fs::Metada
     Ok((top || !target.is_dir()).then_some(target))
 }
 
-fn local_size<'a>(path: &'a Path, top: bool) -> Fut<'a, io::Result<u64>> {
+/// 上传清单：本地 src 上传到远程 dst。src 是符号链接时跟随；目录里指向目录的符号链接跳过。
+async fn plan_upload(src: &Path, dst: &str) -> Result<Plan<PathBuf, String>, Msg> {
+    let mut plan = Plan::new();
+    walk_local(&mut plan, src, dst, 0).await?;
+    Ok(plan)
+}
+
+fn walk_local<'a>(
+    plan: &'a mut Plan<PathBuf, String>,
+    local: &'a Path,
+    remote: &'a str,
+    depth: usize,
+) -> Fut<'a, Result<(), Msg>> {
     Box::pin(async move {
-        let Some(m) = local_meta(path, top).await? else {
-            return Ok(0);
+        let Some(m) = local_meta(local, depth == 0)
+            .await
+            .map_err(|e| local_err(local, e))?
+        else {
+            return Ok(());
         };
-        if !m.is_dir() {
-            return Ok(if m.is_file() { m.len() } else { 0 });
+        if m.is_dir() {
+            plan.add_dir(depth, remote.to_string());
+            let mut rd = tokio::fs::read_dir(local)
+                .await
+                .map_err(|e| local_err(local, e))?;
+            while let Some(e) = rd.next_entry().await.map_err(|e| local_err(local, e))? {
+                let name = e.file_name().to_string_lossy().to_string();
+                walk_local(plan, &e.path(), &join_remote(remote, &name), depth + 1).await?;
+            }
+        } else if m.is_file() {
+            plan.files.push(FileItem {
+                src: local.to_path_buf(),
+                dst: remote.to_string(),
+                size: m.len(),
+            });
         }
-        let mut total = 0;
-        let mut rd = tokio::fs::read_dir(path).await?;
-        while let Some(e) = rd.next_entry().await? {
-            total += local_size(&e.path(), false).await?;
-        }
-        Ok(total)
+        Ok(())
     })
 }
 
-fn remote_size<'a>(sftp: &'a SftpSession, path: &'a str) -> Fut<'a, Result<u64, Msg>> {
-    Box::pin(async move {
-        let mut total = 0;
-        for e in sftp
-            .read_dir(path)
-            .await
-            .map_err(|e| remote_err(path, &e))?
+/// 下载清单：远程 src 下载到本地 dst。并发读取各级子目录；目录里的符号链接只跟随指向文件的。
+async fn plan_download(sftp: Arc<SftpSession>, src: &str, dst: &Path) -> Result<Plan<String, PathBuf>, Msg> {
+    let meta = sftp.metadata(src).await.map_err(|e| remote_err(src, &e))?;
+    let mut plan = Plan::new();
+    if !meta.file_type().is_dir() {
+        plan.files.push(FileItem {
+            src: src.to_string(),
+            dst: dst.to_path_buf(),
+            size: meta.len(),
+        });
+        return Ok(plan);
+    }
+    plan.add_dir(0, dst.to_path_buf());
+    let mut links = Vec::new();
+    let mut pending = vec![(0, src.to_string(), dst.to_path_buf())];
+    let mut reading = JoinSet::new();
+    loop {
+        while reading.len() < META_CONCURRENCY
+            && let Some((depth, remote, local)) = pending.pop()
         {
-            total += match e.file_type() {
-                FileType::Dir => remote_size(sftp, &e.path()).await?,
-                FileType::File => e.metadata().len(),
-                FileType::Symlink => match sftp.metadata(e.path()).await {
-                    Ok(m) if m.file_type().is_file() => m.len(),
-                    _ => 0,
-                },
-                FileType::Other => 0,
-            };
+            let sftp = sftp.clone();
+            reading.spawn(async move {
+                let r = sftp.read_dir(remote.as_str()).await;
+                (depth, remote, local, r)
+            });
         }
-        Ok(total)
-    })
+        let Some(joined) = reading.join_next().await else {
+            break;
+        };
+        let (depth, remote, local, r) = unwind(joined);
+        for e in r.map_err(|e| remote_err(&remote, &e))? {
+            let (path, child) = (e.path(), local.join(local_name(&e.file_name())));
+            match e.file_type() {
+                FileType::Dir => {
+                    plan.add_dir(depth + 1, child.clone());
+                    pending.push((depth + 1, path, child));
+                }
+                FileType::File => plan.files.push(FileItem {
+                    src: path,
+                    dst: child,
+                    size: e.metadata().len(),
+                }),
+                FileType::Symlink => links.push((path, child)),
+                FileType::Other => {}
+            }
+        }
+    }
+    let resolved = links.into_iter().map(|(path, child)| {
+        let sftp = sftp.clone();
+        async move {
+            let m = sftp.metadata(path.as_str()).await;
+            (path, child, m)
+        }
+    });
+    for (src, dst, m) in concurrent(resolved, META_CONCURRENCY).await {
+        if let Ok(m) = m
+            && m.file_type().is_file()
+        {
+            plan.files.push(FileItem {
+                src,
+                dst,
+                size: m.len(),
+            });
+        }
+    }
+    Ok(plan)
 }
 
 /// 并发读取各级子目录并累加文件大小。顶层目录读不了时报错，子目录读不了时记为不完整。
@@ -1011,7 +1298,7 @@ async fn dir_size(sftp: Arc<SftpSession>, root: &str) -> Result<DirSize, Msg> {
     let mut pending = vec![root.to_string()];
     let mut reading = JoinSet::new();
     loop {
-        while reading.len() < SIZE_CONCURRENCY
+        while reading.len() < META_CONCURRENCY
             && let Some(dir) = pending.pop()
         {
             let sftp = sftp.clone();
@@ -1057,38 +1344,8 @@ async fn ensure_remote_dir(sftp: &SftpSession, path: &str) -> Result<(), Msg> {
     }
 }
 
-fn upload_tree<'a>(
-    ctx: &'a mut Ctx,
-    local: &'a Path,
-    remote: &'a str,
-    top: bool,
-) -> Fut<'a, Result<(), Msg>> {
-    Box::pin(async move {
-        let Some(m) = local_meta(local, top)
-            .await
-            .map_err(|e| local_err(local, e))?
-        else {
-            return Ok(());
-        };
-        if m.is_dir() {
-            ensure_remote_dir(&ctx.sftp, remote).await?;
-            let mut rd = tokio::fs::read_dir(local)
-                .await
-                .map_err(|e| local_err(local, e))?;
-            while let Some(e) = rd.next_entry().await.map_err(|e| local_err(local, e))? {
-                let name = e.file_name().to_string_lossy().to_string();
-                upload_tree(ctx, &e.path(), &join_remote(remote, &name), false).await?;
-            }
-            Ok(())
-        } else if m.is_file() {
-            upload_file(ctx, local, remote).await
-        } else {
-            Ok(())
-        }
-    })
-}
-
-async fn upload_file(ctx: &mut Ctx, local: &Path, remote: &str) -> Result<(), Msg> {
+async fn upload_file(ctx: &Ctx, f: FileItem<PathBuf, String>) -> Result<(), Msg> {
+    let (local, remote) = (f.src.as_path(), f.dst.as_str());
     let mut src = tokio::fs::File::open(local)
         .await
         .map_err(|e| local_err(local, e))?;
@@ -1097,7 +1354,7 @@ async fn upload_file(ctx: &mut Ctx, local: &Path, remote: &str) -> Result<(), Ms
         .create(remote)
         .await
         .map_err(|e| remote_err(remote, &e))?;
-    ctx.partial = Some(Partial::Remote(remote.to_string()));
+    ctx.track(Partial::Remote(remote.to_string()));
     let mut buf = vec![0u8; BUF_SIZE];
     loop {
         let n = src.read(&mut buf).await.map_err(|e| local_err(local, e))?;
@@ -1110,50 +1367,12 @@ async fn upload_file(ctx: &mut Ctx, local: &Path, remote: &str) -> Result<(), Ms
         ctx.advance(n as u64);
     }
     dst.shutdown().await.map_err(|e| remote_io_err(remote, e))?;
-    ctx.partial = None;
+    ctx.untrack(Partial::Remote(remote.to_string()));
     Ok(())
 }
 
-fn download_tree<'a>(
-    ctx: &'a mut Ctx,
-    remote: &'a str,
-    is_dir: bool,
-    local: &'a Path,
-) -> Fut<'a, Result<(), Msg>> {
-    Box::pin(async move {
-        if !is_dir {
-            return download_file(ctx, remote, local).await;
-        }
-        tokio::fs::create_dir_all(local)
-            .await
-            .map_err(|e| local_err(local, e))?;
-        for e in ctx
-            .sftp
-            .read_dir(remote)
-            .await
-            .map_err(|e| remote_err(remote, &e))?
-        {
-            let (path, child) = (e.path(), local.join(local_name(&e.file_name())));
-            match e.file_type() {
-                FileType::Dir => download_tree(ctx, &path, true, &child).await?,
-                FileType::File => download_file(ctx, &path, &child).await?,
-                FileType::Symlink
-                    if ctx
-                        .sftp
-                        .metadata(path.as_str())
-                        .await
-                        .is_ok_and(|m| m.file_type().is_file()) =>
-                {
-                    download_file(ctx, &path, &child).await?
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    })
-}
-
-async fn download_file(ctx: &mut Ctx, remote: &str, local: &Path) -> Result<(), Msg> {
+async fn download_file(ctx: &Ctx, f: FileItem<String, PathBuf>) -> Result<(), Msg> {
+    let (remote, local) = (f.src.as_str(), f.dst.as_path());
     let mut src = ctx
         .sftp
         .open(remote)
@@ -1162,7 +1381,7 @@ async fn download_file(ctx: &mut Ctx, remote: &str, local: &Path) -> Result<(), 
     let mut dst = tokio::fs::File::create(local)
         .await
         .map_err(|e| local_err(local, e))?;
-    ctx.partial = Some(Partial::Local(local.to_path_buf()));
+    ctx.track(Partial::Local(local.to_path_buf()));
     let mut buf = vec![0u8; BUF_SIZE];
     loop {
         let n = src
@@ -1180,7 +1399,7 @@ async fn download_file(ctx: &mut Ctx, remote: &str, local: &Path) -> Result<(), 
     dst.flush().await.map_err(|e| local_err(local, e))?;
     drop(dst);
     let _ = src.close().await;
-    ctx.partial = None;
+    ctx.untrack(Partial::Local(local.to_path_buf()));
     Ok(())
 }
 
@@ -1235,5 +1454,124 @@ mod tests {
             serde_json::to_value(&ev).unwrap(),
             serde_json::json!({ "type": "progress", "id": "t", "done": 1, "total": 2 })
         );
+    }
+
+    fn item(dst: &str) -> FileItem<(), String> {
+        FileItem {
+            src: (),
+            dst: dst.to_string(),
+            size: 1,
+        }
+    }
+
+    #[test]
+    fn colliding_destinations_share_a_batch() {
+        let files = vec![item("d/README"), item("d/a"), item("d/readme"), item("d/b")];
+        let got: Vec<Vec<String>> = batches(files, |d| d.to_lowercase())
+            .into_iter()
+            .map(|b| b.into_iter().map(|f| f.dst).collect())
+            .collect();
+        assert_eq!(got, [vec!["d/README", "d/readme"], vec!["d/a"], vec!["d/b"]]);
+    }
+
+    #[tokio::test]
+    async fn upload_plan_walks_once() {
+        let root = std::env::temp_dir().join(format!("rd-plan-{}", new_id()));
+        let top = root.join("top");
+        std::fs::create_dir_all(top.join("sub").join("empty")).unwrap();
+        std::fs::write(top.join("a.txt"), b"abc").unwrap();
+        std::fs::write(top.join("sub").join("b.bin"), b"12345").unwrap();
+
+        let mut plan = plan_upload(&top, "/r/top").await.unwrap();
+        plan.files.sort_by(|a, b| a.dst.cmp(&b.dst));
+        assert_eq!(
+            plan.dirs,
+            [vec!["/r/top"], vec!["/r/top/sub"], vec!["/r/top/sub/empty"]]
+        );
+        let files: Vec<_> = plan.files.iter().map(|f| (f.dst.as_str(), f.size)).collect();
+        assert_eq!(files, [("/r/top/a.txt", 3), ("/r/top/sub/b.bin", 5)]);
+        assert_eq!(plan.files[1].src, top.join("sub").join("b.bin"));
+        assert_eq!(plan.total(), 8);
+
+        let single = plan_upload(&top.join("a.txt"), "/r/a.txt").await.unwrap();
+        assert!(single.dirs.is_empty());
+        assert_eq!(single.total(), 3);
+
+        assert!(plan_upload(&root.join("missing"), "/r/x").await.is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 记录同时在跑的数量；被中止（future 被丢弃）时也会减回去。
+    struct Running(Arc<AtomicU64>);
+
+    impl Running {
+        fn enter(n: &Arc<AtomicU64>, max: &Arc<AtomicU64>) -> Self {
+            let now = n.fetch_add(1, Ordering::SeqCst) + 1;
+            max.fetch_max(now, Ordering::SeqCst);
+            Running(n.clone())
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_respects_limit() {
+        let (n, max) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let futs = (0..20u64).map(|i| {
+            let (n, max) = (n.clone(), max.clone());
+            async move {
+                let _r = Running::enter(&n, &max);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                i
+            }
+        });
+        let mut got = concurrent(futs, 4).await;
+        got.sort();
+        assert_eq!(got, (0..20).collect::<Vec<_>>());
+        assert_eq!(max.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn try_concurrent_stops_the_rest_before_returning() {
+        let (n, max) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let futs = (0..10).map(|i| {
+            let (n, max) = (n.clone(), max.clone());
+            async move {
+                let _r = Running::enter(&n, &max);
+                if i == 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    return Err(i);
+                }
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        });
+        let r = try_concurrent(futs, 4, &CancellationToken::new()).await;
+        assert_eq!(r, Err(Some(2)));
+        assert_eq!(n.load(Ordering::SeqCst), 0, "返回时其余的都已停下");
+        assert_eq!(max.load(Ordering::SeqCst), 4);
+
+        let cancel = CancellationToken::new();
+        let futs = (0..3).map(|_| {
+            let (n, max) = (n.clone(), max.clone());
+            async move {
+                let _r = Running::enter(&n, &max);
+                std::future::pending::<Result<(), ()>>().await
+            }
+        });
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            c.cancel();
+        });
+        assert_eq!(try_concurrent(futs, 4, &cancel).await, Err(None));
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+
+        let none: Vec<std::future::Ready<Result<(), ()>>> = Vec::new();
+        assert_eq!(try_concurrent(none, 4, &CancellationToken::new()).await, Ok(()));
     }
 }

@@ -1,5 +1,5 @@
 import { Activity, CopyPlus, FolderOpen, Monitor, PlugZap, SquareTerminal, X, type LucideIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ConnList from "../components/ConnList";
 import ModeLayout from "../components/ModeLayout";
 import MonitorPanel from "../components/MonitorPanel";
@@ -44,6 +44,12 @@ interface Tab {
   sftp: boolean;
   /** shell 最近报告的当前目录，侧栏 SFTP 跟随终端时使用。 */
   cwd?: string;
+}
+
+interface TabHandlers {
+  onStatus: (s: TabStatus) => void;
+  onCwd: (path: string) => void;
+  onBusy: (n: number) => void;
 }
 
 const needsConfirm = (x: Tab) => x.status === "connected" || x.busy > 0;
@@ -177,6 +183,7 @@ export default function Terminal({
 
   const remove = (keys: string[]) => {
     const gone = new Set(keys);
+    keys.forEach((k) => handlerCache.current.delete(k));
     setTabs((list) => list.filter((x) => !gone.has(x.key)));
     if (active && gone.has(active)) {
       // 优先切到右边最近的剩余标签，没有时切到左边的。
@@ -192,10 +199,34 @@ export default function Terminal({
     else remove(keys);
   };
 
-  const update = (key: string, patch: Partial<Pick<Tab, "status" | "busy" | "sftp" | "cwd">>) =>
-    setTabs((list) =>
-      list.map((x) => (x.key === key && Object.entries(patch).some(([k, v]) => x[k as keyof Tab] !== v) ? { ...x, ...patch } : x)),
-    );
+  // 没有字段变化时返回原数组，shell 每次报告相同目录不会重新渲染整个终端页。
+  const update = useCallback(
+    (key: string, patch: Partial<Pick<Tab, "status" | "busy" | "sftp" | "cwd">>) =>
+      setTabs((list) => {
+        const i = list.findIndex((x) => x.key === key);
+        const x = list[i];
+        if (!x || !Object.entries(patch).some(([k, v]) => x[k as keyof Tab] !== v)) return list;
+        const next = [...list];
+        next[i] = { ...x, ...patch };
+        return next;
+      }),
+    [],
+  );
+
+  // 每个标签的回调只创建一次，配合 memo 的视图组件，props 不变时不重新渲染。
+  const handlerCache = useRef(new Map<string, TabHandlers>());
+  const handlers = (key: string) => {
+    let h = handlerCache.current.get(key);
+    if (!h) {
+      h = {
+        onStatus: (s) => update(key, { status: s }),
+        onCwd: (p) => update(key, { cwd: p }),
+        onBusy: (n) => update(key, { busy: n }),
+      };
+      handlerCache.current.set(key, h);
+    }
+    return h;
+  };
 
   // 终端连上后才打开侧栏的 SFTP，复用终端的连接，不会单独再认证一次。
   useEffect(() => {
@@ -313,8 +344,8 @@ export default function Terminal({
                         active={x.key === active}
                         production={production.has(x.connId)}
                         incognito={incognito.has(x.connId)}
-                        onStatus={(s) => update(x.key, { status: s })}
-                        onCwd={(p) => update(x.key, { cwd: p })}
+                        onStatus={handlers(x.key).onStatus}
+                        onCwd={handlers(x.key).onCwd}
                       />
                     ) : (
                       <RdpView
@@ -323,7 +354,7 @@ export default function Terminal({
                         active={x.key === active}
                         fit={rdpOf(x.connId)?.resolution !== "fixed"}
                         clipboard={rdpOf(x.connId)?.clipboard ?? true}
-                        onStatus={(s) => update(x.key, { status: s })}
+                        onStatus={handlers(x.key).onStatus}
                       />
                     )}
                   </div>
@@ -351,7 +382,7 @@ export default function Terminal({
                         name={title(x)}
                         active={panel === "sftp" && x.key === panelTab?.key}
                         termCwd={x.cwd}
-                        onBusy={(n) => update(x.key, { busy: n })}
+                        onBusy={handlers(x.key).onBusy}
                       />
                     </div>
                   ))}

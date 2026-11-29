@@ -1,12 +1,13 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { LoaderCircle, Maximize, Minimize, RotateCw } from "lucide-react";
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { memo, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { errorMessage, rdpApi } from "../lib/api";
 import { devTimer } from "../lib/devTimer";
 import { formatResolution, isMac } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "../lib/store";
+import { usePageVisible } from "../lib/visible";
 import type { RdpInput, RdpNotice } from "../lib/types";
 import { ConnStatus } from "./StatusBar";
 import { Button, cx, IconButton } from "./ui";
@@ -75,7 +76,7 @@ function pointerCursor(d: Uint8Array<ArrayBuffer>) {
 }
 
 /** 一个远程桌面标签：canvas 显示画面，把键盘、鼠标和剪贴板转给后端，断开后可以重新连接。 */
-export default function RdpView({
+function RdpView({
   connId,
   name,
   active,
@@ -109,6 +110,18 @@ export default function RdpView({
   clipboardRef.current = clipboard;
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
+  // 标签不在前台或窗口最小化时暂停取帧；后端期间的变化会合并，恢复后补上。
+  const pageVisible = usePageVisible();
+  const shown = active && pageVisible;
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
+  const waiters = useRef<(() => void)[]>([]);
+  const wake = () => waiters.current.splice(0).forEach((f) => f());
+  const untilShown = () => (shownRef.current ? Promise.resolve() : new Promise<void>((r) => waiters.current.push(r)));
+
+  useEffect(() => {
+    if (shown) wake();
+  }, [shown]);
 
   const [status, setStatus] = useState<{ s: RdpStatus; message?: string }>({ s: "connecting" });
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
@@ -170,6 +183,7 @@ export default function RdpView({
     const ctx = c?.getContext("2d", { alpha: false });
     if (!el || !c || !ctx) return;
     const my = ++gen.current;
+    wake();
     let ended = false;
     // 取到一条先发起下一次取帧再画，传输和绘制同时进行，始终只有一个请求在等；会话结束或被关闭时取到 null。
     const pull = async (id: string) => {
@@ -183,11 +197,7 @@ export default function RdpView({
           () => null,
         );
       };
-      let next = fetchFrame();
-      for (;;) {
-        const d = await next;
-        if (!d || gen.current !== my) return;
-        next = fetchFrame();
+      const draw = (d: Uint8Array<ArrayBuffer>) => {
         const drawn = drawTimer?.start();
         const resized = drawFrame(c, ctx, d);
         drawn?.();
@@ -195,6 +205,20 @@ export default function RdpView({
           layout();
           setSize({ width: c.width, height: c.height });
         }
+      };
+      let next = fetchFrame();
+      for (;;) {
+        const d = await next;
+        if (!d || gen.current !== my) return;
+        if (!shownRef.current) {
+          draw(d);
+          await untilShown();
+          if (gen.current !== my) return;
+          next = fetchFrame();
+          continue;
+        }
+        next = fetchFrame();
+        draw(d);
       }
     };
     const px = physicalSize(el) ?? FALLBACK_SIZE;
@@ -271,6 +295,7 @@ export default function RdpView({
     connect();
     return () => {
       gen.current++;
+      wake();
       ro.disconnect();
       clearTimeout(timer);
       if (session.current) rdpApi.close(session.current).catch(() => {});
@@ -443,3 +468,5 @@ export default function RdpView({
     </div>
   );
 }
+
+export default memo(RdpView);

@@ -12,39 +12,40 @@ export interface Toast {
 }
 
 interface ToastCtx {
-  toasts: Toast[];
   success: (text: string) => void;
   error: (e: unknown) => void;
   info: (text: string) => void;
   dismiss: (id: number) => void;
 }
 
+/** 弹提示的方法，引用固定不变；提示列表单独放，弹出或消失时只有 Toaster 重新渲染。 */
 const ToastContext = createContext<ToastCtx>(null!);
+const ToastListContext = createContext<Toast[]>([]);
 export const useToast = () => useContext(ToastContext);
+export const useToastList = () => useContext(ToastListContext);
 
 function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const seq = useRef(0);
-  const dismiss = useCallback((id: number) => setToasts((l) => l.filter((t) => t.id !== id)), []);
-  const push = useCallback(
-    (kind: Toast["kind"], text: string) => {
+  const value = useMemo<ToastCtx>(() => {
+    const dismiss = (id: number) => setToasts((l) => l.filter((t) => t.id !== id));
+    const push = (kind: Toast["kind"], text: string) => {
       const id = ++seq.current;
       setToasts((l) => [...l.slice(-3), { id, kind, text }]);
       setTimeout(() => dismiss(id), kind === "error" ? 6000 : 3000);
-    },
-    [dismiss],
-  );
-  const value = useMemo<ToastCtx>(
-    () => ({
-      toasts,
+    };
+    return {
       dismiss,
       success: (t) => push("success", t),
       info: (t) => push("info", t),
       error: (e) => push("error", errorMessage(e)),
-    }),
-    [toasts, push, dismiss],
+    };
+  }, []);
+  return (
+    <ToastContext.Provider value={value}>
+      <ToastListContext.Provider value={toasts}>{children}</ToastListContext.Provider>
+    </ToastContext.Provider>
   );
-  return <ToastContext.Provider value={value}>{children}</ToastContext.Provider>;
 }
 
 // ---------- 设置与主题 ----------

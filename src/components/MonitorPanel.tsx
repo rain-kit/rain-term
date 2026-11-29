@@ -4,6 +4,7 @@ import { errorMessage, monitorApi } from "../lib/api";
 import { formatBytes, formatPercent, formatRate, formatUptime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { ProcInfo, ProcSort, ServerStats } from "../lib/types";
+import { usePageVisible } from "../lib/visible";
 import { cx } from "./ui";
 
 /** 最多显示的进程数，与后端 service/monitor.rs 的 TOP 一致。 */
@@ -196,12 +197,17 @@ export default function MonitorPanel({ connId, connected }: { connId: string; co
   const [stats, setStats] = useState<ServerStats | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [unsupported, setUnsupported] = useState(false);
+  const visible = usePageVisible();
 
   useEffect(() => {
     setStats(null);
     setError(null);
     setUnsupported(false);
-    if (!connected) return;
+  }, [connId, connected]);
+
+  // 窗口最小化时停止采集，恢复后重新打开，期间保留上次的数据。
+  useEffect(() => {
+    if (!connected || !visible) return;
     let closed = false;
     let id: string | null = null;
     monitorApi
@@ -222,7 +228,7 @@ export default function MonitorPanel({ connId, connected }: { connId: string; co
       closed = true;
       if (id) monitorApi.close(id).catch(() => {});
     };
-  }, [connId, connected]);
+  }, [connId, connected, visible]);
 
   let body: ReactNode;
   if (!connected) body = <Note>{t("monitor.waiting")}</Note>;

@@ -23,7 +23,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { memo, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { ErrorCode, errorCode, errorMessage, sftpApi } from "../lib/api";
 import { formatBytes, formatTime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -127,7 +127,7 @@ function EntryIcon({ e }: { e: FileEntry }) {
 }
 
 /** 终端侧栏里的 SFTP：浏览远程目录、管理文件、上传下载，断开后可以重新连接。 */
-export default function SftpPanel({
+function SftpPanel({
   connId,
   name,
   active,
@@ -1031,3 +1031,5 @@ function TaskRow({ task: x, onCancel }: { task: Task; onCancel: () => void }) {
     </div>
   );
 }
+
+export default memo(SftpPanel);
