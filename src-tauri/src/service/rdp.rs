@@ -1,10 +1,11 @@
 //! 远程桌面会话：每个标签一条 RDP 连接；设置了跳板机时经连接池里的 SSH 连接转发。
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -13,8 +14,9 @@ use super::conn::ConnService;
 use super::hostkey::HostKeyService;
 use super::pool::{Client, ClientPool};
 use crate::core::rdp::input::InputEvent;
-use crate::core::rdp::{self, BoxStream, Command, Event, Frames, RdpTarget};
-use crate::error::{self, ApiResult};
+use crate::core::rdp::transfer::{RemoteFiles, TransferStatus, Upload};
+use crate::core::rdp::{self, BoxStream, Command, Event, Frames, RdpTarget, Reply, drive};
+use crate::error::{self, ApiError, ApiResult};
 use crate::i18n::Msg;
 use crate::model::{ConnParams, Connection, RdpParams, RdpResolution};
 use crate::util::new_id;
@@ -25,6 +27,18 @@ use crate::util::new_id;
 pub enum RdpNotice {
     /// 远程复制的文本，由前端写入本机剪贴板。
     Clipboard { text: String },
+    /// 共享文件夹的情况，连接后发一次；没有设置共享文件夹时不发。
+    Share {
+        /// 远程显示的驱动器名，共享失败时为空。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<Msg>,
+    },
+    /// 远程剪贴板里可以下载的文件，items 为 0 表示没有。
+    RemoteFiles(RemoteFiles),
+    /// 复制粘贴传文件的进度。
+    Transfer(TransferStatus),
     /// 会话结束，一定是最后一条；用户主动关闭时不发。
     Closed {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -41,6 +55,19 @@ pub enum RdpEvent {
 
 /// 会话数据的去处，commands 层把它接到 tauri::ipc::Channel。
 pub type RdpSink = Box<dyn Fn(RdpEvent) + Send + Sync>;
+
+/// 开始上传的结果。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadStarted {
+    pub transfer: TransferStatus,
+    /// 名字远程不支持、路径太长等原因没有上传的项数。
+    pub skipped: u32,
+}
+
+fn transfer_failed(m: Msg) -> ApiError {
+    error::RDP_TRANSFER_FAILED.msg(m)
+}
 
 struct Session {
     commands: mpsc::UnboundedSender<Command>,
@@ -126,6 +153,16 @@ impl RdpService {
             },
         );
         info!(conn = %conn.name, session = %id, elapsed_ms = connected.elapsed.as_millis() as u64, "远程桌面已连接");
+        if target.share_dir.is_some() {
+            let share = connected.share.clone();
+            if let Some(e) = &share.error {
+                warn!(conn = %conn.name, err = %e.text(), "共享文件夹失败");
+            }
+            sink(RdpEvent::Notice(RdpNotice::Share {
+                name: share.name,
+                error: share.error,
+            }));
+        }
 
         let svc = self.clone();
         let (sid, name) = (id.clone(), conn.name.clone());
@@ -139,6 +176,8 @@ impl RdpService {
                 sink(match ev {
                     Event::Pointer(b) => RdpEvent::Data(b),
                     Event::Clipboard(text) => RdpEvent::Notice(RdpNotice::Clipboard { text }),
+                    Event::RemoteFiles(f) => RdpEvent::Notice(RdpNotice::RemoteFiles(f)),
+                    Event::Transfer(t) => RdpEvent::Notice(RdpNotice::Transfer(t)),
                 })
             };
             let mut end = rdp::run(connected, rx, emit, frames, cancel.clone()).await;
@@ -243,6 +282,61 @@ impl RdpService {
 
     pub fn clipboard(&self, id: &str, text: String) -> ApiResult<()> {
         self.send(id, Command::Clipboard(text))
+    }
+
+    async fn request(
+        &self,
+        id: &str,
+        cmd: impl FnOnce(Reply) -> Command,
+    ) -> ApiResult<TransferStatus> {
+        let (tx, rx) = oneshot::channel();
+        self.send(id, cmd(tx))?;
+        rx.await
+            .map_err(|_| error::RDP_NOT_FOUND.err())?
+            .map_err(transfer_failed)
+    }
+
+    /// 把本机文件和文件夹放到远程剪贴板，在远程粘贴时才开始传。
+    pub async fn upload(&self, id: &str, paths: Vec<PathBuf>) -> ApiResult<UploadStarted> {
+        if !self.sessions.lock().unwrap().contains_key(id) {
+            return Err(error::RDP_NOT_FOUND.err());
+        }
+        let up = tokio::task::spawn_blocking(move || Upload::scan(&paths))
+            .await
+            .map_err(|e| error::RDP_TRANSFER_FAILED.cause(e))?
+            .map_err(transfer_failed)?;
+        let skipped = up.skipped;
+        let transfer = self.request(id, |r| Command::Upload(up, r)).await?;
+        info!(session = %id, transfer = transfer.id, items = transfer.items, bytes = transfer.total, skipped, "文件已放到远程剪贴板");
+        Ok(UploadStarted { transfer, skipped })
+    }
+
+    /// 把远程复制的文件下载到本机文件夹。
+    pub async fn download(&self, id: &str, dir: PathBuf) -> ApiResult<TransferStatus> {
+        if !dir.is_dir() {
+            let dir = dir.display().to_string();
+            return Err(transfer_failed(msg!(
+                "err.rdp.dirMissing",
+                "文件夹 {dir} 不存在",
+                dir
+            )));
+        }
+        let t = self.request(id, |r| Command::Download(dir, r)).await?;
+        info!(session = %id, transfer = t.id, items = t.items, "开始下载远程复制的文件");
+        Ok(t)
+    }
+
+    pub fn cancel_transfer(&self, id: &str, transfer: u32) -> ApiResult<()> {
+        self.send(id, Command::Cancel(transfer))
+    }
+
+    /// 设置连接的共享文件夹，空字符串表示不共享；重新连接后生效。
+    pub fn set_share_dir(&self, conn_id: &str, dir: &str) -> ApiResult<()> {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            drive::check(Path::new(dir)).map_err(|m| error::RDP_SHARE_FAILED.msg(m))?;
+        }
+        self.conns.set_rdp_share_dir(conn_id, dir)
     }
 
     /// 等下一条画面，格式见 core::rdp::session；会话结束时返回 None。

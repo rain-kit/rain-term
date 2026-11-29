@@ -77,6 +77,7 @@ pub const PARAM_INVALID: Code = Code(2, "err.paramInvalid", "请求参数错误"
 pub const OPEN_URL_FAILED: Code = Code(4, "err.openUrlFailed", "打开链接失败");
 pub const SECRET_STORE_FAILED: Code = Code(5, "err.secretStoreFailed", "保存密码失败");
 pub const SECRET_READ_FAILED: Code = Code(6, "err.secretReadFailed", "读取已保存的密码失败");
+pub const OPEN_DIR_FAILED: Code = Code(7, "err.openDirFailed", "打开文件夹失败");
 // -------------------- 连接 100000 -------------------- //
 pub const CONN_NOT_FOUND: Code = Code(100001, "err.connNotFound", "连接不存在");
 pub const CONN_INVALID: Code = Code(100002, "err.connInvalid", "连接配置无效");
@@ -136,3 +137,5 @@ pub const ACCOUNT_FILE_IO: Code = Code(800004, "err.accountFileIo", "读写 acco
 // -------------------- 远程桌面 600000 -------------------- //
 pub const RDP_CONNECT_FAILED: Code = Code(600001, "err.rdpConnectFailed", "远程桌面连接失败");
 pub const RDP_NOT_FOUND: Code = Code(600002, "err.rdpNotFound", "远程桌面会话不存在或已关闭");
+pub const RDP_TRANSFER_FAILED: Code = Code(600003, "err.rdpTransferFailed", "远程桌面文件传输失败");
+pub const RDP_SHARE_FAILED: Code = Code(600004, "err.rdpShareFailed", "设置共享文件夹失败");

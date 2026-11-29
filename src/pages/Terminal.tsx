@@ -354,6 +354,7 @@ export default function Terminal({
                         active={x.key === active}
                         fit={rdpOf(x.connId)?.resolution !== "fixed"}
                         clipboard={rdpOf(x.connId)?.clipboard ?? true}
+                        shareDir={rdpOf(x.connId)?.shareDir ?? ""}
                         onStatus={handlers(x.key).onStatus}
                       />
                     )}

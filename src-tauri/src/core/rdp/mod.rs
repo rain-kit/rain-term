@@ -1,10 +1,13 @@
 pub mod cert;
 mod clipboard;
+pub mod drive;
 pub mod input;
 mod session;
+pub mod transfer;
 
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +42,7 @@ use crate::i18n::Msg;
 use crate::model::{RDP_MAX_SIZE, RDP_MIN_SIZE, RdpParams};
 use crate::util::join_host_port;
 use cert::{Check, CertStore, fingerprint};
-pub use session::{Command, Event, Frames, run};
+pub use session::{Command, Event, Frames, Reply, run};
 
 /// TCP 连接、TLS 握手和登录各自的超时，等用户确认证书的时间不计入。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -83,6 +86,8 @@ pub struct RdpTarget {
     /// 缩放比例（百分比），100 表示不缩放。
     pub scale: u32,
     pub clipboard: bool,
+    /// 共享给远程的本机文件夹。
+    pub share_dir: Option<PathBuf>,
 }
 
 impl RdpTarget {
@@ -97,6 +102,7 @@ impl RdpTarget {
             height: clamp_size(height),
             scale: scale.clamp(100, 500),
             clipboard: p.clipboard,
+            share_dir: (!p.share_dir.is_empty()).then(|| PathBuf::from(&p.share_dir)),
         }
     }
 
@@ -287,6 +293,16 @@ struct Secured {
     connector: ClientConnector,
     upgraded: ironrdp_tokio::Upgraded,
     server_public_key: Vec<u8>,
+    share: Share,
+}
+
+/// 共享文件夹的情况。
+#[derive(Debug, Clone, Default)]
+pub struct Share {
+    /// 远程显示的驱动器名；没有共享或共享失败时为空。
+    pub name: Option<String>,
+    /// 设置了共享文件夹但没能共享的原因。
+    pub error: Option<Msg>,
 }
 
 /// 登录完成、可以开始会话的连接。
@@ -294,6 +310,7 @@ pub struct Connected {
     framed: Framed,
     result: ConnectionResult,
     clipboard: bool,
+    pub share: Share,
     /// 从发起连接到登录完成的耗时，不含等待用户确认证书的时间。
     pub elapsed: Duration,
 }
@@ -312,6 +329,7 @@ pub async fn connect(
         connector,
         upgraded,
         server_public_key,
+        share,
     } = s;
     let addr = t.addr();
     let mut network = NoNetwork;
@@ -336,6 +354,7 @@ pub async fn connect(
         framed,
         result,
         clipboard: t.clipboard,
+        share,
         elapsed: begin.elapsed().saturating_sub(waited),
     })
 }
@@ -403,8 +422,18 @@ async fn secure(
     );
     if t.clipboard {
         connector.attach_static_channel(CliprdrClient::new(Box::new(
-            clipboard::TextClipboard::default(),
+            clipboard::SharedClipboard::default(),
         )));
+    }
+    let mut share = Share::default();
+    if let Some(dir) = &t.share_dir {
+        match drive::channel(dir, client_name()) {
+            Ok(c) => {
+                connector.attach_static_channel(c);
+                share.name = Some(drive::drive_name(dir));
+            }
+            Err(e) => share.error = Some(e),
+        }
     }
     let mut framed = Framed::new(stream);
 
@@ -441,6 +470,7 @@ async fn secure(
             connector,
             upgraded,
             server_public_key,
+            share,
         },
         waited,
     ))

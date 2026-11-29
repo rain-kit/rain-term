@@ -139,8 +139,11 @@ pub struct RdpParams {
     pub resolution: RdpResolution,
     pub width: i32,
     pub height: i32,
-    /// 共享文本剪贴板。
+    /// 共享文本剪贴板，也用于复制粘贴传文件。
     pub clipboard: bool,
+    /// 共享给远程桌面的本机文件夹，在远程的“此电脑”里显示为一个驱动器；为空时不共享。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub share_dir: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub password: String,
 }
@@ -157,6 +160,7 @@ impl Default for RdpParams {
             width: DEFAULT_RDP_WIDTH,
             height: DEFAULT_RDP_HEIGHT,
             clipboard: true,
+            share_dir: String::new(),
             password: String::new(),
         }
     }
@@ -301,7 +305,7 @@ impl Connection {
                 }
             }
             ConnParams::Rdp(p) => {
-                for s in [&mut p.host, &mut p.user, &mut p.account_id, &mut p.jump_id] {
+                for s in [&mut p.host, &mut p.user, &mut p.account_id, &mut p.jump_id, &mut p.share_dir] {
                     trim(s);
                 }
                 if p.port == 0 {

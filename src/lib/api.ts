@@ -15,6 +15,7 @@ import type {
   MonitorEvent,
   RdpInput,
   RdpNotice,
+  RdpTransfer,
   SaveAccountReq,
   SaveConnReq,
   Listing,
@@ -222,6 +223,18 @@ export const rdpApi = {
     return d.byteLength ? d : null;
   },
   close: (id: string) => invoke<void>("rdp_close", { id }),
+  /** 把本机文件和文件夹放到远程剪贴板，在远程粘贴时开始传；进度通过 open 的通知推送。 */
+  upload: (id: string, paths: string[]) => invoke<{ transfer: RdpTransfer; skipped: number }>("rdp_upload", { id, paths }),
+  /** 把远程复制的文件下载到本机文件夹，同名文件会被覆盖。 */
+  download: (id: string, dir: string) => invoke<RdpTransfer>("rdp_download", { id, dir }),
+  cancelTransfer: (id: string, transfer: number) => invoke<void>("rdp_cancel_transfer", { id, transfer }),
+  /** 设置连接的共享文件夹，空字符串表示不共享；重新连接后生效。 */
+  setShareDir: (connId: string, dir: string) => invoke<void>("rdp_set_share_dir", { connId, dir }),
+  /** 取消时返回空字符串。 */
+  pickShareDir: (defaultDir?: string) => invoke<string>("rdp_pick_share_dir", { defaultDir }),
+  /** 取消时返回空字符串。 */
+  pickUploadDir: () => invoke<string>("rdp_pick_upload_dir"),
+  openDir: (dir: string) => invoke<void>("rdp_open_dir", { dir }),
 };
 
 export const workspaceApi = {

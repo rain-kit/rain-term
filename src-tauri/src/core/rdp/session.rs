@@ -1,8 +1,12 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ironrdp_cliprdr::CliprdrClient;
-use ironrdp_cliprdr::pdu::{ClipboardFormatId, FormatDataResponse};
+use ironrdp_cliprdr::pdu::{
+    ClipboardFormatId, FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataResponse,
+};
 use ironrdp_connector::connection_activation::{
     ConnectionActivationFactory, ConnectionActivationSequence, ConnectionActivationState,
 };
@@ -13,17 +17,19 @@ use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_input::{Database, Operation};
 use ironrdp_pdu::PduResult;
 use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_rdpdr::Rdpdr;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason};
-use ironrdp_svc::{SvcProcessor, SvcProcessorMessages};
+use ironrdp_svc::{SvcMessage, SvcProcessor, SvcProcessorMessages};
 use ironrdp_tokio::FramedWrite;
-use tokio::sync::{Notify, mpsc};
-use tokio::time::Instant;
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use super::clipboard::{ClipEvent, TextClipboard, text_format};
+use super::clipboard::{ClipEvent, SharedClipboard, text_format};
 use super::input::{InputEvent, ctrl_alt_del, operations};
+use super::transfer::{Download, RemoteFiles, State, TransferStatus, Upload};
 use super::{Connected, Framed, boxed};
 use crate::i18n::Msg;
 
@@ -31,6 +37,10 @@ use crate::i18n::Msg;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 /// 待发送区域超过这么多块时合并成一块。
 const MAX_RECTS: usize = 32;
+/// 定时处理的间隔：取出共享文件夹延后完成的操作、推送传输进度。
+const TICK_INTERVAL: Duration = Duration::from_millis(200);
+/// 清理过期剪贴板锁的间隔。
+const LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 pub const MSG_POINTER: u8 = 2;
 pub const MSG_POINTER_DEFAULT: u8 = 3;
@@ -51,7 +61,15 @@ pub enum Command {
     ReleaseAll,
     /// 本地剪贴板的文本变了。
     Clipboard(String),
+    /// 把本机文件放到远程剪贴板，远程粘贴时读取。
+    Upload(Upload, Reply),
+    /// 把远程复制的文件下载到本机文件夹。
+    Download(PathBuf, Reply),
+    /// 取消一个传输。
+    Cancel(u32),
 }
+
+pub type Reply = oneshot::Sender<Result<TransferStatus, Msg>>;
 
 /// 会话推给前端的数据；画面不走这里，由前端从 [`Frames`] 取。
 #[derive(Debug)]
@@ -60,6 +78,10 @@ pub enum Event {
     Pointer(Vec<u8>),
     /// 远程复制的文本。
     Clipboard(String),
+    /// 文件传输进度。
+    Transfer(TransferStatus),
+    /// 远程剪贴板里的文件变了。
+    RemoteFiles(RemoteFiles),
 }
 
 /// 画面信箱：最多放一条，前端取走后才编码下一条，期间的更新合并进去。
@@ -225,6 +247,40 @@ fn protocol(e: impl std::fmt::Display) -> Msg {
     msg!("err.rdp.protocol", "远程桌面协议错误").with_cause(e)
 }
 
+fn no_remote_files() -> Msg {
+    msg!("err.rdp.noRemoteFiles", "远程剪贴板里没有文件，请先在远程复制文件")
+}
+
+/// 复制粘贴传文件的状态。
+#[derive(Default)]
+struct Files {
+    /// 服务器支持复制粘贴传文件。
+    supported: bool,
+    next_id: u32,
+    next_stream: u32,
+    uploads: HashMap<u32, Upload>,
+    /// 当前放在远程剪贴板里的上传。
+    current: Option<u32>,
+    /// 远程锁定的剪贴板对应的上传，锁定期间本地换了剪贴板也照样读取。
+    locks: HashMap<u32, u32>,
+    /// 正在取回远程复制的文件列表。
+    listing: bool,
+    /// 远程复制的文件列表和对应的剪贴板锁。
+    remote: Option<(Vec<FileDescriptor>, Option<u32>)>,
+    /// 列表还没取回来时就要下载，取回后再开始。
+    waiting: Option<(PathBuf, Reply)>,
+    download: Option<Download>,
+    /// 进度有变化、还没推给前端的传输。
+    changed: HashSet<u32>,
+}
+
+impl Files {
+    fn new_id(&mut self) -> u32 {
+        self.next_id += 1;
+        self.next_id
+    }
+}
+
 struct Session<E> {
     framed: Framed,
     stage: ActiveStage,
@@ -240,6 +296,8 @@ struct Session<E> {
     local_text: Option<String>,
     /// 等显示控制通道就绪后再发的分辨率。
     pending_resize: Option<(u32, u32, u32)>,
+    files: Files,
+    lock_checked: Instant,
     #[cfg(debug_assertions)]
     stats: FrameStats,
 }
@@ -375,38 +433,101 @@ impl<E: FnMut(Event) + Send> Session<E> {
         self.stage.get_svc_processor_mut::<CliprdrClient>()
     }
 
-    /// 处理剪贴板回调记下的事件。
+    /// 处理剪贴板回调记下的事件；处理过程中产生的新事件也一并处理完。
     async fn clipboard_events(&mut self) -> Result<(), End> {
-        let events = match self.cliprdr() {
-            Some(c) => match c.downcast_backend_mut::<TextClipboard>() {
-                Some(b) => b.take_events(),
+        loop {
+            let events = match self.cliprdr() {
+                Some(c) => match c.downcast_backend_mut::<SharedClipboard>() {
+                    Some(b) => b.take_events(),
+                    None => return Ok(()),
+                },
                 None => return Ok(()),
-            },
-            None => return Ok(()),
-        };
-        for ev in events {
-            match ev {
-                ClipEvent::Announce => self.announce().await?,
-                // 初始化期间本机复制的文字可能没赶上第一次通告。
-                ClipEvent::Ready if self.local_text.is_some() => self.announce().await?,
-                ClipEvent::Ready => {}
-                ClipEvent::RemoteCopied => {
-                    let msgs = self
-                        .cliprdr()
-                        .map(|c| c.initiate_paste(ClipboardFormatId::CF_UNICODETEXT));
-                    self.svc(msgs).await?;
+            };
+            if events.is_empty() {
+                return Ok(());
+            }
+            for ev in events {
+                self.clipboard_event(ev).await?;
+            }
+        }
+    }
+
+    async fn clipboard_event(&mut self, ev: ClipEvent) -> Result<(), End> {
+        match ev {
+            ClipEvent::Announce => self.announce().await?,
+            // 初始化期间本机复制的文字可能没赶上第一次通告。
+            ClipEvent::Ready if self.local_text.is_some() => self.announce().await?,
+            ClipEvent::Ready => {}
+            ClipEvent::FilesSupported(ok) => self.files.supported = ok,
+            ClipEvent::RemoteCopied => {
+                self.set_remote(None);
+                let msgs = self
+                    .cliprdr()
+                    .map(|c| c.initiate_paste(ClipboardFormatId::CF_UNICODETEXT));
+                self.svc(msgs).await?;
+            }
+            // 复制文件时先取回列表，界面上能显示有多少文件可以下载。
+            ClipEvent::RemoteFilesCopied(format) => {
+                self.set_remote(None);
+                self.files.listing = true;
+                let msgs = self.cliprdr().map(|c| c.initiate_paste(format));
+                self.svc(msgs).await?;
+            }
+            ClipEvent::RemoteOther => self.set_remote(None),
+            ClipEvent::DataRequested => {
+                let resp = match &self.local_text {
+                    Some(t) => FormatDataResponse::new_unicode_string(t).into_owned(),
+                    None => FormatDataResponse::new_error().into_owned(),
+                };
+                let msgs = self.cliprdr().map(|c| c.submit_format_data(resp));
+                self.svc(msgs).await?;
+            }
+            ClipEvent::RemoteText(text) => {
+                self.local_text = Some(text.clone());
+                (self.emit)(Event::Clipboard(text));
+            }
+            ClipEvent::DataFailed => {
+                if std::mem::take(&mut self.files.listing)
+                    && let Some((_, reply)) = self.files.waiting.take()
+                {
+                    let _ = reply.send(Err(no_remote_files()));
                 }
-                ClipEvent::DataRequested => {
-                    let resp = match &self.local_text {
-                        Some(t) => FormatDataResponse::new_unicode_string(t).into_owned(),
-                        None => FormatDataResponse::new_error().into_owned(),
-                    };
-                    let msgs = self.cliprdr().map(|c| c.submit_format_data(resp));
-                    self.svc(msgs).await?;
+            }
+            ClipEvent::RemoteFiles(files, lock) => {
+                self.files.listing = false;
+                self.set_remote(Some((files, lock)));
+                if let Some((dir, reply)) = self.files.waiting.take() {
+                    let r = self.start_download(dir).await?;
+                    let _ = reply.send(r);
                 }
-                ClipEvent::RemoteText(text) => {
-                    self.local_text = Some(text.clone());
-                    (self.emit)(Event::Clipboard(text));
+            }
+            ClipEvent::FileRequested(req) => self.serve(req).await?,
+            ClipEvent::FileData { stream_id, data } => {
+                if let Some(d) = &mut self.files.download
+                    && d.on_response(stream_id, data.as_deref())
+                {
+                    self.files.changed.insert(d.id);
+                    self.pump().await?;
+                }
+            }
+            ClipEvent::Locked(lock) => {
+                if let Some(id) = self.files.current {
+                    self.files.locks.insert(lock, id);
+                }
+            }
+            ClipEvent::Unlocked(lock) => {
+                self.files.locks.remove(&lock);
+            }
+            ClipEvent::Rejected => {
+                let current = self.files.current;
+                if let Some(u) = current.and_then(|id| self.files.uploads.get_mut(&id))
+                    && u.state() == State::Waiting
+                {
+                    u.fail(msg!(
+                        "err.rdp.clipboardRejected",
+                        "远程桌面没有接受这些文件，请重新上传"
+                    ));
+                    self.files.changed.insert(u.id);
                 }
             }
         }
@@ -415,6 +536,7 @@ impl<E: FnMut(Event) + Send> Session<E> {
 
     /// 告诉服务器本地剪贴板里有没有文本。初始化阶段的第一次通告会带上能力信息，服务器回复后通道才就绪。
     async fn announce(&mut self) -> Result<(), End> {
+        self.replace_upload();
         let formats = match self.local_text {
             Some(_) => vec![text_format()],
             None => Vec::new(),
@@ -423,18 +545,235 @@ impl<E: FnMut(Event) + Send> Session<E> {
         self.svc(msgs).await
     }
 
+    /// 远程剪贴板里的文件变了，通知前端。
+    fn set_remote(&mut self, remote: Option<(Vec<FileDescriptor>, Option<u32>)>) {
+        let remote = remote.filter(|(f, _)| !f.is_empty());
+        let had = self.files.remote.is_some();
+        let info = remote.as_ref().map(|(f, _)| RemoteFiles::of(f));
+        self.files.remote = remote;
+        if had || info.is_some() {
+            (self.emit)(Event::RemoteFiles(info.unwrap_or_default()));
+        }
+    }
+
+    /// 本地剪贴板换成了别的内容：还没被粘贴过的上传就此作废，粘贴到一半的由剪贴板锁继续读取。
+    fn replace_upload(&mut self) {
+        let Some(id) = self.files.current.take() else { return };
+        if let Some(u) = self.files.uploads.get_mut(&id)
+            && u.state() == State::Waiting
+        {
+            u.cancel();
+            self.files.changed.insert(id);
+        }
+    }
+
+    /// 能不能用剪贴板传文件。
+    fn files_ready(&mut self) -> Result<(), Msg> {
+        match self.cliprdr().map(|c| c.is_ready()) {
+            None => Err(msg!(
+                "err.rdp.clipboardOff",
+                "这个连接没有开启共享剪贴板，不能复制粘贴传文件，可以在连接设置里打开"
+            )),
+            Some(false) => Err(msg!("err.rdp.clipboardNotReady", "剪贴板还没准备好，请稍后再试")),
+            Some(true) if !self.files.supported => Err(msg!(
+                "err.rdp.filesUnsupported",
+                "远程桌面不支持复制粘贴传文件"
+            )),
+            Some(true) => Ok(()),
+        }
+    }
+
+    fn download_busy(&self) -> Option<Msg> {
+        (self.files.download.is_some() || self.files.waiting.is_some()).then(|| {
+            msg!(
+                "err.rdp.downloadBusy",
+                "正在下载远程复制的文件，请等下载完成或取消后再试"
+            )
+        })
+    }
+
+    async fn upload(&mut self, mut up: Upload) -> Result<Result<TransferStatus, Msg>, End> {
+        if let Err(e) = self.files_ready() {
+            return Ok(Err(e));
+        }
+        // 上传会让出剪贴板，正在下载的文件就读不到了。
+        if let Some(e) = self.download_busy() {
+            return Ok(Err(e));
+        }
+        up.id = self.files.new_id();
+        self.replace_upload();
+        let msgs = self.cliprdr().map(|c| c.initiate_file_copy(up.descriptors()));
+        if let Some(Err(e)) = &msgs {
+            return Ok(Err(
+                msg!("err.rdp.uploadFailed", "无法把文件放到远程剪贴板").with_cause(e)
+            ));
+        }
+        self.svc(msgs).await?;
+        self.set_remote(None);
+        let status = up.status();
+        self.files.current = Some(up.id);
+        self.files.uploads.insert(up.id, up);
+        Ok(Ok(status))
+    }
+
+    async fn download(&mut self, dir: PathBuf, reply: Reply) -> Result<(), End> {
+        if let Err(e) = self.files_ready() {
+            let _ = reply.send(Err(e));
+            return Ok(());
+        }
+        if let Some(e) = self.download_busy() {
+            let _ = reply.send(Err(e));
+            return Ok(());
+        }
+        if self.files.remote.is_none() && self.files.listing {
+            self.files.waiting = Some((dir, reply));
+            return Ok(());
+        }
+        let r = self.start_download(dir).await?;
+        let _ = reply.send(r);
+        Ok(())
+    }
+
+    async fn start_download(&mut self, dir: PathBuf) -> Result<Result<TransferStatus, Msg>, End> {
+        let Some((files, lock)) = &self.files.remote else {
+            return Ok(Err(no_remote_files()));
+        };
+        let d = Download::new(self.files.next_id + 1, dir, files, *lock);
+        self.files.next_id = d.id;
+        let status = d.status();
+        self.files.download = Some(d);
+        self.pump().await?;
+        Ok(Ok(status))
+    }
+
+    /// 发出下载接下来要等的请求。
+    async fn pump(&mut self) -> Result<(), End> {
+        let Some(d) = &mut self.files.download else {
+            return Ok(());
+        };
+        let next = &mut self.files.next_stream;
+        let reqs = d.pump(&mut || {
+            *next = next.wrapping_add(1);
+            *next
+        });
+        if d.state().is_final() {
+            self.files.changed.insert(d.id);
+        }
+        for r in reqs {
+            let msgs = self.cliprdr().map(|c| c.request_file_contents(r));
+            self.svc(msgs).await?;
+        }
+        Ok(())
+    }
+
+    /// 远程粘贴时读取上传的文件；带锁的请求按锁定时的那次上传读取。
+    async fn serve(&mut self, req: FileContentsRequest) -> Result<(), End> {
+        let id = req
+            .data_id
+            .and_then(|lock| self.files.locks.get(&lock).copied())
+            .or(self.files.current);
+        let resp = match id.and_then(|id| self.files.uploads.get_mut(&id)) {
+            Some(u) => {
+                self.files.changed.insert(u.id);
+                u.serve(&req)
+            }
+            None => FileContentsResponse::new_error(req.stream_id),
+        };
+        let msgs = self.cliprdr().map(|c| c.submit_file_contents(resp));
+        self.svc(msgs).await
+    }
+
+    async fn cancel_transfer(&mut self, id: u32) -> Result<(), End> {
+        if let Some(d) = self.files.download.as_mut().filter(|d| d.id == id) {
+            d.cancel();
+            self.files.changed.insert(id);
+        } else if let Some(u) = self.files.uploads.get_mut(&id) {
+            u.cancel();
+            self.files.changed.insert(id);
+            // 撤下远程剪贴板里的文件，远程不会再粘贴出一半就失败的内容。
+            if self.files.current == Some(id) {
+                self.announce().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 推送有变化的传输进度，并丢掉不再用到的传输。
+    fn report(&mut self) {
+        for id in std::mem::take(&mut self.files.changed) {
+            let status = match self.files.uploads.get(&id) {
+                Some(u) => u.status(),
+                None => match self.files.download.as_ref().filter(|d| d.id == id) {
+                    Some(d) => d.status(),
+                    None => continue,
+                },
+            };
+            (self.emit)(Event::Transfer(status));
+        }
+        if self
+            .files
+            .download
+            .as_ref()
+            .is_some_and(|d| d.state().is_final())
+        {
+            self.files.download = None;
+        }
+        let Files {
+            uploads,
+            current,
+            locks,
+            ..
+        } = &mut self.files;
+        let unused: Vec<u32> = uploads
+            .keys()
+            .filter(|id| *current != Some(**id) && !locks.values().any(|l| l == *id))
+            .copied()
+            .collect();
+        for id in unused {
+            // 远程粘贴到一半放弃了，不再有机会读完。
+            if let Some(mut u) = uploads.remove(&id)
+                && u.state() == State::Running
+            {
+                u.cancel();
+                (self.emit)(Event::Transfer(u.status()));
+            }
+        }
+    }
+
+    /// 定时处理：共享文件夹延后完成的操作、过期的剪贴板锁、传输进度。
+    async fn tick(&mut self) -> Result<(), End> {
+        if let Some(rdpdr) = self.stage.get_svc_processor_mut::<Rdpdr>() {
+            let msgs = rdpdr
+                .poll_deferred_messages()
+                .map(SvcProcessorMessages::<Rdpdr>::new);
+            self.svc(Some(msgs)).await?;
+        }
+        if self.lock_checked.elapsed() >= LOCK_CHECK_INTERVAL {
+            self.lock_checked = Instant::now();
+            let msgs = self.cliprdr().map(|c| c.drive_timeouts());
+            self.svc(msgs).await?;
+        }
+        self.clipboard_events().await?;
+        self.report();
+        Ok(())
+    }
+
     async fn svc<P: SvcProcessor + 'static>(
         &mut self,
         msgs: Option<PduResult<SvcProcessorMessages<P>>>,
     ) -> Result<(), End> {
         let Some(msgs) = msgs else { return Ok(()) };
-        let msgs = match msgs {
-            Ok(m) => m,
+        let msgs: Vec<SvcMessage> = match msgs {
+            Ok(m) => m.into(),
             Err(e) => {
-                warn!(err = %e, "剪贴板消息编码失败");
+                warn!(err = %e, "虚拟通道消息编码失败");
                 return Ok(());
             }
         };
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let msgs = SvcProcessorMessages::<P>::new(msgs);
         let frame = self
             .stage
             .process_svc_processor_messages(msgs)
@@ -527,6 +866,13 @@ impl<E: FnMut(Event) + Send> Session<E> {
                 }
                 self.announce().await
             }
+            Command::Upload(up, reply) => {
+                let r = self.upload(up).await?;
+                let _ = reply.send(r);
+                Ok(())
+            }
+            Command::Download(dir, reply) => self.download(dir, reply).await,
+            Command::Cancel(id) => self.cancel_transfer(id).await,
         }
     }
 
@@ -592,9 +938,13 @@ pub async fn run(
         clipboard,
         local_text: None,
         pending_resize: None,
+        files: Files::default(),
+        lock_checked: Instant::now(),
         #[cfg(debug_assertions)]
         stats: FrameStats::default(),
     };
+    let mut tick = tokio::time::interval(TICK_INTERVAL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
         s.check_size();
@@ -625,12 +975,16 @@ pub async fn run(
                 }
             },
             cmd = commands.recv() => match cmd {
-                Some(cmd) => s.command(cmd).await,
+                Some(cmd) => match s.command(cmd).await {
+                    Ok(()) => s.clipboard_events().await,
+                    err => err,
+                },
                 None => {
                     s.shutdown().await;
                     return None;
                 }
             },
+            _ = tick.tick() => s.tick().await,
             _ = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() && !busy => {
                 s.flush();
                 Ok(())

@@ -65,6 +65,8 @@ interface Form {
   width: string;
   height: string;
   clipboard: boolean;
+  /** 在远程桌面工具栏里设置，编辑器不显示，保存时原样保留。 */
+  shareDir: string;
 }
 
 type Errors = Partial<Record<keyof Form, string>>;
@@ -106,6 +108,7 @@ function toForm(c?: ConnView | null): Form {
     width: String(rdp?.width ?? DEFAULT_WIDTH),
     height: String(rdp?.height ?? DEFAULT_HEIGHT),
     clipboard: rdp?.clipboard ?? true,
+    shareDir: rdp?.shareDir ?? "",
   };
 }
 
@@ -157,6 +160,7 @@ function toReq(f: Form, id: string): SaveConnReq {
       width: isSize(f.width) ? Number(f.width) : DEFAULT_WIDTH,
       height: isSize(f.height) ? Number(f.height) : DEFAULT_HEIGHT,
       clipboard: f.clipboard,
+      shareDir: f.shareDir,
       password: account ? "" : f.password,
     };
   }

@@ -113,8 +113,10 @@ export interface RdpParams {
   resolution: RdpResolution;
   width: number;
   height: number;
-  /** 和远程桌面共享文本剪贴板 */
+  /** 和远程桌面共享文本剪贴板，也用于复制粘贴传文件 */
   clipboard: boolean;
+  /** 共享给远程桌面的本机文件夹，在远程的“此电脑”里显示为一个驱动器 */
+  shareDir?: string;
   password?: string;
 }
 
@@ -365,8 +367,36 @@ export type PanelMode = "monitor" | "sftp";
 // ---------- 远程桌面，见 src-tauri/src/service/rdp.rs ----------
 
 /** 会话的 JSON 通知；closed 一定是最后一条，用户主动关闭时不推送。 */
+/** 远程剪贴板里可以下载的文件，items 为 0 表示没有。 */
+export interface RdpRemoteFiles {
+  items: number;
+  /** 第一项的名字 */
+  name: string;
+  bytes: number;
+}
+
+/** 复制粘贴传文件的进度，见 src-tauri/src/core/rdp/transfer.rs。 */
+export interface RdpTransfer {
+  id: number;
+  direction: "upload" | "download";
+  /** 第一项的名字 */
+  name: string;
+  /** 选中的项数，文件夹算一项 */
+  items: number;
+  done: number;
+  total: number;
+  /** waiting：上传的文件已放到远程剪贴板，等远程粘贴 */
+  state: "waiting" | "running" | "done" | "failed" | "cancelled";
+  error?: I18nMsg;
+  /** 下载到的本机文件夹 */
+  dir?: string;
+}
+
 export type RdpNotice =
   | { type: "clipboard"; text: string }
+  | { type: "share"; name?: string; error?: I18nMsg }
+  | ({ type: "remoteFiles" } & RdpRemoteFiles)
+  | ({ type: "transfer" } & RdpTransfer)
   | { type: "closed"; error?: I18nMsg };
 
 /** 输入事件，坐标是远程桌面的像素坐标，见 src-tauri/src/core/rdp/input.rs。 */

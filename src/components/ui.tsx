@@ -751,7 +751,7 @@ function useDismiss(open: boolean, menu: RefObject<HTMLElement | null>, close: (
     window.addEventListener("resize", dismiss);
     return () => {
       window.removeEventListener("mousedown", onDown);
-      window.addEventListener("keydown", onKey, true);
+      window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("blur", dismiss);
       window.removeEventListener("resize", dismiss);

@@ -448,6 +448,24 @@ impl ConnService {
         Ok(())
     }
 
+    /// 设置远程桌面共享给远程的本机文件夹，空字符串表示不共享。
+    pub fn set_rdp_share_dir(&self, id: &str, dir: &str) -> ApiResult<()> {
+        let name = self.store.modify(|list| {
+            let c = list
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or(error::CONN_NOT_FOUND)?;
+            let ConnParams::Rdp(p) = &mut c.params else {
+                return Err(error::CONN_INVALID.msg(msg!("err.conn.notRdp", "这不是远程桌面连接")));
+            };
+            p.share_dir = dir.trim().to_string();
+            Ok::<_, ApiError>(c.name.clone())
+        })?;
+        info!(conn = %name, "远程桌面共享文件夹已修改");
+        self.changed();
+        Ok(())
+    }
+
     pub fn reorder(&self, ids: &[String]) -> ApiResult<()> {
         self.store.reorder(ids)?;
         self.changed();

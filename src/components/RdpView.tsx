@@ -1,14 +1,17 @@
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { LoaderCircle, Maximize, Minimize, RotateCw } from "lucide-react";
 import { memo, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { errorMessage, rdpApi } from "../lib/api";
+import { errorMessage, rdpApi, sftpApi } from "../lib/api";
 import { devTimer } from "../lib/devTimer";
 import { formatResolution, isMac } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "../lib/store";
 import { usePageVisible } from "../lib/visible";
-import type { RdpInput, RdpNotice } from "../lib/types";
+import type { RdpInput, RdpNotice, RdpRemoteFiles, RdpTransfer } from "../lib/types";
+import RdpFiles, { transferActive, type RdpShare } from "./RdpFiles";
 import { ConnStatus } from "./StatusBar";
 import { Button, cx, IconButton } from "./ui";
 
@@ -26,6 +29,8 @@ const WHEEL_RATIO = 1.2;
 /** RDP 一次滚动的取值范围是 9 位有符号数。 */
 const MAX_WHEEL = 255;
 const FALLBACK_SIZE = { w: 1920, h: 1080 };
+/** 和 SFTP 共用上次下载到的文件夹。 */
+const DOWNLOAD_DIR_KEY = "sftp.downloadDir";
 /** 取帧耗时包含画面没有变化时的等待，画面持续变化时才能反映传输耗时。 */
 const fetchTimer = devTimer("RDP 取帧");
 const drawTimer = devTimer("RDP 绘制");
@@ -82,6 +87,7 @@ function RdpView({
   active,
   fit,
   clipboard,
+  shareDir,
   onStatus,
 }: {
   connId: string;
@@ -89,8 +95,10 @@ function RdpView({
   active: boolean;
   /** 分辨率跟随标签大小。 */
   fit: boolean;
-  /** 和远程桌面共享文本剪贴板。 */
+  /** 和远程桌面共享文本剪贴板，也用于复制粘贴传文件。 */
   clipboard: boolean;
+  /** 共享给远程桌面的本机文件夹，为空时不共享。 */
+  shareDir: string;
   onStatus: (s: RdpStatus) => void;
 }) {
   const { t, tm } = useI18n();
@@ -108,6 +116,8 @@ function RdpView({
   fitRef.current = fit;
   const clipboardRef = useRef(clipboard);
   clipboardRef.current = clipboard;
+  const shareDirRef = useRef(shareDir);
+  shareDirRef.current = shareDir;
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
   // 标签不在前台或窗口最小化时暂停取帧；后端期间的变化会合并，恢复后补上。
@@ -126,8 +136,25 @@ function RdpView({
   const [status, setStatus] = useState<{ s: RdpStatus; message?: string }>({ s: "connecting" });
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
+  /** 当前连接建立时用的共享文件夹。 */
+  const [linkedDir, setLinkedDir] = useState(shareDir);
+  const [share, setShare] = useState<RdpShare | null>(null);
+  const [remoteFiles, setRemoteFiles] = useState<RdpRemoteFiles | null>(null);
+  const [transfers, setTransfers] = useState<RdpTransfer[]>([]);
+  const [dropping, setDropping] = useState(false);
 
   useEffect(() => onStatusRef.current(status.s), [status.s]);
+
+  /** 进度通知和命令返回值可能先后颠倒，命令返回的只在列表里还没有时加入。 */
+  const putTransfer = (x: RdpTransfer, replace = true) =>
+    setTransfers((l) => {
+      const i = l.findIndex((y) => y.id === x.id);
+      if (i < 0) return [x, ...l];
+      if (!replace) return l;
+      const next = l.slice();
+      next[i] = x;
+      return next;
+    });
 
   /** 按远程分辨率等比缩小到标签里，不放大。 */
   const layout = () => {
@@ -177,7 +204,8 @@ function RdpView({
     );
   };
 
-  const connect = () => {
+  /** shareDir 是这次连接要用的共享文件夹，刚改过时连接设置可能还没刷新到 props。 */
+  const connect = (shareDir = shareDirRef.current) => {
     const el = box.current;
     const c = canvas.current;
     const ctx = c?.getContext("2d", { alpha: false });
@@ -185,6 +213,10 @@ function RdpView({
     const my = ++gen.current;
     wake();
     let ended = false;
+    setLinkedDir(shareDir);
+    setShare(null);
+    setRemoteFiles(null);
+    setTransfers([]);
     // 取到一条先发起下一次取帧再画，传输和绘制同时进行，始终只有一个请求在等；会话结束或被关闭时取到 null。
     const pull = async (id: string) => {
       const fetchFrame = () => {
@@ -240,10 +272,18 @@ function RdpView({
           if (n.type === "clipboard") {
             lastClip.current = n.text;
             writeText(n.text).catch(toast.error);
+          } else if (n.type === "share") {
+            setShare({ name: n.name, error: n.error });
+          } else if (n.type === "remoteFiles") {
+            setRemoteFiles(n.items ? n : null);
+          } else if (n.type === "transfer") {
+            putTransfer(n);
           } else {
             ended = true;
             session.current = null;
             setStatus({ s: "closed", message: n.error ? tm(n.error) : t("rdp.ended") });
+            setRemoteFiles(null);
+            setTransfers((l) => l.map((x) => (transferActive(x) ? { ...x, state: "failed" } : x)));
           }
         },
       )
@@ -380,6 +420,119 @@ function RdpView({
 
   const connected = status.s === "connected";
 
+  const upload = async (paths: string[]) => {
+    const id = session.current;
+    if (!id || !paths.length) return;
+    try {
+      const r = await rdpApi.upload(id, paths);
+      putTransfer(r.transfer, false);
+      toast.info(t("rdp.files.uploadReady"));
+      if (r.skipped) toast.info(t("rdp.files.skipped", { count: r.skipped }));
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+  const uploadRef = useRef(upload);
+  uploadRef.current = upload;
+  const canDropRef = useRef(false);
+  canDropRef.current = connected && clipboard;
+
+  // 从系统拖入文件放到远程剪贴板；只有正在显示的远程桌面响应。
+  useEffect(() => {
+    if (!active || !isTauri()) return;
+    const inside = ({ x, y }: { x: number; y: number }) => {
+      const r = box.current?.getBoundingClientRect();
+      const [px, py] = [x / devicePixelRatio, y / devicePixelRatio];
+      return !!r && px >= r.left && px <= r.right && py >= r.top && py <= r.bottom;
+    };
+    let un: (() => void) | undefined;
+    let cancelled = false;
+    getCurrentWebview()
+      .onDragDropEvent(({ payload: p }) => {
+        if (p.type === "leave") setDropping(false);
+        else if (p.type === "enter" || p.type === "over") setDropping(canDropRef.current && inside(p.position));
+        else if (p.type === "drop") {
+          setDropping(false);
+          if (canDropRef.current && p.paths.length && inside(p.position)) uploadRef.current(p.paths);
+        }
+      })
+      .then((u) => {
+        if (cancelled) u();
+        else un = u;
+      });
+    return () => {
+      cancelled = true;
+      un?.();
+      setDropping(false);
+    };
+  }, [active]);
+
+  const uploadFiles = async () => {
+    try {
+      await upload(await sftpApi.pickUploadFiles());
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  const uploadFolder = async () => {
+    try {
+      const dir = await rdpApi.pickUploadDir();
+      if (dir) await upload([dir]);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  const download = async () => {
+    const id = session.current;
+    if (!id) return;
+    try {
+      const dir = await sftpApi.pickDownloadDir(localStorage.getItem(DOWNLOAD_DIR_KEY) ?? undefined);
+      if (!dir || session.current !== id) return;
+      localStorage.setItem(DOWNLOAD_DIR_KEY, dir);
+      putTransfer(await rdpApi.download(id, dir), false);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  const cancelTransfer = (transfer: number) => {
+    if (session.current) rdpApi.cancelTransfer(session.current, transfer).catch(toast.error);
+  };
+
+  const openDir = (dir: string) => {
+    rdpApi.openDir(dir).catch(toast.error);
+  };
+
+  /** 共享文件夹在连接时挂上：连接中且没有进行中的传输时立即重新连接，否则下次连接生效。 */
+  const applyShare = async (dir: string) => {
+    try {
+      await rdpApi.setShareDir(connId, dir);
+    } catch (e) {
+      toast.error(e);
+      return;
+    }
+    if (!connected) return;
+    if (transfers.some(transferActive)) {
+      toast.info(t("rdp.files.sharePending"));
+      return;
+    }
+    toast.info(t(dir ? "rdp.files.reconnectShare" : "rdp.files.reconnectUnshare"));
+    if (session.current) rdpApi.close(session.current).catch(() => {});
+    session.current = null;
+    connect(dir);
+  };
+
+  const chooseShare = async () => {
+    try {
+      const dir = await rdpApi.pickShareDir(shareDir || undefined);
+      if (dir) await applyShare(dir);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
   return (
     <div className={cx("flex min-h-0 flex-1 flex-col bg-zinc-900", fullscreen && "fixed inset-0 z-40")}>
       <div className="flex h-8 shrink-0 items-center gap-1 border-b border-line bg-surface px-2">
@@ -390,6 +543,23 @@ function RdpView({
           Win
         </Button>
         <span className="flex-1" />
+        <RdpFiles
+          connected={connected}
+          clipboard={clipboard}
+          shareDir={shareDir}
+          linkedDir={linkedDir}
+          share={share}
+          remote={remoteFiles}
+          transfers={transfers}
+          onChooseShare={chooseShare}
+          onStopShare={() => applyShare("")}
+          onOpenDir={openDir}
+          onUploadFiles={uploadFiles}
+          onUploadFolder={uploadFolder}
+          onDownload={download}
+          onCancel={cancelTransfer}
+          onClear={() => setTransfers((l) => l.filter(transferActive))}
+        />
         <IconButton
           label={t(fullscreen ? "rdp.exitFullscreen" : "rdp.fullscreen")}
           size="sm"
@@ -436,6 +606,11 @@ function RdpView({
             if (out.length) send(...out);
           }}
         />
+        {dropping && (
+          <div className="pointer-events-none absolute inset-3 flex items-center justify-center rounded-xl border-2 border-dashed border-accent bg-accent/10 text-sm text-zinc-100">
+            <span className="rounded-lg bg-black/60 px-3 py-1.5">{t("rdp.files.drop")}</span>
+          </div>
+        )}
         {status.s !== "connected" && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/50 px-6 text-center text-sm text-zinc-200">
             {status.s === "connecting" ? (

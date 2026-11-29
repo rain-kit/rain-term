@@ -1,10 +1,16 @@
-use tauri::State;
+use std::path::PathBuf;
+
 use tauri::ipc::{Channel, InvokeResponseBody, Response};
+use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
 use crate::app::AppState;
 use crate::core::rdp::input::InputEvent;
-use crate::error::ApiResult;
-use crate::service::rdp::{RdpEvent, RdpSink};
+use crate::core::rdp::transfer::TransferStatus;
+use crate::error::{self, ApiResult};
+use crate::i18n::pick;
+use crate::service::rdp::{RdpEvent, RdpSink, UploadStarted};
 
 type S<'a> = State<'a, AppState>;
 
@@ -75,4 +81,74 @@ pub async fn rdp_frame(s: S<'_>, id: String) -> ApiResult<Response> {
 pub async fn rdp_close(s: S<'_>, id: String) -> ApiResult<()> {
     s.rdp.close(&id);
     Ok(())
+}
+
+/// 把本机文件和文件夹放到远程剪贴板，在远程粘贴时开始传，进度通过 rdp_open 的通知推送。
+#[tauri::command]
+pub async fn rdp_upload(s: S<'_>, id: String, paths: Vec<String>) -> ApiResult<UploadStarted> {
+    let paths = paths.into_iter().map(PathBuf::from).collect();
+    s.rdp.upload(&id, paths).await
+}
+
+/// 把远程复制的文件下载到本机文件夹，同名文件会被覆盖。
+#[tauri::command]
+pub async fn rdp_download(s: S<'_>, id: String, dir: String) -> ApiResult<TransferStatus> {
+    s.rdp.download(&id, PathBuf::from(dir)).await
+}
+
+#[tauri::command]
+pub async fn rdp_cancel_transfer(s: S<'_>, id: String, transfer: u32) -> ApiResult<()> {
+    s.rdp.cancel_transfer(&id, transfer)
+}
+
+/// 设置连接共享给远程的本机文件夹，空字符串表示不共享；重新连接后生效。
+#[tauri::command]
+pub async fn rdp_set_share_dir(s: S<'_>, conn_id: String, dir: String) -> ApiResult<()> {
+    s.rdp.set_share_dir(&conn_id, &dir)
+}
+
+async fn pick_folder(app: &AppHandle, title: &str, default_dir: Option<String>) -> String {
+    let mut dlg = app.dialog().file().set_title(title);
+    if let Some(dir) = default_dir.filter(|d| !d.is_empty()) {
+        dlg = dlg.set_directory(dir);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    dlg.pick_folder(move |p| {
+        let _ = tx.send(p);
+    });
+    rx.await
+        .ok()
+        .flatten()
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+}
+
+/// 选择共享给远程桌面的文件夹；取消时返回空字符串。
+#[tauri::command]
+pub async fn rdp_pick_share_dir(app: AppHandle, default_dir: Option<String>) -> ApiResult<String> {
+    let title = pick([
+        "选择共享给远程桌面的文件夹",
+        "選擇共用給遠端桌面的資料夾",
+        "Choose a folder to share with the remote desktop",
+    ]);
+    Ok(pick_folder(&app, title, default_dir).await)
+}
+
+/// 选择要上传的文件夹；取消时返回空字符串。
+#[tauri::command]
+pub async fn rdp_pick_upload_dir(app: AppHandle) -> ApiResult<String> {
+    let title = pick(["选择要上传的文件夹", "選擇要上傳的資料夾", "Choose a folder to upload"]);
+    Ok(pick_folder(&app, title, None).await)
+}
+
+/// 用系统文件管理器打开本机文件夹（共享文件夹、下载到的文件夹）。
+#[tauri::command]
+pub async fn rdp_open_dir(app: AppHandle, dir: String) -> ApiResult<()> {
+    if !std::path::Path::new(&dir).is_dir() {
+        return Err(error::PARAM_INVALID.err());
+    }
+    app.opener()
+        .open_path(dir, None::<&str>)
+        .map_err(|e| error::OPEN_DIR_FAILED.cause(e))
 }
