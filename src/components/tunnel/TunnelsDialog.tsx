@@ -74,7 +74,7 @@ export default function TunnelsDialog() {
         }
       >
         <TrafficProvider>
-          <div className="flex h-[72vh] min-h-96 flex-col">
+          <div className="flex h-[78vh] max-h-[calc(100vh-9rem)] min-h-96 flex-col">
             {page === "home" && <HomePage nav={nav} onNew={() => edit(null)} onNavigate={go} />}
             {page === "tunnels" && <TunnelsPage nav={nav} onEdit={edit} />}
             {page === "conns" && <ConnsPage nav={nav} />}

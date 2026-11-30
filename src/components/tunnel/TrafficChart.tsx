@@ -52,39 +52,42 @@ export function drawSeries(
   ctx.stroke(path);
 }
 
-/** 最近 90 秒的上传、下载速率折线图。 */
-export default function TrafficChart({ history, height }: { history: TrafficPoint[]; height: number }) {
+/** 最近 90 秒的上传、下载速率折线图，高度随容器变化。 */
+export default function TrafficChart({ history }: { history: TrafficPoint[] }) {
   const { dark } = useSettings();
   const { t, locale } = useI18n();
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [width, setWidth] = useState(0);
+  const [size, setSize] = useState({ w: 0, h: 0 });
 
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(([entry]) => setWidth(Math.floor(entry.contentRect.width)));
+    const ro = new ResizeObserver(([entry]) =>
+      setSize({ w: Math.floor(entry.contentRect.width), h: Math.floor(entry.contentRect.height) }),
+    );
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || width === 0) return;
+    const { w, h } = size;
+    if (!canvas || w === 0 || h === 0) return;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = width * dpr;
-    canvas.height = height * dpr;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
+    ctx.clearRect(0, 0, w, h);
 
     const padTop = 20;
     const padBottom = 6;
-    const plotH = height - padTop - padBottom;
+    const plotH = Math.max(0, h - padTop - padBottom);
     const peak = history.reduce((m, p) => Math.max(m, p.up, p.down), 0);
     const max = niceMax(peak);
-    const step = width / (HISTORY_SIZE - 1);
+    const step = w / (HISTORY_SIZE - 1);
     const offset = HISTORY_SIZE - history.length;
     const xOf = (i: number) => (i + offset) * step;
     const yOf = (v: number) => padTop + plotH - (Math.min(v, max) / max) * plotH;
@@ -96,7 +99,7 @@ export default function TrafficChart({ history, height }: { history: TrafficPoin
       const y = Math.round(padTop + (plotH * i) / 3) + 0.5;
       ctx.beginPath();
       ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
+      ctx.lineTo(w, y);
       ctx.stroke();
     }
     ctx.setLineDash([]);
@@ -105,18 +108,18 @@ export default function TrafficChart({ history, height }: { history: TrafficPoin
     ctx.textBaseline = "bottom";
     ctx.fillText(formatRate(max), 2, padTop - 4);
     ctx.textAlign = "right";
-    ctx.fillText(t("tunnel.chart.seconds", { count: HISTORY_SIZE }), width - 2, padTop - 4);
+    ctx.fillText(t("tunnel.chart.seconds", { count: HISTORY_SIZE }), w - 2, padTop - 4);
     ctx.textAlign = "left";
 
     for (const key of ["up", "down"] as const) {
       const pts = history.map((p, i) => [xOf(i), yOf(p[key])] as const);
       drawSeries(ctx, pts, COLORS[key], padTop, padTop + plotH);
     }
-  }, [history, width, height, dark, locale]);
+  }, [history, size, dark, locale]);
 
   return (
-    <div ref={wrapRef} style={{ width: "100%", height }}>
-      <canvas ref={canvasRef} style={{ width: "100%", height, display: "block" }} />
+    <div ref={wrapRef} className="relative h-full w-full">
+      <canvas ref={canvasRef} className="absolute inset-0 block size-full" />
     </div>
   );
 }
