@@ -13,8 +13,6 @@ pub const HOST_KEY: &str = "hostkey:prompt";
 pub const HOST_KEY_DONE: &str = "hostkey:done";
 /// 点击了托盘菜单里的最近连接，载荷为连接 ID，前端打开终端标签。
 pub const TRAY_OPEN: &str = "tray:open";
-/// 点击了 macOS 菜单栏里的「密钥/用户」或「隧道」，载荷为菜单项 id。
-pub const MENU_OPEN: &str = "menu:open";
 /// 检查更新的结果，载荷为 UpdateInfo。
 pub const UPDATE: &str = "update:status";
 /// 下载更新的进度，载荷为 { downloaded, total }。

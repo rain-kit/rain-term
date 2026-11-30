@@ -1,32 +1,24 @@
 //! macOS 屏幕顶部的菜单栏。
 //!
 //! 系统要求保留菜单栏，而且这一层只能放子菜单，不能放直接点击的按钮。
-//! 密钥/用户和隧道各放一个菜单，里面一项打开对应窗口。设置留在窗口标题栏右侧，方便看到更新提醒。
-//! 有隧道在运行时，菜单名带上已连接数，例如「隧道 1/3」。
+//! 从左到右是应用、文件、编辑、显示、窗口。密钥/用户和隧道在窗口标题栏右侧。
+//! 文案跟随界面语言；切换语言后和托盘菜单一起重建。
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu, WINDOW_SUBMENU_ID};
-use tauri::{AppHandle, Emitter, Manager, Wry};
+use tauri::menu::{AboutMetadata, Menu, PredefinedMenuItem, Submenu, WINDOW_SUBMENU_ID};
+use tauri::{AppHandle, Wry};
 #[cfg(target_os = "macos")]
 use tracing::error;
 
-use crate::app::AppState;
-use crate::events;
+use crate::config::APP_NAME;
 use crate::i18n::pick;
-use crate::model::tunnel::TunnelState;
-use crate::window;
-
-const OPEN_KEYS: &str = "menu-keys";
-const OPEN_TUNNELS: &str = "menu-tunnels";
 
 /// 只在 macOS 上替换默认菜单。其他平台本来就没有这条菜单栏。
 pub fn attach(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
     #[cfg(target_os = "macos")]
     {
-        builder
-            .menu(macos)
-            .on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()))
+        builder.menu(macos)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -34,7 +26,7 @@ pub fn attach(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
     }
 }
 
-/// 语言或隧道状态变化后重建。托盘菜单刷新时一并调用。
+/// 语言变化后重建。托盘菜单刷新时一并调用。
 pub fn refresh(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
@@ -53,106 +45,89 @@ pub fn refresh(app: &AppHandle) {
     let _ = app;
 }
 
-fn on_menu(app: &AppHandle, id: &str) {
-    if id != OPEN_KEYS && id != OPEN_TUNNELS {
-        return;
-    }
-    window::show_main(app);
-    let _ = app.emit(events::MENU_OPEN, id);
-}
-
 fn macos(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let pkg = app.package_info();
     let config = app.config();
     let about = AboutMetadata {
-        name: Some(pkg.name.clone()),
+        name: Some(APP_NAME.to_string()),
         version: Some(pkg.version.to_string()),
         copyright: config.bundle.copyright.clone(),
         authors: config.bundle.publisher.clone().map(|p| vec![p]),
         ..Default::default()
     };
+    // 关于、隐藏、退出带上应用名，引号用法和 macOS 系统菜单一致。
+    let about_label = tr!("关于“{APP_NAME}”", "關於「{APP_NAME}」", "About {APP_NAME}");
+    let hide_label = tr!("隐藏“{APP_NAME}”", "隱藏「{APP_NAME}」", "Hide {APP_NAME}");
+    let quit_label = tr!("退出“{APP_NAME}”", "結束「{APP_NAME}」", "Quit {APP_NAME}");
 
     let app_menu = Submenu::with_items(
         app,
-        pkg.name.clone(),
+        APP_NAME,
         true,
         &[
-            &PredefinedMenuItem::about(app, None, Some(about))?,
+            &PredefinedMenuItem::about(app, Some(&about_label), Some(about))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::services(app, Some(pick(["服务", "服務", "Services"])))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::hide(app, None)?,
-            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::hide(app, Some(&hide_label))?,
+            &PredefinedMenuItem::hide_others(
+                app,
+                Some(pick(["隐藏其他", "隱藏其他", "Hide Others"])),
+            )?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::quit(app, None)?,
+            &PredefinedMenuItem::quit(app, Some(&quit_label))?,
         ],
     )?;
     let edit = Submenu::with_items(
         app,
-        "Edit",
+        pick(["编辑", "編輯", "Edit"]),
         true,
         &[
-            &PredefinedMenuItem::undo(app, None)?,
-            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::undo(app, Some(pick(["撤销", "還原", "Undo"])))?,
+            &PredefinedMenuItem::redo(app, Some(pick(["重做", "重做", "Redo"])))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::cut(app, None)?,
-            &PredefinedMenuItem::copy(app, None)?,
-            &PredefinedMenuItem::paste(app, None)?,
-            &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::cut(app, Some(pick(["剪切", "剪下", "Cut"])))?,
+            &PredefinedMenuItem::copy(app, Some(pick(["拷贝", "拷貝", "Copy"])))?,
+            &PredefinedMenuItem::paste(app, Some(pick(["粘贴", "貼上", "Paste"])))?,
+            &PredefinedMenuItem::select_all(app, Some(pick(["全选", "全選", "Select All"])))?,
         ],
     )?;
-    // 英文里的 & 是助记符，要写成 && 才会显示成 &。
-    let keys = open_menu(
+    // 文件菜单在 macOS 上只有关闭窗口，和系统默认菜单一致。
+    let file = Submenu::with_items(
         app,
-        OPEN_KEYS,
-        pick(["密钥/用户", "金鑰/使用者", "Keys && Users"]),
-        pick(["打开密钥/用户…", "打開金鑰/使用者…", "Open Keys && Users…"]),
+        pick(["文件", "檔案", "File"]),
+        true,
+        &[&PredefinedMenuItem::close_window(
+            app,
+            Some(pick(["关闭窗口", "關閉視窗", "Close Window"])),
+        )?],
     )?;
-    let tunnels = open_menu(
+    let view = Submenu::with_items(
         app,
-        OPEN_TUNNELS,
-        &tunnels_title(app),
-        pick(["打开隧道…", "打開隧道…", "Open Tunnels…"]),
+        pick(["显示", "檢視", "View"]),
+        true,
+        &[&PredefinedMenuItem::fullscreen(
+            app,
+            Some(pick(["进入全屏", "進入全螢幕", "Enter Full Screen"])),
+        )?],
     )?;
     // 这个 id 会让系统把它当成 Window 菜单，自动补上窗口列表。
     let window = Submenu::with_id_and_items(
         app,
         WINDOW_SUBMENU_ID,
-        "Window",
+        pick(["窗口", "視窗", "Window"]),
         true,
         &[
-            &PredefinedMenuItem::minimize(app, None)?,
-            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::minimize(app, Some(pick(["最小化", "最小化", "Minimize"])))?,
+            // macOS 上这项是 Zoom，对应系统菜单里的「缩放」。
+            &PredefinedMenuItem::maximize(app, Some(pick(["缩放", "縮放", "Zoom"])))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::close_window(app, None)?,
+            &PredefinedMenuItem::close_window(
+                app,
+                Some(pick(["关闭窗口", "關閉視窗", "Close Window"])),
+            )?,
         ],
     )?;
 
-    Menu::with_items(app, &[&app_menu, &edit, &keys, &tunnels, &window])
-}
-
-fn open_menu(app: &AppHandle, id: &str, title: &str, label: &str) -> tauri::Result<Submenu<Wry>> {
-    let item = MenuItem::with_id(app, id, label, true, None::<&str>)?;
-    Submenu::with_items(app, title, true, &[&item])
-}
-
-/// 没有在运行的隧道时只显示名称。
-fn tunnels_title(app: &AppHandle) -> String {
-    let name = pick(["隧道", "隧道", "Tunnels"]);
-    let Some(state) = app.try_state::<AppState>() else {
-        return name.to_string();
-    };
-    let list = state.tunnels.list_status();
-    let running = list
-        .iter()
-        .filter(|(_, st)| st.state != TunnelState::Stopped)
-        .count();
-    if running == 0 {
-        return name.to_string();
-    }
-    let connected = list
-        .iter()
-        .filter(|(_, st)| st.state == TunnelState::Connected)
-        .count();
-    format!("{name} {connected}/{}", list.len())
+    Menu::with_items(app, &[&app_menu, &file, &edit, &view, &window])
 }

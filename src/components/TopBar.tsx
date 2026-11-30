@@ -2,7 +2,6 @@ import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Cable, Copy, KeyRound, Minus, Settings, Square, X } from "lucide-react";
 import { useEffect, useState, type ComponentType, type ReactNode } from "react";
-import { events } from "../lib/api";
 import { isMac, isTunnelActive, isWindows } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useTunnels, useUpdate } from "../lib/store";
@@ -106,26 +105,14 @@ function TunnelsButton() {
 
 /**
  * 窗口顶栏，同时作为拖动区域（data-tauri-drag-region="deep" 让非按钮区域都能拖动和双击缩放）：
- * - macOS：左侧留给系统红绿灯按钮，中间显示窗口标题（设置页点击回到终端），右侧是设置；
- *   密钥/用户和隧道在屏幕顶部菜单栏；
+ * - macOS：左侧留给系统红绿灯按钮，中间显示窗口标题（设置页点击回到终端），右侧是密钥/用户、隧道和设置；
  * - Windows / Linux：左侧是名称（点击回到终端）、密钥/用户和隧道，右侧是设置和 Windows 的窗口按钮。
  */
 export default function TopBar({ view, onChange }: { view: View; onChange: (v: View) => void }) {
   const { t } = useI18n();
   const update = useUpdate().info;
-  const { openDialog } = useTunnels();
-  const [keysOpen, setKeysOpen] = useState(false);
-  // 浏览器里没有系统菜单栏，仍用窗口里的按钮。
-  const inMenuBar = isMac && isTauri();
   const settingsActive = view === "settings";
   const toggleSettings = () => onChange(settingsActive ? "terminal" : "settings");
-  useEffect(() => {
-    if (!inMenuBar) return;
-    return events.onMenuOpen((id) => {
-      if (id === "menu-keys") setKeysOpen(true);
-      if (id === "menu-tunnels") openDialog();
-    });
-  }, [inMenuBar, openDialog]);
   const settingsLabel = settingsActive
     ? t("nav.backToTerminal")
     : update?.hasUpdate
@@ -155,39 +142,27 @@ export default function TopBar({ view, onChange }: { view: View; onChange: (v: V
 
   if (isMac) {
     return (
-      <>
-        <header
-          data-tauri-drag-region="deep"
-          className="relative flex h-8 shrink-0 items-center justify-end border-b border-line bg-surface/60 pr-2 pl-18"
-        >
-          {view === "settings" ? (
-            <button
-              onClick={() => onChange("terminal")}
-              title={t("nav.backToTerminal")}
-              className="absolute left-1/2 -translate-x-1/2 rounded px-1.5 py-0.5 text-xs font-medium text-muted transition-colors hover:bg-subtle hover:text-ink"
-            >
-              Rain Term
-            </button>
-          ) : (
-            <span className="pointer-events-none absolute left-1/2 -translate-x-1/2 text-xs font-medium text-muted">
-              Rain Term
-            </span>
-          )}
-          {!inMenuBar && (
-            <>
-              {dialogs}
-              <div className="mx-1 h-3 w-px bg-line" />
-            </>
-          )}
-          {settingsBtn}
-        </header>
-        {inMenuBar && (
-          <>
-            <KeysDialog open={keysOpen} onClose={() => setKeysOpen(false)} />
-            <TunnelsDialog />
-          </>
+      <header
+        data-tauri-drag-region="deep"
+        className="relative flex h-8 shrink-0 items-center justify-end border-b border-line bg-surface/60 pr-2 pl-18"
+      >
+        {view === "settings" ? (
+          <button
+            onClick={() => onChange("terminal")}
+            title={t("nav.backToTerminal")}
+            className="absolute left-1/2 -translate-x-1/2 rounded px-1.5 py-0.5 text-xs font-medium text-muted transition-colors hover:bg-subtle hover:text-ink"
+          >
+            Rain Term
+          </button>
+        ) : (
+          <span className="pointer-events-none absolute left-1/2 -translate-x-1/2 text-xs font-medium text-muted">
+            Rain Term
+          </span>
         )}
-      </>
+        {dialogs}
+        <div className="mx-1 h-3 w-px bg-line" />
+        {settingsBtn}
+      </header>
     );
   }
 

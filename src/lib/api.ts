@@ -339,8 +339,6 @@ export const events = {
   onHostKeyDone: (fn: (requestId: string) => void) => sub<string>("hostkey:done", fn),
   /** 点击了托盘菜单里的最近连接，载荷为连接 ID。 */
   onTrayOpen: (fn: (connId: string) => void) => sub<string>("tray:open", fn),
-  /** 点击了 macOS 菜单栏里的「密钥/用户」或「隧道」，载荷为菜单项 id。 */
-  onMenuOpen: (fn: (id: string) => void) => sub<string>("menu:open", fn),
   onUpdate: (fn: (u: UpdateInfo) => void) => sub<UpdateInfo>("update:status", fn),
   onUpdateProgress: (fn: (p: { downloaded: number; total?: number }) => void) => sub("update:progress", fn),
   /** 点击了托盘菜单里的“发现新版本”。 */
