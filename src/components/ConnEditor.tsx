@@ -5,6 +5,7 @@ import { loadGroups } from "../lib/groups";
 import {
   CONN_COLORS,
   connAddress,
+  isMac,
   DEFAULT_PORT,
   DEFAULT_USER,
   KIND_LABEL,
@@ -617,7 +618,7 @@ export default function ConnEditor({
                         <span className="truncate">{accountHint(account)}</span>
                       </div>
                     ) : (
-                      <span className="text-xs text-muted">{t("editor.accountNoneHint")}</span>
+                      <span className="text-xs text-muted">{t(isMac ? "editor.accountNoneHintMac" : "editor.accountNoneHint")}</span>
                     )}
                   </Field>
                 ) : f.auth === "password" ? (
@@ -654,7 +655,7 @@ export default function ConnEditor({
                         onKeyDown={onEnter}
                       />
                     </Field>
-                    <Field label={t("editor.key")} error={errors.keyId} hint={t("editor.keyHint")} className="min-w-0 flex-1">
+                    <Field label={t("editor.key")} error={errors.keyId} hint={t(isMac ? "editor.keyHintMac" : "editor.keyHint")} className="min-w-0 flex-1">
                       <div className="flex gap-2">
                         <Select
                           className="min-w-0 flex-1"

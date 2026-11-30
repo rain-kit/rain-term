@@ -53,8 +53,10 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 重建菜单：切换界面语言、连接列表变化、打开连接、检查更新后调用。
+/// 重建托盘菜单，并在 macOS 上同时重建屏幕顶部菜单栏。
+/// 切换界面语言、连接列表变化、打开连接、检查更新、隧道状态变化后调用。
 pub fn refresh(app: &AppHandle) {
+    crate::menu::refresh(app);
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
