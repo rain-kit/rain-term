@@ -5,6 +5,7 @@ import type {
   AccountView,
   ConnView,
   HostKeyPrompt,
+  ProxyInput,
   Settings,
   SettingsInput,
   SshKey,
@@ -66,6 +67,7 @@ interface SettingsCtx {
   dark: boolean;
   save: (patch: Partial<SettingsInput>) => Promise<void>;
   setAutoLaunch: (enable: boolean) => Promise<void>;
+  saveProxy: (input: ProxyInput) => Promise<void>;
 }
 
 const SettingsContext = createContext<SettingsCtx>(null!);
@@ -130,9 +132,13 @@ function SettingsProvider({ children }: { children: ReactNode }) {
     setSettings(await settingsApi.setAutoLaunch(enable));
   }, []);
 
+  const saveProxy = useCallback(async (input: ProxyInput) => {
+    setSettings(await settingsApi.saveProxy(input));
+  }, []);
+
   const value = useMemo(
-    () => ({ settings, dark, save, setAutoLaunch }),
-    [settings, dark, save, setAutoLaunch],
+    () => ({ settings, dark, save, setAutoLaunch, saveProxy }),
+    [settings, dark, save, setAutoLaunch, saveProxy],
   );
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
 }

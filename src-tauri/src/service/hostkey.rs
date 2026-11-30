@@ -66,6 +66,7 @@ impl HostKeyService {
             timeout: DEFAULT_TIMEOUT,
             keepalive,
             forwarded: false,
+            proxy: None,
         }
     }
 

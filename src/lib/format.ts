@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import type { ConnKind, Connection, ShellType, TabKind, Tunnel, TunnelState, TunnelType, TunnelView } from "./types";
+import type { ConnKind, Connection, ProxyConfig, ProxyKind, ShellType, TabKind, Tunnel, TunnelState, TunnelType, TunnelView } from "./types";
 
 export const isMac = navigator.userAgent.includes("Mac");
 export const isWindows = navigator.userAgent.includes("Windows");
@@ -37,6 +37,11 @@ export const colorClass = (c?: string) => (c && c in CONN_COLORS ? CONN_COLORS[c
 export function hostPort(host: string, port: number) {
   return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
 }
+
+export const PROXY_KIND_LABEL: Record<Exclude<ProxyKind, "none">, string> = { socks5: "SOCKS5", http: "HTTP" };
+
+/** 设置里的代理，例如 SOCKS5 127.0.0.1:7890；没有启用时为空。 */
+export const proxyLabel = (p?: ProxyConfig) => (p && p.kind !== "none" ? `${PROXY_KIND_LABEL[p.kind]} ${hostPort(p.host, p.port)}` : undefined);
 
 /** 列表中连接名下面的一行地址：用户@主机，端口不是默认端口时带上端口；没有用户名时只显示主机。 */
 export function connAddress(c: Connection): string {

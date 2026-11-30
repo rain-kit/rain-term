@@ -11,7 +11,7 @@ pub async fn update_status(s: S<'_>) -> ApiResult<UpdateInfo> {
     Ok(s.updater.info())
 }
 
-/// via 为跳板机的连接 ID 时经它访问 GitHub，为空时直接访问。
+/// via 为跳板机的连接 ID 时经它访问 GitHub；为空时设置里配置了代理就经代理，否则直接访问。
 #[tauri::command]
 pub async fn update_check(app: AppHandle, via: Option<String>) -> ApiResult<UpdateInfo> {
     let route = Route::open(&app, via.as_deref()).await?;

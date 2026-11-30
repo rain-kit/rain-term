@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use super::{ConnService, ImportSource};
-use crate::config::{AppConfig, SHELLS, TerminalConfig, ToolsConfig, TunnelConfig, UiConfig};
+use crate::config::{
+    AppConfig, ProxyConfig, SHELLS, TerminalConfig, ToolsConfig, TunnelConfig, UiConfig,
+};
 use crate::core::ssh::keyfile;
 use crate::error::{self, ApiError, ApiResult};
 use crate::model::tunnel::Tunnel;
@@ -52,7 +54,7 @@ struct ExportFile {
     secrets: Sealed,
 }
 
-/// 系统设置：界面、终端和隧道。
+/// 系统设置：界面、终端、隧道和代理。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -61,6 +63,9 @@ pub struct Settings {
     /// 旧版本导出的文件没有；终端类型在本机不可用时导入时忽略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<TunnelConfig>,
+    /// 旧版本导出的文件没有，导入时保持本机设置；密码在 secrets 里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyConfig>,
 }
 
 /// 加密后的 [`SecretPayload`]：用 PBKDF2 从导出密码得到密钥，再做 AES-256-GCM 加密。
@@ -85,6 +90,9 @@ struct SecretPayload {
     accounts: BTreeMap<String, String>,
     /// 隧道 ID → 代理密码
     tunnels: BTreeMap<String, String>,
+    /// 设置里的代理密码
+    #[serde(skip_serializing_if = "String::is_empty")]
+    proxy: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -112,6 +120,8 @@ pub struct Imported {
     pub settings: Option<Settings>,
     /// connId 已换成本机新导入的连接，带代理密码。
     pub tunnels: Vec<Tunnel>,
+    /// 设置里的代理密码，只在 settings 带有代理时才有。
+    pub proxy_pass: Option<String>,
 }
 
 fn invalid_file() -> ApiError {
@@ -173,6 +183,9 @@ impl ConnService {
         }
 
         let all = ids.is_empty();
+        if all {
+            payload.proxy = self.proxy.password()?;
+        }
         let mut tunnels = if all { tunnels } else { Vec::new() };
         for t in &mut tunnels {
             let pass = std::mem::take(&mut t.proxy_pass);
@@ -200,6 +213,7 @@ impl ConnService {
                 ui: cfg.ui.clone(),
                 terminal: cfg.terminal.clone(),
                 tunnel: Some(cfg.tunnel.clone()),
+                proxy: Some(cfg.proxy.clone()),
             }),
             tunnels: all.then_some(tunnels),
             secrets: seal(password, &payload)?,
@@ -257,6 +271,7 @@ impl ConnService {
             cfg.ui = s.ui.clone();
             cfg.terminal = s.terminal.clone();
             cfg.tunnel = s.tunnel.clone().unwrap_or_default();
+            cfg.proxy = s.proxy.clone().unwrap_or_default();
         }
         cfg.validate().map_err(|reason| {
             error::IMPORT_FAILED.msg(msg!("err.import.invalidSettings", "系统设置无效：{reason}", reason))
@@ -349,11 +364,17 @@ impl ConnService {
         }
         tunnels.retain(|t| !t.conn_id.is_empty());
         info!(keys = counts.keys, accounts = counts.accounts, "导入完成");
+        let proxy_pass = file
+            .settings
+            .as_ref()
+            .and_then(|s| s.proxy.as_ref())
+            .map(|_| std::mem::take(&mut payload.proxy));
         Ok(Imported {
             counts,
             tools: file.tools,
             settings: file.settings,
             tunnels,
+            proxy_pass,
         })
     }
 }
@@ -654,6 +675,35 @@ mod tests {
         assert_eq!(r.counts.connections, 1);
         let id = dst.svc.list().unwrap().remove(0).conn.id;
         assert_eq!(ssh_of(&dst.svc.resolve(&id).unwrap()).password, "pw");
+    }
+
+    #[test]
+    fn proxy_settings_and_password_round_trip() {
+        let src = fixture();
+        let mut a = ssh("a", "");
+        *a.proxy_mut() = true;
+        create(&src.svc, a);
+        let mut cfg = AppConfig::default();
+        cfg.proxy = ProxyConfig {
+            kind: "http".into(),
+            host: "10.0.0.9".into(),
+            port: 3128,
+            user: "pu".into(),
+        };
+        src.svc.proxy.store_password("proxy-pw", false).unwrap();
+        let (text, _) = src.svc.export(&[], &cfg, "p", Vec::new()).unwrap();
+        assert!(!text.contains("proxy-pw"), "代理密码加密保存");
+
+        let dst = fixture();
+        let r = dst.svc.import(&text, "p").unwrap();
+        assert_eq!(r.settings.unwrap().proxy, Some(cfg.proxy.clone()));
+        assert_eq!(r.proxy_pass.as_deref(), Some("proxy-pw"));
+        assert!(dst.svc.list().unwrap()[0].conn.proxy(), "连接的经代理设置一起导入");
+
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["settings"].as_object_mut().unwrap().remove("proxy");
+        let r = fixture().svc.import(&value.to_string(), "p").unwrap();
+        assert_eq!(r.proxy_pass, None, "旧文件没有代理设置时不改本机代理");
     }
 
     #[test]

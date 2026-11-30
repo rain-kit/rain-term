@@ -26,6 +26,7 @@ use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::core::forward::DialError;
+use crate::core::proxy::Proxy;
 use crate::i18n::Msg;
 use crate::model::{AuthType, SshParams};
 use crate::util::join_host_port;
@@ -167,6 +168,8 @@ pub struct DialOptions {
     pub keepalive: Option<Duration>,
     /// 接收服务器为远程转发开过来的连接，见 [`Connected::forwarded`]；为 false 时一律拒绝。
     pub forwarded: bool,
+    /// 直接连接（[`connect`]）时经这个代理，经跳板机的连接不用。
+    pub proxy: Option<Arc<Proxy>>,
 }
 
 /// 服务器为远程转发开过来的连接。
@@ -570,12 +573,18 @@ pub async fn connect(
     let addr = t.addr();
     let begin = Instant::now();
 
-    let tcp = tokio::select! {
-        _ = cancel.cancelled() => return Err(SshError::Cancelled),
-        r = tokio::time::timeout(opts.timeout, TcpStream::connect((t.host.as_str(), t.port))) => match r {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(SshError::Other(msg!("err.ssh.connectFailed", "连接 {addr} 失败", addr).with_cause(e))),
-            Err(_) => return Err(SshError::Other(msg!("err.ssh.connectTimeout", "连接 {addr} 超时", addr))),
+    let tcp = match &opts.proxy {
+        Some(p) => tokio::select! {
+            _ = cancel.cancelled() => return Err(SshError::Cancelled),
+            r = p.connect(&t.host, t.port, opts.timeout) => r.map_err(SshError::Other)?,
+        },
+        None => tokio::select! {
+            _ = cancel.cancelled() => return Err(SshError::Cancelled),
+            r = tokio::time::timeout(opts.timeout, TcpStream::connect((t.host.as_str(), t.port))) => match r {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => return Err(SshError::Other(msg!("err.ssh.connectFailed", "连接 {addr} 失败", addr).with_cause(e))),
+                Err(_) => return Err(SshError::Other(msg!("err.ssh.connectTimeout", "连接 {addr} 超时", addr))),
+            },
         },
     };
     let _ = tcp.set_nodelay(true);

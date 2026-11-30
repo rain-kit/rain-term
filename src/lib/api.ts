@@ -17,6 +17,7 @@ import type {
   KeyImportReq,
   LogEntry,
   MonitorEvent,
+  ProxyInput,
   RdpInput,
   RdpNotice,
   RdpTransfer,
@@ -59,6 +60,18 @@ export const ErrorCode = {
 
 export const errorCode = (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as ApiError).code : undefined);
 
+/** 连接选了经代理、但设置里没有启用代理时的错误，返回设置了代理的那个连接（可能是跳板机），用于提供“改为直接连接”。 */
+export interface DirectFix {
+  id: string;
+  name: string;
+}
+
+export function directFix(e: unknown): DirectFix | undefined {
+  if (!e || typeof e !== "object" || (e as I18nMsg).i18n !== "err.conn.proxyNotConfigured") return undefined;
+  const { id, name } = (e as I18nMsg).params ?? {};
+  return typeof id === "string" && typeof name === "string" ? { id, name } : undefined;
+}
+
 export function errorMessage(e: unknown): string {
   if (typeof e === "string") return e;
   if (e && typeof e === "object" && "i18n" in e) return tm(e as ApiError);
@@ -70,6 +83,9 @@ export const settingsApi = {
   get: () => invoke<Settings>("settings_get"),
   save: (input: SettingsInput) => invoke<Settings>("settings_save", { input }),
   setAutoLaunch: (enable: boolean) => invoke<Settings>("settings_set_autolaunch", { enable }),
+  saveProxy: (input: ProxyInput) => invoke<Settings>("proxy_save", { input }),
+  /** 经代理连接 github.com:443，返回耗时（毫秒）。密码留空时用已保存的。 */
+  testProxy: (input: ProxyInput) => invoke<number>("proxy_test", { input }),
   /** 本机安装的字体，按族名排序。 */
   fonts: () => invoke<FontFamily[]>("font_list"),
   /** 用系统浏览器打开 http / https 链接。 */
@@ -81,6 +97,8 @@ export const connApi = {
   get: (id: string) => invoke<ConnView>("conn_get", { id }),
   save: (req: SaveConnReq) => invoke<ConnView>("conn_save", { req }),
   duplicate: (id: string) => invoke<ConnView>("conn_duplicate", { id }),
+  /** 改为直接连接（不再经代理），其他设置不变。 */
+  useDirect: (id: string) => invoke<void>("conn_use_direct", { id }),
   remove: (id: string) => invoke<void>("conn_delete", { id }),
   reorder: (ids: string[]) => invoke<void>("conn_reorder", { ids }),
   /** 移到另一个分组（空字符串表示未分组），同时按 ids 调整顺序。 */
@@ -300,7 +318,7 @@ export const workspaceApi = {
 
 export const updateApi = {
   status: () => invoke<UpdateInfo>("update_status"),
-  /** via 为跳板机的连接 ID 时经它访问 GitHub，为空时直接访问。 */
+  /** via 为跳板机的连接 ID 时经它访问 GitHub；为空时设置里配置了代理就经代理，否则直接访问。 */
   check: (via?: string) => invoke<UpdateInfo>("update_check", { via: via ?? null }),
   /** 托盘是否请求打开更新窗口，取出后清除。 */
   takeOpenRequest: () => invoke<boolean>("update_take_open_request"),

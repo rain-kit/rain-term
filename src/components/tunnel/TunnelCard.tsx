@@ -15,7 +15,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useState, type HTMLAttributes } from "react";
-import { tunnelApi } from "../../lib/api";
+import { directFix, tunnelApi } from "../../lib/api";
 import {
   connAddress,
   formatBytes,
@@ -31,6 +31,7 @@ import { useI18n } from "../../lib/i18n";
 import { requestOpenConn, useConns, useSettings, useToast, useTraffic, useTunnels } from "../../lib/store";
 import type { TunnelView } from "../../lib/types";
 import { Button, Card, Confirm, cx, IconButton, Menu, type MenuItem } from "../ui";
+import UseDirectButton from "../UseDirectButton";
 import { StatusBadge, TypeBadge } from "./badges";
 
 interface Props {
@@ -55,6 +56,7 @@ export default function TunnelCard({ tunnel, onEdit, dragging, dragHandle }: Pro
   const bytesUp = live?.totalUp ?? tunnel.bytesUp;
   const bytesDown = live?.totalDown ?? tunnel.bytesDown;
   const activeConns = live?.active ?? tunnel.activeConns;
+  const fix = directFix(tunnel.status.error);
 
   const run = async (fn: () => Promise<unknown>, ok?: string) => {
     setBusy(true);
@@ -192,6 +194,17 @@ export default function TunnelCard({ tunnel, onEdit, dragging, dragHandle }: Pro
           )}
         >
           {tm(tunnel.status.error)}
+          {fix && (
+            <UseDirectButton
+              fix={fix}
+              onDone={() => st === "failed" && run(() => tunnelApi.start(tunnel.id))}
+              trigger={(open) => (
+                <button type="button" className="ml-2 font-medium text-accent hover:underline" onClick={open}>
+                  {t("conn.useDirect")}
+                </button>
+              )}
+            />
+          )}
         </div>
       )}
 

@@ -34,6 +34,14 @@ pub async fn conn_save(s: S<'_>, req: SaveConnReq) -> ApiResult<ConnView> {
     Ok(v)
 }
 
+/// 改为直接连接（不再经代理），经过它的运行中隧道随之重启。
+#[tauri::command]
+pub async fn conn_use_direct(s: S<'_>, id: String) -> ApiResult<()> {
+    s.conns.use_direct(&id)?;
+    s.tunnels.restart_by_conn(&id).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn conn_duplicate(s: S<'_>, id: String) -> ApiResult<ConnView> {
     s.conns.duplicate(&id)
@@ -143,7 +151,7 @@ pub async fn conn_import(app: AppHandle, s: S<'_>, path: String, password: Strin
     let mut counts = r.counts;
     counts.tunnels = s.tunnels.import(r.tunnels)?;
     let settings = r.tools.is_some() || r.settings.is_some();
-    super::settings::import_config(&app, &s, r.tools, r.settings)?;
+    super::settings::import_config(&app, &s, r.tools, r.settings, r.proxy_pass)?;
     Ok(ImportResult { counts, settings })
 }
 

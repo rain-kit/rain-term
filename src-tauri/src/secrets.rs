@@ -20,6 +20,9 @@ pub const PRIVATE_KEY: &str = "privateKey";
 pub const KEY_PASSPHRASE: &str = "keyPassphrase";
 /// 隧道的代理密码，按隧道 ID 保存。
 pub const PROXY_PASS: &str = "proxyPass";
+/// 设置里出站代理的密码，保存在固定的 ID [`OUTBOUND_PROXY_ID`] 下。
+pub const OUTBOUND_PROXY_PASS: &str = "outboundProxyPass";
+pub const OUTBOUND_PROXY_ID: &str = "proxy";
 
 /// 密码存储后端：正式运行用加密文件，测试用内存实现。
 pub trait SecretBackend: Send + Sync {

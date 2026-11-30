@@ -212,7 +212,7 @@ impl RdpService {
         Ok(id)
     }
 
-    /// 连到远程桌面端口的字节流：直连，或经跳板机转发。经跳板机时同时返回占用的连接池连接。
+    /// 连到远程桌面端口的字节流：直连、经代理，或经跳板机转发。经跳板机时同时返回占用的连接池连接。
     async fn stream(
         &self,
         conn: &Connection,
@@ -221,7 +221,8 @@ impl RdpService {
     ) -> ApiResult<(BoxStream, Option<Arc<Client>>)> {
         let port = p.port as u16;
         let Some(jump_id) = conn.jump_ref() else {
-            let s = rdp::dial_tcp(&p.host, port, rdp::DEFAULT_TIMEOUT, cancel).await?;
+            let proxy = self.conns.proxy_for(conn)?;
+            let s = rdp::dial_tcp(&p.host, port, proxy.as_deref(), rdp::DEFAULT_TIMEOUT, cancel).await?;
             return Ok((s, None));
         };
         let jump = self.conns.resolve(jump_id)?;

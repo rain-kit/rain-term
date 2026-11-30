@@ -39,6 +39,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use x509_cert::der::Encode;
 
+use crate::core::proxy::Proxy;
 use crate::i18n::Msg;
 use crate::model::{RDP_MAX_SIZE, RDP_MIN_SIZE, RdpParams};
 use crate::util::join_host_port;
@@ -268,20 +269,27 @@ pub struct DialOptions {
     pub timeout: Duration,
 }
 
-/// 连接远程桌面服务器的 TCP 端口。
+/// 连接远程桌面服务器的 TCP 端口，proxy 不为空时经代理连接。
 pub async fn dial_tcp(
     host: &str,
     port: u16,
+    proxy: Option<&Proxy>,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<BoxStream, RdpError> {
     let addr = join_host_port(host, port);
-    let tcp = tokio::select! {
-        _ = cancel.cancelled() => return Err(RdpError::Cancelled),
-        r = tokio::time::timeout(timeout, TcpStream::connect((host, port))) => match r {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(RdpError::Other(msg!("err.rdp.connectFailed", "连接 {addr} 失败", addr).with_cause(e))),
-            Err(_) => return Err(RdpError::Other(msg!("err.rdp.connectTimeout", "连接 {addr} 超时", addr))),
+    let tcp = match proxy {
+        Some(p) => tokio::select! {
+            _ = cancel.cancelled() => return Err(RdpError::Cancelled),
+            r = p.connect(host, port, timeout) => r.map_err(RdpError::Other)?,
+        },
+        None => tokio::select! {
+            _ = cancel.cancelled() => return Err(RdpError::Cancelled),
+            r = tokio::time::timeout(timeout, TcpStream::connect((host, port))) => match r {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => return Err(RdpError::Other(msg!("err.rdp.connectFailed", "连接 {addr} 失败", addr).with_cause(e))),
+                Err(_) => return Err(RdpError::Other(msg!("err.rdp.connectTimeout", "连接 {addr} 超时", addr))),
+            },
         },
     };
     let _ = tcp.set_nodelay(true);

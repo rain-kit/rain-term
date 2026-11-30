@@ -43,6 +43,7 @@ impl Env {
             timeout: WAIT,
             keepalive: None,
             forwarded: false,
+            proxy: None,
         }
     }
 
@@ -311,6 +312,66 @@ async fn connect_refused() {
     };
     let e = expect_err(dial(&t, &env.opts(None)).await);
     assert_eq!(e.msg().i18n, "err.ssh.connectFailed");
+}
+
+/// 只接受一次连接的 HTTP CONNECT 代理，要求 Basic 认证，转发到请求的地址；返回监听端口和收到的请求行。
+async fn http_proxy_once() -> (u16, tokio::task::JoinHandle<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (mut c, _) = l.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            c.read_exact(&mut b).await.unwrap();
+            head.push(b[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        // pu:pp 的 base64
+        if !head.contains("Proxy-Authorization: Basic cHU6cHA=\r\n") {
+            c.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").await.unwrap();
+            return head;
+        }
+        let target = head.split(' ').nth(1).unwrap().to_string();
+        let mut up = tokio::net::TcpStream::connect(&target).await.unwrap();
+        c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+        head
+    });
+    (port, task)
+}
+
+#[tokio::test]
+async fn connect_through_http_proxy() {
+    use rain_term::core::proxy::{Proxy, ProxyKind};
+    let srv = TestServer::start().await;
+    let env = Env::new();
+    let count = Arc::new(AtomicUsize::new(0));
+    let t = password_target(&srv, PASSWORD);
+    let proxy = |port, pass: &str| {
+        Some(Arc::new(Proxy {
+            kind: ProxyKind::Http,
+            host: "127.0.0.1".into(),
+            port,
+            user: "pu".into(),
+            pass: pass.into(),
+        }))
+    };
+
+    let (port, task) = http_proxy_once().await;
+    let opts = DialOptions { proxy: proxy(port, "pp"), ..env.trusting(&count) };
+    let conn = dial(&t, &opts).await.unwrap();
+    assert!(conn.client.server_version().unwrap().starts_with("SSH-2.0-"));
+    let (_w, mut r) = conn.client.open_shell(PtySize { cols: 80, rows: 24 }).await.unwrap();
+    read_until(&mut r, "$ ").await;
+    conn.client.close();
+    let head = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    assert!(head.starts_with(&format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n", srv.addr.port())));
+
+    let (port, _task) = http_proxy_once().await;
+    let opts = DialOptions { proxy: proxy(port, "wrong"), ..env.trusting(&count) };
+    assert_eq!(expect_err(dial(&t, &opts).await).msg().i18n, "err.proxy.authFailed");
 }
 
 #[derive(Default)]

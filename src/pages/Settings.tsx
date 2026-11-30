@@ -1,16 +1,20 @@
-import { ArrowLeft, ArrowUpCircle, Cable, FolderTree, Monitor, Moon, RefreshCw, Settings2, SquareTerminal, Sun } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { ArrowLeft, ArrowUpCircle, Cable, FolderTree, Globe, Monitor, Moon, RefreshCw, Settings2, SquareTerminal, Sun } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
 import FontSelect from "../components/FontSelect";
 import PageHeader from "../components/PageHeader";
 import UpdateRouteMenu from "../components/UpdateRouteMenu";
-import { Button, Card, cx, Segmented, Select, SwitchRow } from "../components/ui";
-import { SHELL_LABEL, shellOptions } from "../lib/format";
+import { Button, Card, Confirm, cx, Field, Input, PasswordInput, Segmented, Select, SwitchRow } from "../components/ui";
+import { errorMessage, settingsApi } from "../lib/api";
+import { PROXY_KIND_LABEL, SHELL_LABEL, shellOptions } from "../lib/format";
 import { useI18n, type Language } from "../lib/i18n";
-import { useSettings, useToast, useUpdate } from "../lib/store";
+import { useConns, useSettings, useToast, useUpdate } from "../lib/store";
 import type {
   ColorScheme,
   CursorStyle,
   MinimizeAction,
+  ProxyInput,
+  ProxyKind,
+  ProxySettings,
   SettingsInput,
   ShellType,
   TerminalSettings,
@@ -28,7 +32,7 @@ const SCHEMES: { value: Exclude<ColorScheme, "auto">; label: string }[] = [
   { value: "solarizedLight", label: "Solarized Light" },
 ];
 
-type Section = "system" | "terminal" | "sftp" | "tunnel";
+type Section = "system" | "proxy" | "terminal" | "sftp" | "tunnel";
 
 /** 离开设置页再回来时停在上次看的分类。 */
 let lastSection: Section = "system";
@@ -51,6 +55,160 @@ function Row({ title, desc, children }: { title: string; desc?: ReactNode; child
       </div>
       {children}
     </div>
+  );
+}
+
+const proxyForm = (p: ProxySettings) => ({ kind: p.kind, host: p.host, port: String(p.port), user: p.user });
+
+function ProxySection({ proxy }: { proxy: ProxySettings }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const { saveProxy } = useSettings();
+  const { conns } = useConns();
+  const [form, setForm] = useState(() => proxyForm(proxy));
+  const [password, setPassword] = useState("");
+  const [clearPassword, setClearPassword] = useState(false);
+  const [busy, setBusy] = useState<"test" | "save" | null>(null);
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [confirmOff, setConfirmOff] = useState(false);
+
+  // 保存后或导入配置后，表单换成新的设置。
+  const saved = JSON.stringify(proxy);
+  useEffect(() => {
+    setForm(proxyForm(proxy));
+    setPassword("");
+    setClearPassword(false);
+  }, [saved]);
+
+  const set = (patch: Partial<typeof form>) => {
+    setForm((f) => ({ ...f, ...patch }));
+    setResult(null);
+  };
+  const port = Number(form.port);
+  const portOk = Number.isInteger(port) && port >= 1 && port <= 65535;
+  const enabled = form.kind !== "none";
+  const dirty = JSON.stringify(form) !== JSON.stringify(proxyForm(proxy)) || !!password || clearPassword;
+  const input = (): ProxyInput => ({ ...form, host: form.host.trim(), port, password, clearPassword });
+  const using = conns.filter((c) => c.proxy).length;
+
+  const test = async () => {
+    setBusy("test");
+    setResult(null);
+    try {
+      const ms = await settingsApi.testProxy(input());
+      setResult({ ok: true, text: t("settings.proxy.testOk", { ms }) });
+    } catch (e) {
+      setResult({ ok: false, text: errorMessage(e) });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const save = async () => {
+    setBusy("save");
+    try {
+      await saveProxy(input());
+      toast.success(t("settings.proxy.saved"));
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <>
+      <Group title={t("settings.proxy")}>
+        <Row title={t("settings.proxy.kind")}>
+          <Segmented<ProxyKind>
+            value={form.kind}
+            onChange={(kind) => set({ kind })}
+            options={[
+              { value: "none", label: t("settings.proxy.kind.none") },
+              { value: "socks5", label: PROXY_KIND_LABEL.socks5 },
+              { value: "http", label: PROXY_KIND_LABEL.http },
+            ]}
+          />
+        </Row>
+        {enabled && (
+          <div className="flex flex-col gap-3">
+            <div className="grid grid-cols-[1fr_7rem] gap-3">
+              <Field label={t("settings.proxy.host")}>
+                <Input value={form.host} placeholder="127.0.0.1" onChange={(e) => set({ host: e.target.value })} />
+              </Field>
+              <Field label={t("settings.proxy.port")}>
+                <Input value={form.port} invalid={!portOk} inputMode="numeric" onChange={(e) => set({ port: e.target.value })} />
+              </Field>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label={t("settings.proxy.user")}>
+                <Input value={form.user} placeholder={t("settings.proxy.userPlaceholder")} onChange={(e) => set({ user: e.target.value })} />
+              </Field>
+              <Field
+                label={t("settings.proxy.password")}
+                extra={
+                  proxy.hasPassword && (
+                    <button
+                      type="button"
+                      className="text-xs text-accent hover:underline"
+                      onClick={() => {
+                        setClearPassword((v) => !v);
+                        setPassword("");
+                        setResult(null);
+                      }}
+                    >
+                      {t(clearPassword ? "settings.proxy.keepPassword" : "settings.proxy.clearPassword")}
+                    </button>
+                  )
+                }
+              >
+                <PasswordInput
+                  value={password}
+                  disabled={clearPassword}
+                  placeholder={
+                    clearPassword ? t("settings.proxy.passwordCleared") : proxy.hasPassword ? t("editor.secretSaved") : undefined
+                  }
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    setResult(null);
+                  }}
+                />
+              </Field>
+            </div>
+          </div>
+        )}
+        <div className="flex items-center gap-2">
+          <div
+            className={cx(
+              "min-w-0 flex-1 text-xs break-words",
+              result ? (result.ok ? "text-emerald-600 dark:text-emerald-400" : "text-red-600 dark:text-red-400") : "text-muted",
+            )}
+          >
+            {result?.text ?? (busy === "test" ? t("settings.proxy.testing") : null)}
+          </div>
+          <Button size="sm" disabled={!enabled || !portOk || !!busy} onClick={test}>
+            {t("settings.proxy.test")}
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={!dirty || (enabled && !portOk) || !!busy}
+            onClick={() => (!enabled && proxy.kind !== "none" && using > 0 ? setConfirmOff(true) : save())}
+          >
+            {t("common.save")}
+          </Button>
+        </div>
+      </Group>
+      <p className="-mt-3 px-1 text-xs leading-relaxed text-muted">{t("settings.proxyDesc")}</p>
+      <Confirm
+        open={confirmOff}
+        title={t("settings.proxy.disableTitle")}
+        message={t("settings.proxy.disableMessage", { count: using })}
+        confirmText={t("settings.proxy.disable")}
+        danger
+        onConfirm={save}
+        onClose={() => setConfirmOff(false)}
+      />
+    </>
   );
 }
 
@@ -272,6 +430,7 @@ export default function Settings({ onBack }: { onBack: () => void }) {
 
   const sections: { id: Section; icon: ReactNode; label: string; badge?: boolean; content: ReactNode }[] = [
     { id: "system", icon: <Settings2 size={15} />, label: t("settings.system"), badge: !!newVersion, content: system },
+    { id: "proxy", icon: <Globe size={15} />, label: t("settings.proxy"), content: <ProxySection proxy={s.proxy} /> },
     { id: "terminal", icon: <SquareTerminal size={15} />, label: t("settings.terminal"), content: terminal },
     { id: "sftp", icon: <FolderTree size={15} />, label: t("settings.sftp"), content: sftp },
     { id: "tunnel", icon: <Cable size={15} />, label: t("settings.tunnel"), content: tunnel },

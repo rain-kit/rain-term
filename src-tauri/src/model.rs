@@ -81,6 +81,9 @@ pub struct SshParams {
     /// 跳板机：另一个 SSH 连接的 ID。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub jump_id: String,
+    /// 经设置里的代理连接，和跳板机只能选一个。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy: bool,
     /// 保活间隔（秒），0 表示不发送。
     pub keepalive_seconds: i32,
     /// 登录后进入的目录，为空时使用服务器默认目录。
@@ -107,6 +110,7 @@ impl Default for SshParams {
             key_data: String::new(),
             key_passphrase: String::new(),
             jump_id: String::new(),
+            proxy: false,
             keepalive_seconds: DEFAULT_KEEPALIVE,
             init_dir: String::new(),
             incognito: false,
@@ -138,6 +142,9 @@ pub struct RdpParams {
     /// 通过这个 SSH 连接转发到远程桌面。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub jump_id: String,
+    /// 经设置里的代理连接，和跳板机只能选一个。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy: bool,
     pub resolution: RdpResolution,
     pub width: i32,
     pub height: i32,
@@ -158,6 +165,7 @@ impl Default for RdpParams {
             user: String::new(),
             account_id: String::new(),
             jump_id: String::new(),
+            proxy: false,
             resolution: RdpResolution::Fit,
             width: DEFAULT_RDP_WIDTH,
             height: DEFAULT_RDP_HEIGHT,
@@ -250,6 +258,21 @@ impl Connection {
         }
     }
 
+    /// 是否经设置里的代理连接。
+    pub fn proxy(&self) -> bool {
+        match &self.params {
+            ConnParams::Ssh(p) => p.proxy,
+            ConnParams::Rdp(p) => p.proxy,
+        }
+    }
+
+    pub fn proxy_mut(&mut self) -> &mut bool {
+        match &mut self.params {
+            ConnParams::Ssh(p) => &mut p.proxy,
+            ConnParams::Rdp(p) => &mut p.proxy,
+        }
+    }
+
     /// 登录用户的 ID，没有选择时返回 None。
     pub fn account_ref(&self) -> Option<&str> {
         let id = match &self.params {
@@ -337,6 +360,9 @@ impl Connection {
 
     /// 校验本连接自身的字段，引用关系由 [`validate_refs`] 检查。
     pub fn validate(&self) -> Result<(), Msg> {
+        if self.proxy() && self.jump_ref().is_some() {
+            return Err(msg!("err.conn.proxyWithJump", "跳板机和代理只能选一个"));
+        }
         match &self.params {
             ConnParams::Ssh(p) => {
                 if p.host.is_empty() {
@@ -772,6 +798,26 @@ pub(crate) mod tests {
             (p.host.as_str(), p.port, p.keepalive_seconds),
             ("h", DEFAULT_SSH_PORT, DEFAULT_KEEPALIVE)
         );
+    }
+
+    #[test]
+    fn proxy_and_jump_are_exclusive() {
+        let mut c = ssh("a", "");
+        *c.proxy_mut() = true;
+        assert!(c.validate().is_ok());
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["proxy"], true);
+        assert_eq!(serde_json::from_value::<Connection>(v).unwrap(), c);
+        assert!(serde_json::to_value(ssh("b", "")).unwrap().get("proxy").is_none(), "不经代理时不写这个字段");
+
+        let mut c = ssh("a", "j");
+        *c.proxy_mut() = true;
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.proxyWithJump");
+        let mut r = rdp("r", "j");
+        *r.proxy_mut() = true;
+        assert_eq!(r.validate().unwrap_err().i18n, "err.conn.proxyWithJump");
+        r.jump_ref_mut().clear();
+        assert!(r.validate().is_ok() && r.proxy());
     }
 
     #[test]

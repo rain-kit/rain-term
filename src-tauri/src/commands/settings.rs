@@ -5,12 +5,13 @@ use tauri_plugin_opener::OpenerExt;
 use tracing::info;
 
 use crate::app::AppState;
-use crate::config::{self, AppConfig, TerminalConfig, ToolsConfig, TunnelConfig};
+use crate::config::{self, AppConfig, ProxyConfig, TerminalConfig, ToolsConfig, TunnelConfig};
 use crate::error::{self, ApiResult};
 use crate::events;
 use crate::i18n;
 use crate::service::conn::Settings;
 use crate::service::fonts::{self, FontFamily};
+use crate::service::proxy;
 use crate::{tray, window};
 
 type S<'a> = State<'a, AppState>;
@@ -29,6 +30,28 @@ pub struct SettingsView {
     silent_start: bool,
     auto_launch: bool,
     version: String,
+    proxy: ProxyView,
+}
+
+/// 设置里的代理，不含密码。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyView {
+    #[serde(flatten)]
+    config: ProxyConfig,
+    has_password: bool,
+}
+
+/// 保存或测试代理：密码留空表示使用已保存的，clear_password 为 true 时删除已保存的密码。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyInput {
+    #[serde(flatten)]
+    config: ProxyConfig,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    clear_password: bool,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +87,10 @@ fn settings_view(app: &AppHandle, s: &AppState) -> SettingsView {
         silent_start: cfg.app.silent_start,
         auto_launch: app.autolaunch().is_enabled().unwrap_or(false),
         version: app.package_info().version.to_string(),
+        proxy: ProxyView {
+            config: cfg.proxy,
+            has_password: s.conns.proxy().has_password(),
+        },
     }
 }
 
@@ -124,6 +151,42 @@ pub async fn settings_set_autolaunch(
     Ok(settings_view(&app, &s))
 }
 
+/// 保存设置里的代理。已经建立的连接不受影响，之后新建的连接使用新设置。
+#[tauri::command]
+pub async fn proxy_save(app: AppHandle, s: S<'_>, input: ProxyInput) -> ApiResult<SettingsView> {
+    let mut cfg: AppConfig = s.config.lock().unwrap().clone();
+    let mut p = input.config;
+    p.host = p.host.trim().to_string();
+    p.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
+    proxy::check_password(&input.password)?;
+    cfg.proxy = p;
+    let svc = s.conns.proxy();
+    svc.store_password(&input.password, input.clear_password)?;
+    config::save(&s.data_dir, &cfg).map_err(|e| error::SETTING_SAVE_FAILED.cause(e))?;
+    svc.set_config(cfg.proxy.clone());
+    info!(kind = %cfg.proxy.kind, host = %cfg.proxy.host, port = cfg.proxy.port, "代理设置已保存");
+    *s.config.lock().unwrap() = cfg;
+    Ok(settings_view(&app, &s))
+}
+
+/// 用表单里的内容（密码留空时用已保存的）经代理连接 github.com:443，返回耗时（毫秒）。
+#[tauri::command]
+pub async fn proxy_test(s: S<'_>, input: ProxyInput) -> ApiResult<u64> {
+    let mut cfg = input.config;
+    cfg.host = cfg.host.trim().to_string();
+    cfg.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
+    let svc = s.conns.proxy();
+    let pass = if input.password.is_empty() && !input.clear_password {
+        svc.password()?
+    } else {
+        input.password
+    };
+    let p = proxy::build(&cfg, pass).ok_or_else(|| {
+        error::PARAM_INVALID.msg(msg!("err.config.proxyDisabled", "请先选择代理类型"))
+    })?;
+    proxy::test(&p).await
+}
+
 /// 本机安装的字体，按族名排序。
 #[tauri::command]
 pub async fn font_list() -> ApiResult<Vec<FontFamily>> {
@@ -133,11 +196,13 @@ pub async fn font_list() -> ApiResult<Vec<FontFamily>> {
 }
 
 /// 保存导入文件里带的工具配置和系统设置（没有的保持不变），并通知前端重新读取设置。
+/// proxy_pass 是文件里的代理密码，文件带有代理设置时才有。
 pub(super) fn import_config(
     app: &AppHandle,
     s: &AppState,
     tools: Option<ToolsConfig>,
     settings: Option<Settings>,
+    proxy_pass: Option<String>,
 ) -> ApiResult<()> {
     let old: AppConfig = s.config.lock().unwrap().clone();
     let mut cfg = old.clone();
@@ -150,12 +215,22 @@ pub(super) fn import_config(
         if let Some(t) = settings.tunnel {
             cfg.tunnel = t;
         }
+        if let Some(p) = settings.proxy {
+            cfg.proxy = p;
+        }
+    }
+    if let Some(pass) = &proxy_pass {
+        s.conns.proxy().store_password(pass, true)?;
     }
     if cfg == old {
+        if proxy_pass.is_some() {
+            let _ = app.emit(events::SETTINGS_CHANGED, ());
+        }
         return Ok(());
     }
     cfg.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
     config::save(&s.data_dir, &cfg).map_err(|e| error::SETTING_SAVE_FAILED.cause(e))?;
+    s.conns.proxy().set_config(cfg.proxy.clone());
     window::apply_theme(app, &cfg.ui.theme);
     i18n::set(&cfg.ui.language);
     tray::refresh(app);

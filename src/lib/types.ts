@@ -67,6 +67,29 @@ export interface Settings {
   /** 开机自动启动，由系统记录，不写进配置文件。 */
   autoLaunch: boolean;
   version: string;
+  proxy: ProxySettings;
+}
+
+/** none 表示不使用代理。 */
+export type ProxyKind = "none" | "socks5" | "http";
+
+/** 设置里的代理（src-tauri/src/config.rs 的 ProxyConfig），不含密码。 */
+export interface ProxyConfig {
+  kind: ProxyKind;
+  host: string;
+  port: number;
+  /** 为空表示不认证 */
+  user: string;
+}
+
+export interface ProxySettings extends ProxyConfig {
+  hasPassword: boolean;
+}
+
+/** 保存或测试代理：密码留空表示使用已保存的，clearPassword 为 true 时删除已保存的密码。 */
+export interface ProxyInput extends ProxyConfig {
+  password?: string;
+  clearPassword?: boolean;
 }
 
 /** 本机安装的字体（src-tauri/src/service/fonts.rs）。 */
@@ -119,6 +142,8 @@ export interface SshParams {
   keyId?: string;
   /** 跳板机：另一个 SSH 连接的 ID */
   jumpId?: string;
+  /** 经设置里的代理连接，和跳板机只能选一个 */
+  proxy?: boolean;
   /** 保活间隔（秒），0 表示不发送 */
   keepaliveSeconds: number;
   initDir?: string;
@@ -145,6 +170,8 @@ export interface RdpParams {
   accountId?: string;
   /** 经这个 SSH 连接转发到远程桌面 */
   jumpId?: string;
+  /** 经设置里的代理连接，和跳板机只能选一个 */
+  proxy?: boolean;
   resolution: RdpResolution;
   width: number;
   height: number;

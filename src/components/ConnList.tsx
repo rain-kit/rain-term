@@ -1,4 +1,4 @@
-import { Cable, ChevronRight, CopyPlus, Download, FileInput, FolderInput, FolderPlus, Import, MoreHorizontal, Pencil, Play, Plus, Search, Trash2, Upload, Waypoints, X } from "lucide-react";
+import { Cable, ChevronRight, CopyPlus, Download, FileInput, FolderInput, FolderPlus, Globe, Import, MoreHorizontal, Pencil, Play, Plus, Search, Trash2, Upload, Waypoints, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import { connApi } from "../lib/api";
 import { loadGroups, saveGroups } from "../lib/groups";
@@ -331,6 +331,11 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
         {ref && (
           <span className="shrink-0 text-muted" title={t("conn.viaJump", { name: refConn?.name ?? t("conn.missing") })}>
             <Waypoints size={13} />
+          </span>
+        )}
+        {c.proxy && (
+          <span className="shrink-0 text-muted" title={t("conn.viaProxy")}>
+            <Globe size={13} />
           </span>
         )}
       </div>

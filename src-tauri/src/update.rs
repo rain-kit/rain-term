@@ -143,10 +143,16 @@ fn pubkey(app: &AppHandle) -> String {
         .to_string()
 }
 
-/// 检查、更新时访问 GitHub 的方式：直接访问，或经跳板机。
+/// 检查、更新时访问 GitHub 的方式：直接访问（设置里配置了代理时经代理），或经跳板机。
 /// 经跳板机时借用连接池里的 SSH 连接（终端开着时直接复用），在本机起一个经它转发的 SOCKS5 代理，用完释放。
 pub struct Route {
-    jump: Option<Jump>,
+    via: Via,
+}
+
+enum Via {
+    Direct,
+    Proxy { addr: String, url: Url },
+    Jump(Jump),
 }
 
 struct Jump {
@@ -164,16 +170,20 @@ impl Drop for Jump {
 }
 
 impl Route {
-    pub fn direct() -> Self {
-        Route { jump: None }
-    }
-
-    /// via 为连接 ID 时经这台跳板机访问，为空时直接访问。连不上跳板机时返回说明原因的错误。
+    /// via 为连接 ID 时经这台跳板机访问；为空时设置里配置了代理就经代理，否则直接访问。
+    /// 连不上跳板机时返回说明原因的错误。
     pub async fn open(app: &AppHandle, via: Option<&str>) -> ApiResult<Route> {
-        let Some(id) = via.filter(|id| !id.is_empty()) else {
-            return Ok(Route::direct());
-        };
         let st = app.state::<AppState>();
+        let Some(id) = via.filter(|id| !id.is_empty()) else {
+            let Some(p) = st.conns.proxy().current()? else {
+                return Ok(Route { via: Via::Direct });
+            };
+            let url = Url::parse(&p.url()).map_err(|e| error::UPDATE_PROXY_FAILED.cause(e))?;
+            info!(proxy = %p.addr(), "经代理访问 GitHub");
+            return Ok(Route {
+                via: Via::Proxy { addr: p.addr(), url },
+            });
+        };
         let conn = st.conns.resolve(id)?;
         let p = conn
             .ssh_params()
@@ -207,7 +217,7 @@ impl Route {
         };
         info!(jump = %name, "经跳板机访问 GitHub");
         Ok(Route {
-            jump: Some(Jump {
+            via: Via::Jump(Jump {
                 name,
                 pool: st.pool.clone(),
                 client,
@@ -218,12 +228,28 @@ impl Route {
     }
 
     fn proxy(&self) -> Option<Url> {
-        self.jump.as_ref().map(|j| j.url.clone())
+        match &self.via {
+            Via::Direct => None,
+            Via::Proxy { url, .. } => Some(url.clone()),
+            Via::Jump(j) => Some(j.url.clone()),
+        }
     }
 
-    /// 经跳板机失败时，跳板机已断开或连不上 GitHub 的话换成说明跳板机原因的错误。
+    /// 经代理失败时说明是经哪个代理；经跳板机失败时，跳板机已断开或连不上 GitHub 的话换成说明跳板机原因的错误。
     pub fn explain(&self, e: ApiError) -> ApiError {
-        let Some(j) = &self.jump else { return e };
+        let j = match &self.via {
+            Via::Direct => return e,
+            Via::Proxy { addr, .. } => {
+                let (proxy, reason) = (addr, e.msg);
+                return error::UPDATE_PROXY_FAILED.msg(msg!(
+                    "err.update.proxyFailed",
+                    "经代理 {proxy} 访问 GitHub 失败: {reason}",
+                    proxy,
+                    reason
+                ));
+            }
+            Via::Jump(j) => j,
+        };
         if !j.client.alive() {
             let name = &j.name;
             let reason = j
@@ -443,7 +469,12 @@ pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_DELAY).await;
         loop {
-            let _ = check_now(&app, &Route::direct()).await;
+            match Route::open(&app, None).await {
+                Ok(route) => {
+                    let _ = check_now(&app, &route).await;
+                }
+                Err(e) => warn!(err = %e, "检查更新失败"),
+            }
             tokio::time::sleep(INTERVAL).await;
         }
     });

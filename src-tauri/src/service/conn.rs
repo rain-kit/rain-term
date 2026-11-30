@@ -11,13 +11,15 @@ use tracing::{error, info, warn};
 use super::accounts::AccountService;
 use super::hostkey::HostKeyService;
 use super::keys::KeyService;
+use super::proxy::ProxyService;
+use crate::core::proxy::Proxy;
 use crate::core::rdp::{self, RdpTarget};
 use crate::core::ssh::jump::{self, Hop};
 use crate::core::ssh::keyfile::MAX_KEY_SIZE;
 use crate::core::ssh::{self, SshTarget};
 use crate::error::{self, ApiError, ApiResult};
 use crate::events::{self, EventSink};
-use crate::i18n::{Msg, pick};
+use crate::i18n::{Msg, Param, pick};
 use crate::model::{
     Account, AccountView, AuthType, ConnParams, ConnView, Connection, DEFAULT_RDP_HEIGHT,
     DEFAULT_RDP_WIDTH, RdpParams, SaveAccountReq, SaveConnReq, SshParams, TestResult,
@@ -59,6 +61,7 @@ pub struct ConnService {
     secrets: Arc<Secrets>,
     keys: Arc<KeyService>,
     accounts: Arc<AccountService>,
+    proxy: Arc<ProxyService>,
     host_keys: Arc<HostKeyService>,
     events: Arc<dyn EventSink>,
 }
@@ -83,11 +86,13 @@ impl ConnService {
             keys.clone(),
             events.clone(),
         ));
+        let proxy = Arc::new(ProxyService::new(secrets.clone()));
         ConnService {
             store,
             secrets,
             keys,
             accounts,
+            proxy,
             host_keys,
             events,
         }
@@ -95,6 +100,22 @@ impl ConnService {
 
     pub fn keys(&self) -> &Arc<KeyService> {
         &self.keys
+    }
+
+    /// 设置里的出站代理。
+    pub fn proxy(&self) -> &Arc<ProxyService> {
+        &self.proxy
+    }
+
+    /// 连接 c 选了经代理时返回当前的代理；设置里没有启用代理时报错，不直接连接。
+    pub fn proxy_for(&self, c: &Connection) -> ApiResult<Option<Arc<Proxy>>> {
+        if !c.proxy() {
+            return Ok(None);
+        }
+        match self.proxy.current()? {
+            Some(p) => Ok(Some(Arc::new(p))),
+            None => Err(proxy_not_configured(c)),
+        }
     }
 
     pub fn accounts(&self) -> &Arc<AccountService> {
@@ -138,6 +159,7 @@ impl ConnService {
             key_data: p.key_data.clone(),
             key_passphrase: p.key_passphrase.clone(),
             jump_id: p.jump_id.clone(),
+            proxy: p.proxy,
             keepalive_seconds: p.keepalive_seconds,
             password: p.password.clone(),
             ..Default::default()
@@ -486,6 +508,21 @@ impl ConnService {
         Ok(())
     }
 
+    /// 改为直接连接：只去掉经代理，其他设置不变。用于设置里没有启用代理时连接失败的提示。
+    pub fn use_direct(&self, id: &str) -> ApiResult<()> {
+        let name = self.store.modify(|list| {
+            let c = list
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or(error::CONN_NOT_FOUND)?;
+            *c.proxy_mut() = false;
+            Ok::<_, ApiError>(c.name.clone())
+        })?;
+        info!(conn = %name, "连接已改为直接连接");
+        self.changed();
+        Ok(())
+    }
+
     pub fn reorder(&self, ids: &[String]) -> ApiResult<()> {
         self.store.reorder(ids)?;
         self.changed();
@@ -683,8 +720,9 @@ impl ConnService {
         let port = p.port as u16;
         let (stream, jump, jump_elapsed) = match c.jump_ref() {
             None => {
+                let proxy = self.proxy_for(c)?;
                 let begin = Instant::now();
-                let s = rdp::dial_tcp(&p.host, port, opts.timeout, &cancel).await?;
+                let s = rdp::dial_tcp(&p.host, port, proxy.as_deref(), opts.timeout, &cancel).await?;
                 (s, None, begin.elapsed())
             }
             Some(id) => {
@@ -793,6 +831,8 @@ impl ConnService {
         }
         last.opts.forwarded = spec.forwarded;
         hops.push(last);
+        // 只有直接连接的第一台可能经代理，后面的都经上一台转发。
+        hops[0].opts.proxy = self.proxy_for(jumps.last().unwrap_or(c))?;
         Ok(hops)
     }
 
@@ -811,6 +851,19 @@ pub struct DialSpec {
     pub last_keepalive: Option<Duration>,
     /// 最后一跳接收服务器为远程转发开过来的连接。
     pub forwarded: bool,
+}
+
+/// 连接选了经代理，但设置里没有启用代理。参数带上连接 ID，界面据此提供“改为直接连接”。
+fn proxy_not_configured(c: &Connection) -> ApiError {
+    let text = format!("连接 {} 设置了经代理连接，但设置里没有启用代理", c.name);
+    error::CONN_INVALID.msg(Msg::new(
+        "err.conn.proxyNotConfigured",
+        text,
+        vec![
+            ("name", Param::Text(c.name.clone())),
+            ("id", Param::Text(c.id.clone())),
+        ],
+    ))
 }
 
 fn join_names<S: AsRef<str>>(names: &[S]) -> String {
@@ -1214,6 +1267,63 @@ mod tests {
             "删除连接时删除密码"
         );
         assert_eq!(f.svc.list().unwrap().len(), 2);
+    }
+
+    fn with_proxy(mut c: Connection) -> Connection {
+        *c.proxy_mut() = true;
+        c
+    }
+
+    fn enable_proxy(svc: &ConnService) {
+        svc.proxy().set_config(crate::config::ProxyConfig {
+            kind: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: 7890,
+            user: String::new(),
+        });
+    }
+
+    #[test]
+    fn first_hop_uses_proxy() {
+        let f = fixture();
+        let a = create(&f.svc, with_proxy(ssh("a", ""))).conn;
+        let b = create(&f.svc, with_jump(ssh("b", ""), &a.id)).conn;
+        let plain = create(&f.svc, ssh("plain", "")).conn;
+        let hops = |c: &Connection| {
+            let c = f.svc.resolve(&c.id).unwrap();
+            f.svc.ssh_hops(&c, c.ssh_params().unwrap(), &DialSpec::default())
+        };
+
+        // 设置里没有启用代理时报错，参数带上设置了代理的那台（跳板机）。
+        let err = hops(&b).err().unwrap();
+        assert_eq!(err.msg.i18n, "err.conn.proxyNotConfigured");
+        assert_eq!(err.msg.params.get("id").map(|p| p.to_string()), Some(a.id.clone()));
+        assert!(hops(&plain).is_ok(), "不经代理的连接不受影响");
+
+        enable_proxy(&f.svc);
+        let h = hops(&b).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].opts.proxy.as_ref().map(|p| p.port), Some(7890), "跳板机经代理");
+        assert!(h[1].opts.proxy.is_none());
+        assert!(hops(&a).unwrap()[0].opts.proxy.is_some());
+        assert!(hops(&plain).unwrap()[0].opts.proxy.is_none());
+    }
+
+    #[test]
+    fn use_direct_only_clears_proxy() {
+        let f = fixture();
+        let a = create(&f.svc, with_proxy(ssh("a", ""))).conn;
+        assert!(f.svc.get(&a.id).unwrap().conn.proxy());
+        f.svc.use_direct(&a.id).unwrap();
+        let got = f.svc.get(&a.id).unwrap();
+        assert!(!got.conn.proxy());
+        assert_eq!((got.conn.name.as_str(), got.has_password), ("a", true), "其他设置不变");
+        assert_eq!(f.svc.use_direct("missing").unwrap_err().code, error::CONN_NOT_FOUND.0);
+
+        let mut both = with_jump(with_proxy(ssh("x", "")), &a.id);
+        both.id.clear();
+        let err = f.svc.save(SaveConnReq { conn: both, ..Default::default() }).unwrap_err();
+        assert_eq!(err.msg.i18n, "err.conn.proxyWithJump");
     }
 
     #[test]

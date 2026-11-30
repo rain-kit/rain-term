@@ -1,8 +1,10 @@
 import { LoaderCircle, RotateCw, VenetianMask } from "lucide-react";
 import { createContext, useContext, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import type { DirectFix } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type { TabStatus } from "./TabBar";
+import UseDirectButton from "./UseDirectButton";
 
 const SlotContext = createContext<HTMLElement | null>(null);
 
@@ -24,6 +26,7 @@ export function ConnStatus({
   incognito = false,
   connectingText,
   message,
+  fix,
   extra,
   onReconnect,
 }: {
@@ -33,6 +36,8 @@ export function ConnStatus({
   incognito?: boolean;
   connectingText: string;
   message?: string;
+  /** 因为设置里没有启用代理而失败时，提供“改为直接连接”，改完重新连接。 */
+  fix?: DirectFix;
   /** 已连接时显示在右侧。 */
   extra?: ReactNode;
   onReconnect: () => void;
@@ -67,6 +72,7 @@ export function ConnStatus({
         <span className="min-w-0 flex-1 truncate" title={message}>
           {message}
         </span>
+        {fix && <UseDirectButton fix={fix} onDone={onReconnect} />}
         <button
           type="button"
           onClick={onReconnect}

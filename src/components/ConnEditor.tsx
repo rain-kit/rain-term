@@ -1,4 +1,4 @@
-import { Check, KeyRound, Loader2, Lock, PlugZap, Plus, Settings2, SlidersHorizontal, UserRound, Waypoints } from "lucide-react";
+import { Check, Globe, KeyRound, Loader2, Lock, PlugZap, Plus, Settings2, SlidersHorizontal, UserRound, Waypoints } from "lucide-react";
 import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { connApi } from "../lib/api";
 import { loadGroups } from "../lib/groups";
@@ -10,6 +10,7 @@ import {
   DEFAULT_USER,
   KIND_LABEL,
   keyTypeLabel,
+  proxyLabel,
   RDP_MAX_SIZE,
   RDP_MIN_SIZE,
   type ConnColor,
@@ -39,6 +40,8 @@ import {
 
 type AuthMode = AccountAuth | "account";
 type EditorTab = "general" | "advanced";
+/** 连接方式：跳板机和代理只能选一个。 */
+type Route = "direct" | "jump" | "proxy";
 
 interface Form {
   kind: ConnKind;
@@ -53,6 +56,8 @@ interface Form {
   accountId: string;
   user: string;
   password: string;
+  route: Route;
+  /** 连接方式不是跳板机时保存为空，表单里保留，切回来时不用重新选。 */
   jumpId: string;
   auth: AuthMode;
   // SSH
@@ -96,6 +101,7 @@ function toForm(c?: ConnView | null): Form {
     accountId: c?.accountId ?? "",
     user: c?.user ?? DEFAULT_USER[kind],
     password: "",
+    route: c?.proxy ? "proxy" : c?.jumpId ? "jump" : "direct",
     jumpId: c?.jumpId ?? "",
     incognito: !!ssh?.incognito,
     // 新建时默认用登录用户；选了登录用户时认证方式切到“登录用户”，改回其他方式时不带入登录用户的密钥。
@@ -125,6 +131,7 @@ function validate(f: Form): Errors {
   } else if (!f.user.trim()) {
     e.user = t("editor.required");
   }
+  if (f.route === "jump" && !f.jumpId) e.jumpId = t("editor.err.jumpRequired");
   if (f.kind === "ssh") {
     if (f.auth === "key" && !f.keyId) e.keyId = t("editor.err.keyRequired");
     if (!isInt(f.keepaliveSeconds, 0, 3600)) e.keepaliveSeconds = t("editor.err.keepalive");
@@ -150,7 +157,8 @@ function toReq(f: Form, id: string): SaveConnReq {
     port: Number(f.port),
     accountId: account ? f.accountId : "",
     user: f.user.trim(),
-    jumpId: f.jumpId,
+    jumpId: f.route === "jump" ? f.jumpId : "",
+    proxy: f.route === "proxy",
   };
   if (f.kind === "rdp") {
     return {
@@ -285,6 +293,7 @@ export default function ConnEditor({
   };
 
   const rdp = f.kind === "rdp";
+  const proxy = proxyLabel(settings?.proxy);
   const useAccount = f.auth === "account";
   const usableAccounts = useMemo(() => accounts.filter((a) => accountAllows(a, f.kind)), [accounts, f.kind]);
   const account = usableAccounts.find((a) => a.id === f.accountId);
@@ -335,9 +344,9 @@ export default function ConnEditor({
     });
 
   const hasGeneralError = Boolean(errors.host || errors.port || errors.accountId || errors.user || errors.keyId);
-  const hasAdvancedError = Boolean(errors.keepaliveSeconds || errors.width || errors.height);
+  const hasAdvancedError = Boolean(errors.jumpId || errors.keepaliveSeconds || errors.width || errors.height);
   const hasCustomAdvanced =
-    Boolean(f.jumpId) ||
+    f.route !== "direct" ||
     f.production ||
     (rdp
       ? f.resolution === "fixed" || !f.clipboard
@@ -347,7 +356,7 @@ export default function ConnEditor({
     const errs = validate(f);
     setErrors(errs);
     const genErr = Boolean(errs.host || errs.port || errs.accountId || errs.user || errs.keyId);
-    const advErr = Boolean(errs.keepaliveSeconds || errs.width || errs.height);
+    const advErr = Boolean(errs.jumpId || errs.keepaliveSeconds || errs.width || errs.height);
     if (genErr && tab !== "general") setTab("general");
     else if (!genErr && advErr && tab !== "advanced") setTab("advanced");
     return Object.keys(errs).length === 0;
@@ -720,18 +729,42 @@ export default function ConnEditor({
           ) : (
             <>
               <div className="flex flex-col gap-3.5 rounded-xl border border-line bg-subtle/30 p-3.5">
-                <Field label={t("editor.jump")} hint={jumpOptions.length ? t(rdp ? "editor.jumpHintRdp" : "editor.jumpHint") : undefined}>
-                  <Select
-                    value={f.jumpId}
-                    onChange={(v) => set("jumpId", v)}
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-medium text-muted">{t("editor.route")}</span>
+                  <Segmented<Route>
+                    value={f.route}
+                    onChange={(v) => set("route", v)}
                     options={[
-                      { value: "", label: t("editor.jumpNone") },
-                      ...jumpOptions.map((c) => ({ value: c.id, label: c.name, sub: connAddress(c), icon: <Waypoints size={13} /> })),
-                      // 引用的连接已被删除时也显示出来，保存时由后端报错。
-                      ...(f.jumpId && !jumpOptions.some((c) => c.id === f.jumpId) ? [{ value: f.jumpId, label: f.jumpId }] : []),
+                      { value: "direct", label: t("editor.route.direct") },
+                      { value: "jump", label: <><Waypoints size={13} />{t("editor.route.jump")}</> },
+                      ...(proxy || conn?.proxy ? [{ value: "proxy" as const, label: <><Globe size={13} />{t("editor.route.proxy")}</> }] : []),
                     ]}
                   />
-                </Field>
+                </div>
+                {f.route === "jump" && (
+                  <Field
+                    label={t("editor.jump")}
+                    error={errors.jumpId}
+                    hint={jumpOptions.length ? t(rdp ? "editor.jumpHintRdp" : "editor.jumpHint") : t("editor.jumpEmpty")}
+                  >
+                    <Select
+                      value={f.jumpId}
+                      onChange={(v) => set("jumpId", v)}
+                      options={[
+                        { value: "", label: t("editor.jumpNone") },
+                        ...jumpOptions.map((c) => ({ value: c.id, label: c.name, sub: connAddress(c), icon: <Waypoints size={13} /> })),
+                        // 引用的连接已被删除时也显示出来，保存时由后端报错。
+                        ...(f.jumpId && !jumpOptions.some((c) => c.id === f.jumpId) ? [{ value: f.jumpId, label: f.jumpId }] : []),
+                      ]}
+                    />
+                  </Field>
+                )}
+                {f.route === "proxy" &&
+                  (proxy ? (
+                    <div className="text-xs text-muted">{t("editor.proxyHint", { proxy })}</div>
+                  ) : (
+                    <div className="text-xs text-amber-600 dark:text-amber-400">{t("editor.proxyDisabled")}</div>
+                  ))}
 
                 {rdp ? (
                   <>

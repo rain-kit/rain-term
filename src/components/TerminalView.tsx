@@ -8,7 +8,7 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { ArrowDown, ArrowUp, CaseSensitive, ClipboardPaste, Copy, X } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
-import { errorMessage, sessionApi, settingsApi } from "../lib/api";
+import { directFix, errorMessage, sessionApi, settingsApi, type DirectFix } from "../lib/api";
 import { clickMovesCursor } from "../lib/clickMove";
 import { devTimer } from "../lib/devTimer";
 import { terminalFont } from "../lib/fonts";
@@ -165,7 +165,7 @@ function TerminalView({
   const onCwdRef = useRef(onCwd);
   onCwdRef.current = onCwd;
 
-  const [status, setStatus] = useState<{ s: TermStatus; message?: string }>({ s: "connecting" });
+  const [status, setStatus] = useState<{ s: TermStatus; message?: string; fix?: DirectFix }>({ s: "connecting" });
   const statusRef = useRef(status.s);
   statusRef.current = status.s;
   const [pasting, setPasting] = useState<string | null>(null);
@@ -274,7 +274,7 @@ function TerminalView({
         }
         ended = true;
         session.current = null;
-        setStatus({ s: "closed", message: closedMessage(e) });
+        setStatus({ s: "closed", message: closedMessage(e), fix: directFix(e.error) });
       })
       .then((id) => {
         if (gen.current !== my || ended) {
@@ -292,7 +292,7 @@ function TerminalView({
         if (xt.cols && xt.rows) sessionApi.resize(id, xt.cols, xt.rows).catch(() => {});
       })
       .catch((err) => {
-        if (gen.current === my) setStatus({ s: "closed", message: errorMessage(err) });
+        if (gen.current === my) setStatus({ s: "closed", message: errorMessage(err), fix: directFix(err) });
       });
   };
 
@@ -522,6 +522,7 @@ function TerminalView({
           incognito={incognito}
           connectingText={t("terminal.connecting", { name })}
           message={status.message}
+          fix={status.fix}
           onReconnect={reconnect}
         />
       )}

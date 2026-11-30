@@ -24,7 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { memo, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
-import { ErrorCode, errorCode, errorMessage, sftpApi } from "../lib/api";
+import { directFix, ErrorCode, errorCode, errorMessage, sftpApi, type DirectFix } from "../lib/api";
 import { formatBytes, formatTime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
@@ -33,6 +33,7 @@ import type { AutoSizeEnd, DirSize, FileEntry, I18nMsg, SftpEvent, SftpOpenOptio
 import SftpPreview, { previewable } from "./SftpPreview";
 import type { TabStatus } from "./TabBar";
 import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, Input, PasswordInput, type MenuItem } from "./ui";
+import UseDirectButton from "./UseDirectButton";
 
 type TaskState = "queued" | "running" | "done" | "failed" | "cancelled";
 
@@ -150,7 +151,7 @@ function SftpPanel({
   /** 每次连接加一，旧连接迟到的消息据此丢弃。 */
   const gen = useRef(0);
   const loadSeq = useRef(0);
-  const [status, setStatus] = useState<{ s: TabStatus; message?: string }>({ s: "connecting" });
+  const [status, setStatus] = useState<{ s: TabStatus; message?: string; fix?: DirectFix }>({ s: "connecting" });
   const [home, setHome] = useState("");
   const [cwd, setCwd] = useState("");
   const cwdRef = useRef("");
@@ -369,7 +370,7 @@ function SftpPanel({
         ended = true;
         panel.current = null;
         const message = tm(e.error);
-        setStatus({ s: "closed", message });
+        setStatus({ s: "closed", message, fix: directFix(e.error) });
         setTasks((list) => list.map((x) => (finished(x.state) ? x : { ...x, state: "failed", error: message })));
       })
       .then(async (o) => {
@@ -393,7 +394,7 @@ function SftpPanel({
           if (wrong) sudoPassword.current = undefined;
           setAsking({ path, value: "", error: wrong ? errorMessage(err) : undefined });
         }
-        setStatus({ s: "closed", message: errorMessage(err) });
+        setStatus({ s: "closed", message: errorMessage(err), fix: directFix(err) });
       });
   };
 
@@ -742,6 +743,17 @@ function SftpPanel({
           <span className="min-w-0 flex-1 truncate text-red-600 dark:text-red-400" title={status.message}>
             {status.message ?? t("terminal.status.closed")}
           </span>
+          {status.fix && (
+            <UseDirectButton
+              fix={status.fix}
+              onDone={() => connect(cwdRef.current || undefined)}
+              trigger={(open) => (
+                <Button size="sm" variant="primary" onClick={open}>
+                  {t("conn.useDirect")}
+                </Button>
+              )}
+            />
+          )}
           <Button size="sm" onClick={() => connect(cwdRef.current || undefined)}>
             {t("terminal.reconnect")}
           </Button>

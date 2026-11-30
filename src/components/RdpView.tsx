@@ -2,9 +2,9 @@ import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { LoaderCircle, Maximize, Minimize, RotateCw } from "lucide-react";
+import { LoaderCircle, Maximize, Minimize, RotateCw, Unplug } from "lucide-react";
 import { memo, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { errorMessage, rdpApi, sftpApi } from "../lib/api";
+import { directFix, errorMessage, rdpApi, sftpApi, type DirectFix } from "../lib/api";
 import { devTimer } from "../lib/devTimer";
 import { formatResolution, isMac } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -15,6 +15,7 @@ import type { RdpInput, RdpNotice, RdpRemoteFiles, RdpTransfer } from "../lib/ty
 import RdpFiles, { transferActive, type RdpShare } from "./RdpFiles";
 import { ConnStatus } from "./StatusBar";
 import { Button, cx, IconButton } from "./ui";
+import UseDirectButton from "./UseDirectButton";
 
 export type RdpStatus = "connecting" | "connected" | "closed";
 
@@ -134,7 +135,7 @@ function RdpView({
     if (shown) wake();
   }, [shown]);
 
-  const [status, setStatus] = useState<{ s: RdpStatus; message?: string }>({ s: "connecting" });
+  const [status, setStatus] = useState<{ s: RdpStatus; message?: string; fix?: DirectFix }>({ s: "connecting" });
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   /** 当前连接建立时用的共享文件夹。 */
@@ -282,7 +283,7 @@ function RdpView({
           } else {
             ended = true;
             session.current = null;
-            setStatus({ s: "closed", message: n.error ? tm(n.error) : t("rdp.ended") });
+            setStatus({ s: "closed", message: n.error ? tm(n.error) : t("rdp.ended"), fix: directFix(n.error) });
             setRemoteFiles(null);
             setTransfers((l) => l.map((x) => (transferActive(x) ? { ...x, state: "failed" } : x)));
           }
@@ -299,7 +300,7 @@ function RdpView({
         if (document.activeElement === el) syncClipboard();
       })
       .catch((err) => {
-        if (gen.current === my) setStatus({ s: "closed", message: errorMessage(err) });
+        if (gen.current === my) setStatus({ s: "closed", message: errorMessage(err), fix: directFix(err) });
       });
   };
 
@@ -641,9 +642,22 @@ function RdpView({
             ) : (
               <>
                 <div className="max-w-lg break-words">{status.message}</div>
-                <Button variant="primary" icon={<RotateCw size={14} />} onClick={reconnect}>
-                  {t("terminal.reconnect")}
-                </Button>
+                <div className="flex gap-2">
+                  {status.fix && (
+                    <UseDirectButton
+                      fix={status.fix}
+                      onDone={reconnect}
+                      trigger={(open) => (
+                        <Button variant="primary" icon={<Unplug size={14} />} onClick={open}>
+                          {t("conn.useDirect")}
+                        </Button>
+                      )}
+                    />
+                  )}
+                  <Button variant={status.fix ? "secondary" : "primary"} icon={<RotateCw size={14} />} onClick={reconnect}>
+                    {t("terminal.reconnect")}
+                  </Button>
+                </div>
               </>
             )}
           </div>
@@ -656,6 +670,7 @@ function RdpView({
           name={name}
           connectingText={t("rdp.connecting", { name })}
           message={status.message}
+          fix={status.fix}
           extra={size && formatResolution(size.width, size.height)}
           onReconnect={reconnect}
         />

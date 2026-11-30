@@ -102,6 +102,7 @@ pub fn setup(
         host_keys.clone(),
         sink.clone(),
     ));
+    conns.proxy().set_config(cfg.proxy.clone());
     let tunnels = TunnelService::new(
         TunnelStore::new(data_dir.join("tunnels.json")),
         conns.clone(),

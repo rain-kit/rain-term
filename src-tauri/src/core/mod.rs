@@ -1,4 +1,5 @@
 pub mod forward;
+pub mod proxy;
 pub mod rdp;
 pub mod ssh;
 pub mod stats;

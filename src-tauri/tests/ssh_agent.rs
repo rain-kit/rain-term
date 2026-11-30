@@ -21,6 +21,7 @@ async fn agent_auth() {
         timeout: Duration::from_secs(5),
         keepalive: None,
         forwarded: false,
+        proxy: None,
     };
     let t = SshTarget {
         host: "127.0.0.1".into(),

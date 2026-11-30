@@ -7,6 +7,7 @@ pub mod keys;
 mod mobaxterm;
 pub mod monitor;
 pub mod pool;
+pub mod proxy;
 pub mod rdp;
 mod securecrt;
 pub mod session;

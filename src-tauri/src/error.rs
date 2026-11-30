@@ -102,6 +102,9 @@ pub const UPDATE_NOT_AVAILABLE: Code = Code(
 );
 pub const UPDATE_JUMP_FAILED: Code =
     Code(200006, "err.updateJumpFailed", "经跳板机访问 GitHub 失败");
+pub const PROXY_FAILED: Code = Code(200007, "err.proxyFailed", "代理不可用");
+pub const UPDATE_PROXY_FAILED: Code =
+    Code(200008, "err.updateProxyFailed", "经代理访问 GitHub 失败");
 
 // -------------------- SSH 300000 -------------------- //
 pub const SSH_CONNECT_FAILED: Code = Code(300001, "err.sshConnectFailed", "SSH 连接失败");

@@ -131,6 +131,64 @@ impl Default for TunnelConfig {
     }
 }
 
+/// 设置页“代理”分类：SSH / 远程桌面连接选了经代理时使用，配置后检查更新也经它访问。
+/// 密码不写在这里，加密保存在 secrets.json。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProxyConfig {
+    /// none/socks5/http，none 表示不使用代理；切回 none 时保留下面的内容，方便再次启用
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    /// 为空表示不认证
+    pub user: String,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        ProxyConfig {
+            kind: "none".into(),
+            host: String::new(),
+            port: 1080,
+            user: String::new(),
+        }
+    }
+}
+
+impl ProxyConfig {
+    pub fn enabled(&self) -> bool {
+        self.kind != "none"
+    }
+
+    pub fn validate(&self) -> Result<(), Msg> {
+        if !PROXY_KINDS.contains(&self.kind.as_str()) {
+            return Err(msg!(
+                "err.config.proxyKindInvalid",
+                "代理类型无效: {value}",
+                value = self.kind
+            ));
+        }
+        if !self.enabled() {
+            return Ok(());
+        }
+        if self.host.is_empty() || self.host.chars().any(char::is_whitespace) {
+            return Err(msg!("err.config.proxyHostRequired", "请填写代理地址"));
+        }
+        if self.port == 0 {
+            let port = self.port;
+            return Err(msg!("err.conn.portInvalid", "端口无效：{port}", port));
+        }
+        if self.user.len() > MAX_PROXY_CREDENTIAL {
+            return Err(msg!(
+                "err.config.proxyUserTooLong",
+                "代理用户名不能超过 {max} 个字节",
+                max = MAX_PROXY_CREDENTIAL
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// 启动和窗口行为。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -163,9 +221,13 @@ pub struct AppConfig {
     pub tools: ToolsConfig,
     pub tunnel: TunnelConfig,
     pub app: AppSection,
+    pub proxy: ProxyConfig,
 }
 
 pub const LOG_LEVELS: [&str; 4] = ["debug", "info", "warn", "error"];
+pub const PROXY_KINDS: [&str; 3] = ["none", "socks5", "http"];
+/// SOCKS5 的用户名和密码最长 255 字节（RFC 1929）。
+pub const MAX_PROXY_CREDENTIAL: usize = 255;
 #[cfg(windows)]
 pub const SHELLS: &[&str] = &["powershell", "cmd", "bash", "fish", "nushell"];
 #[cfg(not(windows))]
@@ -253,7 +315,7 @@ impl AppConfig {
         }
         check_range("terminal.fontSize", self.terminal.font_size, FONT_SIZES)?;
         check_range("terminal.scrollback", self.terminal.scrollback, SCROLLBACK)?;
-        Ok(())
+        self.proxy.validate()
     }
 
     /// 把无效的值恢复为默认值，用于读取手动改坏的配置文件。
@@ -279,6 +341,14 @@ impl AppConfig {
         }
         if !SHELLS.contains(&self.tunnel.shell.as_str()) {
             self.tunnel.shell = def.tunnel.shell;
+        }
+        if self.proxy.validate().is_err() {
+            // 保留填过的内容，只是不启用；类型本身无效时连同其他内容恢复默认。
+            if PROXY_KINDS.contains(&self.proxy.kind.as_str()) {
+                self.proxy.kind = def.proxy.kind.clone();
+            } else {
+                self.proxy = def.proxy;
+            }
         }
         let fix = |v: &mut u32, range: RangeInclusive<u32>, default: u32| {
             if !range.contains(v) {
@@ -488,6 +558,44 @@ mod tests {
             "无效的最小化方式恢复默认"
         );
         assert_eq!(cfg.tunnel, TunnelConfig::default(), "无效的终端类型恢复默认");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_defaults_and_validation() {
+        let cfg: AppConfig = serde_yaml::from_str("ui:\n    theme: dark\n").unwrap();
+        assert!(!cfg.proxy.enabled(), "旧配置没有代理时不使用代理");
+
+        let mut cfg = AppConfig::default();
+        cfg.proxy.kind = "socks5".into();
+        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyHostRequired");
+        cfg.proxy.host = "127.0.0.1".into();
+        assert!(cfg.validate().is_ok());
+        cfg.proxy.port = 0;
+        assert_eq!(cfg.validate().unwrap_err().i18n, "err.conn.portInvalid");
+        cfg.proxy.port = 7890;
+        cfg.proxy.kind = "ftp".into();
+        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyKindInvalid");
+        cfg.proxy.kind = "none".into();
+        cfg.proxy.host.clear();
+        assert!(cfg.validate().is_ok(), "不使用代理时不检查地址");
+    }
+
+    #[test]
+    fn load_disables_invalid_proxy() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            config_file(&dir),
+            "proxy:\n    kind: http\n    host: ''\n    port: 8080\n    user: u\n",
+        )
+        .unwrap();
+        let cfg = load(&dir).unwrap();
+        assert_eq!(cfg.proxy.kind, "none", "地址为空时不启用");
+        assert_eq!((cfg.proxy.port, cfg.proxy.user.as_str()), (8080, "u"), "填过的内容保留");
+
+        std::fs::write(config_file(&dir), "proxy:\n    kind: ftp\n    host: h\n").unwrap();
+        assert_eq!(load(&dir).unwrap().proxy, ProxyConfig::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 
