@@ -202,6 +202,7 @@ const zhCN = {
   "conn.groupExists": "已有同名分组",
   "conn.newInGroup": "在此分组新建连接",
   "conn.deleteGroup": "删除分组",
+  "conn.groupDragHint": "点击折叠或展开，拖动调整分组顺序",
   "conn.search": "搜索名称、地址、分组",
   "conn.import": "导入",
   "conn.importOthers": "从其他终端导入",

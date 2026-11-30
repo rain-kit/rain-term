@@ -204,6 +204,7 @@ const zhTW: Messages = {
   "conn.groupExists": "已有同名分組",
   "conn.newInGroup": "在此分組新增連線",
   "conn.deleteGroup": "刪除分組",
+  "conn.groupDragHint": "點擊摺疊或展開，拖曳調整分組順序",
   "conn.search": "搜尋名稱、位址、分組",
   "conn.import": "匯入",
   "conn.importOthers": "從其他終端匯入",

@@ -206,6 +206,7 @@ const en: Messages = {
   "conn.groupExists": "A group with this name already exists",
   "conn.newInGroup": "New connection in this group",
   "conn.deleteGroup": "Delete group",
+  "conn.groupDragHint": "Click to collapse or expand, drag to reorder groups",
   "conn.search": "Search name, address, group",
   "conn.import": "Import",
   "conn.importOthers": "Import from another terminal",

@@ -1,7 +1,7 @@
 import { Cable, ChevronRight, CopyPlus, Download, FileInput, FolderInput, FolderPlus, Globe, Import, MoreHorizontal, Pencil, Play, Plus, Search, Trash2, Upload, Waypoints, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import { connApi } from "../lib/api";
-import { loadGroups, saveGroups } from "../lib/groups";
+import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups } from "../lib/groups";
 import { colorClass, connAddress, isIncognito, jumpRef } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useConns, useToast, useTunnels } from "../lib/store";
@@ -80,6 +80,9 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
   /** 拖动中的连接、临时顺序、原分组和要放进的分组。 */
   const [drag, setDrag] = useState<{ id: string; order: string[]; from: string; group: string } | null>(null);
   const [storedGroups, setStoredGroups] = useState(loadGroups);
+  const [groupOrder, setGroupOrder] = useState(loadGroupOrder);
+  /** 拖动中的分组和临时的分组顺序。 */
+  const [groupDrag, setGroupDrag] = useState<{ name: string; order: string[] } | null>(null);
   const [naming, setNaming] = useState(false);
   const [groupName, setGroupName] = useState("");
   const [groupError, setGroupError] = useState("");
@@ -120,7 +123,7 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
     return list;
   }, [shown, filtered, drag]);
 
-  // 显式新建的分组排在前面，没有连接时也显示；其余分组仍按连接里的顺序。
+  // 显式新建的分组没有连接时也显示。分组按拖动排好的顺序，没排过的在后面：先是显式新建的，再按连接里的顺序；未分组的放最后。
   const rows = useMemo(() => {
     const qn = q.trim().toLowerCase();
     const byGroup = new Map(groups);
@@ -133,11 +136,16 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
       seen.add(name);
     }
     for (const [g, items] of groups) {
-      if (g && seen.has(g)) continue;
+      if (!g || seen.has(g)) continue;
       list.push([g, items]);
     }
+    const order = groupDrag?.order ?? groupOrder;
+    const rank = new Map(order.map((g, i) => [g, i]));
+    list.sort(([a], [b]) => (rank.get(a) ?? order.length) - (rank.get(b) ?? order.length));
+    const ungrouped = byGroup.get("");
+    if (ungrouped) list.push(["", ungrouped]);
     return list;
-  }, [groups, storedGroups, q]);
+  }, [groups, storedGroups, q, groupOrder, groupDrag]);
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
 
@@ -149,16 +157,28 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
 
   const openNew = (group?: string) => setEditor({ open: true, conn: null, group });
 
+  const saveOrder = (order: string[]) => {
+    setGroupOrder(order);
+    saveGroupOrder(order);
+  };
+  const namedRows = () => rowsRef.current.map(([g]) => g).filter(Boolean);
+
+  // 新建的分组放在最后（未分组之前），并滚动到能看见。
   const addGroup = (name: string) => {
-    const next = [name, ...storedGroups.filter((g) => g !== name)];
+    const next = [...storedGroups.filter((g) => g !== name), name];
     setStoredGroups(next);
     saveGroups(next);
+    saveOrder([...namedRows().filter((g) => g !== name), name]);
+    requestAnimationFrame(() =>
+      listRef.current?.querySelector(`[data-group-box="${CSS.escape(name)}"]`)?.scrollIntoView({ block: "nearest" }),
+    );
   };
 
   const removeGroup = (name: string) => {
     const next = storedGroups.filter((g) => g !== name);
     setStoredGroups(next);
     saveGroups(next);
+    if (groupOrder.includes(name)) saveOrder(groupOrder.filter((g) => g !== name));
   };
 
   const submitGroup = () => {
@@ -284,6 +304,55 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
     };
   }, [conns, byId, reorder, move]);
 
+  // 拖动分组标题调整分组顺序，经过别的分组就换到它的位置；松开后连接的保存顺序也按分组排好。未分组固定在最后。
+  const groupPointer = useRef<{ name: string; x: number; y: number; order: string[] | null } | null>(null);
+  /** 刚拖完分组时松开鼠标会触发标题的点击，不能当成折叠。 */
+  const groupDragged = useRef(false);
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const p = groupPointer.current;
+      if (!p) return;
+      if (!p.order) {
+        if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < DRAG_THRESHOLD) return;
+        p.order = namedRows();
+        setGroupDrag({ name: p.name, order: p.order });
+      }
+      const over = document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>("[data-group-box]")?.dataset.groupBox;
+      if (!over || over === p.name) return;
+      const { order } = p;
+      const next = order.filter((g) => g !== p.name);
+      next.splice(next.indexOf(over) + (order.indexOf(over) > order.indexOf(p.name) ? 1 : 0), 0, p.name);
+      p.order = next;
+      setGroupDrag({ name: p.name, order: next });
+    };
+    const end = (commit: boolean) => () => {
+      const p = groupPointer.current;
+      groupPointer.current = null;
+      if (!p?.order) return;
+      setGroupDrag(null);
+      groupDragged.current = true;
+      setTimeout(() => (groupDragged.current = false));
+      if (!commit) return;
+      const order = p.order;
+      saveOrder(order);
+      const rank = new Map(order.map((g, i) => [g, i]));
+      const at = (c: ConnView) => (c.group ? (rank.get(c.group) ?? order.length) : order.length + 1);
+      const ids = [...conns].sort((a, b) => at(a) - at(b)).map((c) => c.id);
+      if (ids.some((id, i) => id !== conns[i].id)) reorder(ids);
+    };
+    const [up, cancel] = [end(true), end(false)];
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [conns, reorder]);
+
   const dragProps = (c: ConnView): HTMLAttributes<HTMLDivElement> => {
     if (searching) return {};
     return {
@@ -344,7 +413,7 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
 
   return (
     <aside
-      className={cx("relative flex min-w-0 shrink-0 flex-col border-r border-line bg-surface/60", drag && "cursor-grabbing")}
+      className={cx("relative flex min-w-0 shrink-0 flex-col border-r border-line bg-surface/60", (drag || groupDrag) && "cursor-grabbing")}
       style={{ width: `${width * 100}%` }}
     >
       <ResizeHandle spec={WIDTH} side="right" size={width} onChange={setWidth} onCommit={commitWidth} />
@@ -410,8 +479,28 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
             const folded = collapsed.has(g) && !searching;
             const target = !!drag && drag.group === g && drag.group !== drag.from;
             return (
-              <div key={g || "ungrouped"} className={cx("group/g mb-1 rounded-lg", target && "bg-accent/10 ring-1 ring-accent/40")}>
-                <div data-group={g} className="flex items-center gap-0.5 rounded-md pr-0.5 text-[11px] font-semibold tracking-wide text-muted">
+              <div
+                key={g || "ungrouped"}
+                data-group-box={g}
+                className={cx(
+                  "group/g mb-1 rounded-lg",
+                  target && "bg-accent/10 ring-1 ring-accent/40",
+                  groupDrag?.name === g && "bg-subtle opacity-60",
+                )}
+              >
+                <div
+                  data-group={g}
+                  title={g && !searching ? t("conn.groupDragHint") : undefined}
+                  onPointerDown={(e) => {
+                    if (g && !searching && e.button === 0) groupPointer.current = { name: g, x: e.clientX, y: e.clientY, order: null };
+                  }}
+                  onClickCapture={(e) => {
+                    if (!groupDragged.current) return;
+                    e.stopPropagation();
+                    e.preventDefault();
+                  }}
+                  className="flex items-center gap-0.5 rounded-md pr-0.5 text-[11px] font-semibold tracking-wide text-muted select-none"
+                >
                   <button
                     className="flex min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 py-1 text-left hover:text-ink"
                     onClick={() => toggleGroup(g)}

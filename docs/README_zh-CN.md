@@ -10,6 +10,22 @@ Languages: [English](../README.md) · 简体中文 · [繁體中文](./README_zh
 [![Downloads](https://img.shields.io/github/downloads/rain-kit/rain-term/total?style=flat-square)](https://github.com/rain-kit/rain-term/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue?style=flat-square)
 
+<p align="center">
+  <img src="./images/screenshot-en.png" alt="Rain Term 英文界面" width="100%">
+  <br>
+  <sub>English</sub>
+</p>
+<p align="center">
+  <img src="./images/screenshot-zh-CN.png" alt="Rain Term 简体中文界面" width="100%">
+  <br>
+  <sub>简体中文</sub>
+</p>
+<p align="center">
+  <img src="./images/screenshot-zh-TW.png" alt="Rain Term 繁体中文界面" width="100%">
+  <br>
+  <sub>繁體中文</sub>
+</p>
+
 ## 安装
 
 请到[发布页面](https://github.com/rain-kit/rain-term/releases)下载对应平台的安装包。
