@@ -146,7 +146,7 @@ pub struct AppSection {
 impl Default for AppSection {
     fn default() -> Self {
         AppSection {
-            close_to_tray: true,
+            close_to_tray: false,
             minimize_action: "minimize".into(),
             silent_start: false,
         }
@@ -435,16 +435,16 @@ mod tests {
             !cfg.tools.sftp.edit_files,
             "旧配置没有 editFiles 时不能编辑"
         );
-        assert!(cfg.app.close_to_tray, "关闭窗口默认留在托盘");
+        assert!(!cfg.app.close_to_tray, "关闭窗口默认退出程序");
         assert_eq!(cfg.app.minimize_action, "minimize");
         assert!(!cfg.app.silent_start);
 
         let cfg: AppConfig = serde_yaml::from_str(
-            "app:\n    silentStart: true\n    closeToTray: false\n    minimizeAction: close\n",
+            "app:\n    silentStart: true\n    closeToTray: true\n    minimizeAction: close\n",
         )
         .unwrap();
         assert!(cfg.app.silent_start);
-        assert!(!cfg.app.close_to_tray);
+        assert!(cfg.app.close_to_tray);
         assert_eq!(cfg.app.minimize_action, "close");
 
         let cfg: AppConfig =
