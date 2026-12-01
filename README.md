@@ -2,7 +2,7 @@
 
 # Rain Term
 
-A lightweight SSH and remote desktop client built with Tauri: tabbed terminals, Windows remote desktop (RDP), jump hosts, SFTP and SSH tunnels.
+A lightweight SSH and remote desktop client built with Tauri: tabbed terminals, Windows remote desktop (RDP), jump hosts, an outbound proxy, SFTP and SSH tunnels.
 
 Languages: English · [简体中文](./docs/README_zh-CN.md) · [繁體中文](./docs/README_zh-TW.md)
 
@@ -45,37 +45,42 @@ When you run a newer Windows installer over an existing installation, it recomme
 
 ## Features
 
-- **Connection management**: groups, color labels, notes, search, drag-to-reorder and duplicate. Import and export connections, or import from FinalShell and MobaXterm.
+- **Connection management**: groups, color labels, notes, search, drag-to-reorder connections and groups, and duplicate. Test a connection before saving. Export everything (connections, keys, users, tunnels and settings) or a single connection; private keys and passwords are encrypted with the export password. Import from FinalShell and MobaXterm, or from an OpenSSH config, Xshell and SecureCRT (those three do not import passwords).
+- **Keys and login users**: import a private key (OpenSSH, PEM or PuTTY `.ppk`, with an optional passphrase) and store it encrypted in the app. Save a login user with a password or a key and reuse it across connections; editing the user updates every connection that uses it. A connection authenticates with a login user, a password, or a private key.
 - **Terminal**
   - Open as many tabs as you like; tabs to the same server share one SSH connection.
-  - Copy on select, right-click paste, `Ctrl+Shift+C` / `V`, search with `Ctrl+Shift+F`, and clickable links.
+  - Right-click to copy or paste, `Ctrl+Shift+C` / `V`, search with `Ctrl+Shift+F`, and clickable links. In full-screen programs such as vim and nano, a click can move the cursor.
   - Correct width for CJK characters and emoji; `vim`, `top` and `htop` render properly. WebGL rendering, with a fallback when WebGL is unavailable.
-  - Shows why a session ended and the exit code, with one-click reconnect. Keepalive detects dropped connections.
+  - Shows why a session ended and the exit code; press Enter or use the button to reconnect. Keepalive detects dropped connections.
+  - A server status panel (Linux only) shows CPU, memory, swap, disk, load, network speed, uptime and the busiest processes.
   - Quick connect with `Ctrl+Shift+K` (`⌘K` on macOS). Tabs from the last session are restored on restart, without connecting automatically.
-- **Remote desktop (RDP)**: open Windows remote desktops in tabs with Network Level Authentication. The resolution follows the tab size, text can be copied and pasted both ways, and the toolbar sends `Ctrl+Alt+Del` and the Windows key. Server certificates are confirmed on first connection.
-- **Jump hosts**: connect through one or more jump hosts, for terminals and remote desktops alike. Each hop's fingerprint is verified, and errors tell you which hop failed.
+- **Remote desktop (RDP)**: open Windows remote desktops in tabs with Network Level Authentication. The resolution follows the tab size or stays fixed, with fullscreen. Text can be copied and pasted both ways, and the toolbar sends `Ctrl+Alt+Del` and the Windows key. Server certificates are confirmed on first connection and again if they change. Share a local folder with the remote desktop, or transfer files by copy-paste and drag-and-drop.
+- **Jump hosts**: connect through one or more jump hosts, for terminals, SFTP and remote desktops. Each hop's fingerprint is verified, and errors tell you which hop failed.
+- **Outbound proxy**: set a SOCKS5 or HTTP proxy, with an optional username and password, and test it. Each connection uses a direct connection, a jump host, or the proxy. Terminals, SFTP, tunnels and remote desktops follow that choice. With a proxy configured, update checks go through it as well.
 - **SFTP**
-  - Shares the terminal's connection. Browsing stays smooth even in folders with tens of thousands of files.
-  - Create folders, rename, delete and copy paths.
+  - Opens in the terminal sidebar and shares its connection. Browsing stays smooth even in folders with tens of thousands of files.
+  - Create folders, rename, delete and copy paths. Preview text files, and edit and save them when editing is enabled.
   - Upload and download files and whole folders, or drag files in from your system. Transfers are queued with progress and speed, can be cancelled at any time, and incomplete files are removed. Uploading over an existing file or folder asks for confirmation first.
+  - Open as root with sudo, follow the terminal's current directory, and show folder sizes.
 - **SSH tunnels**
-  - Local (`-L`), remote (`-R`) and dynamic (`-D`, SOCKS5 / HTTP proxy with optional authentication) forwarding over any saved SSH connection, including ones behind jump hosts.
-  - Start with the app, reconnect automatically, and keep running in the tray. Editing the connection restarts its running tunnels.
+  - Local (`-L`), remote (`-R`) and dynamic (`-D`, SOCKS5 / HTTP proxy with optional authentication) forwarding over any saved SSH connection, including ones behind a jump host or the outbound proxy.
+  - Start with the app, reconnect automatically, and keep running in the tray. Editing the connection restarts its running tunnels. Create one from a connection's context menu, and copy a terminal proxy command.
   - Live and daily traffic charts, active connections you can close, and the app log.
-- **Flexible authentication**: password, private key (with passphrase), or the system SSH agent.
 - **Safe by default**
   - Server fingerprints are verified on first connection and saved. Connections are refused if the fingerprint changes. Fingerprints in `~/.ssh/known_hosts` are trusted as well.
-  - Passwords are stored encrypted on your device, separate from connection configs, and never in exported files.
+  - Passwords and private keys are stored encrypted on your device, separate from connection configs. Exported files encrypt them with the export password.
   - Mark a connection as production: it is shown in red, and pasting anything into its terminal asks for confirmation. Pasting multi-line text into any terminal asks too.
-- **Personalization**: terminal font, size, color schemes (One Dark, Dracula, Nord, Solarized and more), cursor style and scrollback; light / dark / system theme; English, Simplified Chinese and Traditional Chinese.
-- **More**: system tray with recent connections and tunnel controls, in-app updates.
+  - Incognito mode keeps this session's commands out of the server's history file.
+- **Personalization**: terminal font (installed fonts, with a preview), size, color schemes (One Dark, Dracula, Nord, Solarized and more), cursor style and scrollback; light / dark / system theme; English, Simplified Chinese and Traditional Chinese.
+- **More**: system tray with recent connections and tunnel controls; optional launch at login, silent start, and close-to-tray. In-app updates, directly, through the configured proxy, or through an SSH server you pick.
 
 ## Privacy
 
 Rain Term has no telemetry and does not collect personal data. All data stays on your own device. It only makes these network connections:
 
-- To the SSH servers (and jump hosts) you connect to.
-- To GitHub, to check for updates: the app requests the latest release information from `api.github.com` after launch and every 6 hours. The request carries only the app version. When you choose to update, the installer is downloaded from GitHub Releases. GitHub sees your IP address as with any web request; see the [GitHub Privacy Statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
+- To the SSH servers, jump hosts and remote desktops you connect to.
+- To the SOCKS5 or HTTP proxy you configure, when a connection or an update check uses it.
+- To GitHub, to check for updates: the app requests the latest release information from `api.github.com` after launch and every 6 hours. The request carries only the app version. When a proxy is enabled, this request goes through it; you can also send the check and the download through an SSH server. When you choose to update, the installer is downloaded from GitHub Releases. GitHub sees your IP address as with any web request; see the [GitHub Privacy Statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
 
 ## Development
 
