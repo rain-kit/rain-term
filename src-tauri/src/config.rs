@@ -98,7 +98,7 @@ pub struct SftpToolsConfig {
     pub sudo: bool,
     /// SFTP 跟随终端目录：打开终端时注入报告当前目录的命令
     pub follow_terminal: bool,
-    /// 服务器有 GNU du 时，进入目录自动统计子目录大小；默认开启
+    /// 服务器有 GNU du 时，进入目录自动统计子目录大小；默认关闭
     pub auto_dir_size: bool,
     /// 预览窗口里可以修改完整读入的文本文件并保存回服务器
     pub edit_files: bool,
@@ -109,7 +109,7 @@ impl Default for SftpToolsConfig {
         SftpToolsConfig {
             sudo: false,
             follow_terminal: false,
-            auto_dir_size: true,
+            auto_dir_size: false,
             edit_files: false,
         }
     }
@@ -497,10 +497,10 @@ mod tests {
         assert!(!cfg.tools.enhance.click_moves_cursor, "增强功能默认关闭");
         assert!(!cfg.tools.sftp.sudo, "SFTP 默认不用 sudo");
         assert!(!cfg.tools.sftp.follow_terminal, "SFTP 默认不跟随终端目录");
-        assert!(cfg.tools.sftp.auto_dir_size, "默认自动统计目录大小");
+        assert!(!cfg.tools.sftp.auto_dir_size, "默认不自动统计目录大小");
         let cfg: AppConfig =
             serde_yaml::from_str("tools:\n    sftp:\n        sudo: true\n").unwrap();
-        assert!(cfg.tools.sftp.auto_dir_size, "旧配置没有这一项时也默认开启");
+        assert!(!cfg.tools.sftp.auto_dir_size, "旧配置没有这一项时也默认关闭");
         assert!(
             !cfg.tools.sftp.edit_files,
             "旧配置没有 editFiles 时不能编辑"

@@ -269,7 +269,7 @@ async fn jump_disconnect_closes_session() {
     let closed: Closed = tokio::time::timeout(WAIT, async {
         loop {
             match rx.recv().await {
-                Some(SessionEvent::Output(_)) => continue,
+                Some(SessionEvent::Output(_) | SessionEvent::Skipped(_)) => continue,
                 Some(SessionEvent::Closed(c)) => return c,
                 None => panic!("没有收到 Closed"),
             }

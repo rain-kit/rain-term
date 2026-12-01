@@ -201,7 +201,7 @@ function SftpPanel({
   const sftpTools = useSettings().settings?.tools.sftp;
   const globalSudo = !!sftpTools?.sudo;
   const follow = !!sftpTools?.followTerminal;
-  const autoSize = sftpTools?.autoDirSize ?? true;
+  const autoSize = !!sftpTools?.autoDirSize;
   const editFiles = !!sftpTools?.editFiles;
   const defaultSudo = conn?.kind === "ssh" && (conn.sftpSudo === "on" || (conn.sftpSudo !== "off" && globalSudo));
   const asRoot = sudo ?? defaultSudo;

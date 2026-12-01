@@ -169,10 +169,11 @@ export const sessionApi = {
    * 输出处理完后要调用 ack，否则后端发出约 1MB 未确认的输出后会暂停。
    */
   open: (connId: string, cols: number, rows: number, onEvent: (e: SessionEvent) => void) => {
-    const ch = new Channel<ArrayBuffer | number[] | SessionClosed>();
+    const ch = new Channel<ArrayBuffer | number[] | SessionClosed | { skipped: number }>();
     ch.onmessage = (m) => {
       if (m instanceof ArrayBuffer) onEvent({ type: "output", data: new Uint8Array(m) });
       else if (Array.isArray(m)) onEvent({ type: "output", data: Uint8Array.from(m) });
+      else if ("skipped" in m) onEvent({ type: "skipped", bytes: m.skipped });
       else onEvent({ type: "closed", ...m });
     };
     return invoke<string>("session_open", { connId, cols, rows, onEvent: ch });

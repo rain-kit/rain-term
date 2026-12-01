@@ -30,6 +30,7 @@ const zhTW: Messages = {
   "terminal.exited": "工作階段已結束",
   "terminal.exitCode": "工作階段已結束（結束代碼 {code}）",
   "terminal.exitSignal": "工作階段已結束（訊號 {signal}）",
+  "terminal.skipped": "輸出太多來不及顯示，已略過 {size}",
   "terminal.reconnect": "重新連線",
   "status.connected": "已連線 {name}",
   "status.incognito": "無痕模式",

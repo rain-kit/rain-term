@@ -20,7 +20,8 @@ pub async fn hostkey_answer(s: S<'_>, request_id: String, accept: bool) -> ApiRe
     s.host_keys.answer(&request_id, accept)
 }
 
-/// 打开终端会话，返回会话 ID。输出以原始字节（前端收到 ArrayBuffer）推到 on_event，
+/// 打开终端会话，返回会话 ID。输出以原始字节（前端收到 ArrayBuffer）推到 on_event；
+/// 积压超限丢掉输出时推 JSON {"skipped": 字节数}；
 /// 会话结束时最后推一条 JSON（Closed）；用户主动关闭时不推。
 #[tauri::command]
 pub async fn session_open(
@@ -33,6 +34,9 @@ pub async fn session_open(
     let sink: SessionSink = Box::new(move |ev| {
         let body = match ev {
             SessionEvent::Output(data) => InvokeResponseBody::Raw(data),
+            SessionEvent::Skipped(n) => {
+                InvokeResponseBody::Json(serde_json::json!({ "skipped": n }).to_string())
+            }
             SessionEvent::Closed(c) => {
                 InvokeResponseBody::Json(serde_json::to_string(&c).unwrap_or_default())
             }

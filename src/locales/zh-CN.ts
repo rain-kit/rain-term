@@ -28,6 +28,7 @@ const zhCN = {
   "terminal.exited": "会话已结束",
   "terminal.exitCode": "会话已结束（退出码 {code}）",
   "terminal.exitSignal": "会话已结束（信号 {signal}）",
+  "terminal.skipped": "输出太多来不及显示，已跳过 {size}",
   "terminal.reconnect": "重新连接",
   "status.connected": "已连接 {name}",
   "status.incognito": "无痕模式",

@@ -12,6 +12,7 @@ import { directFix, errorMessage, sessionApi, settingsApi, type DirectFix } from
 import { clickMovesCursor } from "../lib/clickMove";
 import { devTimer } from "../lib/devTimer";
 import { terminalFont } from "../lib/fonts";
+import { formatBytes } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
 import { useSettings, useToast } from "../lib/store";
@@ -92,30 +93,48 @@ function osc7Path(data: string) {
 }
 
 let webglBroken = false;
+/** 这么长时间里连续丢失 WEBGL_MAX_LOSSES 次上下文，就不再重建，改用 DOM 渲染。 */
+const WEBGL_LOSS_WINDOW = 60_000;
+const WEBGL_MAX_LOSSES = 3;
+const webglLosses: number[] = [];
 
 /**
  * 只给正在显示的终端开 WebGL：每个 WebGL 上下文占几十 MB，
  * 而且浏览器同时最多保留约 16 个，超出时最早的会丢失。
+ * 上下文丢失（显卡驱动重置、睡眠唤醒）后，keep() 仍为真就在下一帧重建，否则一直停在慢得多的 DOM 渲染上。
  */
-function setWebgl(xt: Terminal, gl: { current: WebglAddon | null }, on: boolean) {
+function setWebgl(xt: Terminal, gl: { current: WebglAddon | null }, on: boolean, keep: (xt: Terminal) => boolean) {
   if (!on) {
     gl.current?.dispose();
     gl.current = null;
     return;
   }
   if (gl.current || webglBroken) return;
+  let addon: WebglAddon;
   try {
-    const addon = new WebglAddon();
-    addon.onContextLoss(() => {
-      addon.dispose();
-      if (gl.current === addon) gl.current = null;
-    });
+    addon = new WebglAddon();
     xt.loadAddon(addon);
-    gl.current = addon;
   } catch {
     // 不支持 WebGL 时使用默认的 DOM 渲染。
     webglBroken = true;
+    return;
   }
+  gl.current = addon;
+  addon.onContextLoss(() => {
+    if (gl.current !== addon) return;
+    gl.current = null;
+    addon.dispose();
+    const now = Date.now();
+    while (webglLosses.length && now - webglLosses[0] > WEBGL_LOSS_WINDOW) webglLosses.shift();
+    webglLosses.push(now);
+    if (webglLosses.length >= WEBGL_MAX_LOSSES) {
+      webglBroken = true;
+      return;
+    }
+    requestAnimationFrame(() => {
+      if (keep(xt)) setWebgl(xt, gl, true, keep);
+    });
+  });
 }
 
 /** 一个 SSH 终端标签：xterm 加上后端会话，断开后可以重新连接。 */
@@ -149,6 +168,8 @@ function TerminalView({
   const gl = useRef<WebglAddon | null>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
+  /** 终端实例还在且正在显示：只有这时才重建丢失的 WebGL。 */
+  const keepWebgl = (xt: Terminal) => term.current === xt && activeRef.current;
   const session = useRef<string | null>(null);
   /** 每次连接加一，旧连接迟到的消息据此丢弃。 */
   const gen = useRef(0);
@@ -272,6 +293,19 @@ function TerminalView({
           }
           return;
         }
+        if (e.type === "skipped") {
+          // 后端积压超限丢掉了一段输出；提示排在原来的位置，不计入需要确认的字节数。
+          const text = `\x1b[0m\r\n\x1b[90m${t("terminal.skipped", { size: formatBytes(e.bytes) })}\x1b[0m\r\n`;
+          const data = new TextEncoder().encode(text);
+          if (!activeRef.current || stash.length) {
+            stash.push({ data, acked: true });
+            stashed += data.length;
+            if (activeRef.current) startDrain();
+          } else {
+            xt.write(data);
+          }
+          return;
+        }
         ended = true;
         session.current = null;
         setStatus({ s: "closed", message: closedMessage(e), fix: directFix(e.error) });
@@ -364,8 +398,8 @@ function TerminalView({
       return true;
     });
     xt.open(el);
-    setWebgl(xt, gl, activeRef.current);
     term.current = xt;
+    setWebgl(xt, gl, activeRef.current, keepWebgl);
     fit.current = fitAddon;
     search.current = searchAddon;
 
@@ -439,9 +473,9 @@ function TerminalView({
       clickMove.dispose();
       if (session.current) sessionApi.close(session.current).catch(() => {});
       session.current = null;
-      setWebgl(xt, gl, false);
-      xt.dispose();
       term.current = null;
+      setWebgl(xt, gl, false, keepWebgl);
+      xt.dispose();
     };
   }, [connId]);
 
@@ -455,7 +489,7 @@ function TerminalView({
 
   // 切换到这个标签时开 WebGL、重新适配尺寸、写入隐藏期间的输出并聚焦；切走时释放 WebGL。
   useEffect(() => {
-    if (term.current) setWebgl(term.current, gl, active);
+    if (term.current) setWebgl(term.current, gl, active, keepWebgl);
     if (!active) return;
     const id = requestAnimationFrame(() => {
       if (box.current && box.current.clientWidth > 0) fit.current?.fit();

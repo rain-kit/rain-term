@@ -1,6 +1,6 @@
 //! 终端会话：同一连接的多个标签共用连接池里的一条 SSH 连接，每个标签一个 channel。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,9 +23,11 @@ use crate::util::new_id;
 /// 距上次发送已超过 FLUSH_INTERVAL 时，新到的第一包直接发出，打字回显不用等。
 pub const FLUSH_BYTES: usize = 32 * 1024;
 pub const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
-/// 已发给前端、还没确认处理完的字节数达到它时暂停读取，前端处理不过来时内存不会一直涨。
-/// 暂停期间同一条 SSH 连接上的其他会话也会停住（russh 在连接的主循环里等待 channel 有空位）。
+/// 已发给前端、还没确认处理完的字节数达到它时暂停发送，剩下的留在积压里。
 pub const MAX_UNACKED: usize = 1024 * 1024;
+/// 每个会话积压的输出上限，超出时丢掉最早的。
+/// 读取不能停：russh 在连接的主循环里等 channel 有空位，一停同一条连接上的其他会话和键盘输入都会卡住。
+pub const MAX_BACKLOG: usize = 16 * 1024 * 1024;
 /// channel 没有退出状态就结束、且 SSH 连接已断时，等断开原因的最长时间。
 const REASON_GRACE: Duration = Duration::from_millis(500);
 /// 关闭会话时给服务器发 EOF / close 的最长等待时间。
@@ -57,6 +59,8 @@ pub struct Closed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
     Output(Vec<u8>),
+    /// 积压超过 MAX_BACKLOG，丢掉了这么多字节输出；排在被丢掉的那段之后的输出前面。
+    Skipped(usize),
     /// 一定是最后一条。
     Closed(Closed),
 }
@@ -70,10 +74,112 @@ struct Flow {
     acked: Notify,
 }
 
+/// 从 SSH 读出、还没发给前端的输出。
+#[derive(Default)]
+struct Inbox {
+    state: Mutex<InboxState>,
+    ready: Notify,
+}
+
+#[derive(Default)]
+struct InboxState {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// 丢掉了、还没告诉前端的字节数。
+    skipped: usize,
+    exit: Option<ExitStatus>,
+    /// channel 已经读完。
+    ended: bool,
+}
+
+enum Incoming {
+    Output(Vec<u8>),
+    Skipped(usize),
+    Eof,
+}
+
+impl Inbox {
+    fn push(&self, data: Vec<u8>) {
+        let mut s = self.state.lock().unwrap();
+        s.bytes += data.len();
+        s.chunks.push_back(data);
+        if s.bytes > MAX_BACKLOG {
+            s.trim();
+        }
+        drop(s);
+        self.ready.notify_one();
+    }
+
+    fn end(&self) {
+        self.state.lock().unwrap().ended = true;
+        self.ready.notify_one();
+    }
+
+    fn set_exit(&self, s: ExitStatus) {
+        self.state.lock().unwrap().exit = Some(s);
+    }
+
+    fn take_exit(&self) -> Option<ExitStatus> {
+        self.state.lock().unwrap().exit.take()
+    }
+
+    fn pending(&self) -> usize {
+        self.state.lock().unwrap().bytes
+    }
+
+    /// 取出下一条；没有时等待。取出是同步完成的，在 select! 里被取消也不会丢数据。
+    async fn recv(&self) -> Incoming {
+        loop {
+            {
+                let mut s = self.state.lock().unwrap();
+                if s.skipped > 0 {
+                    return Incoming::Skipped(std::mem::take(&mut s.skipped));
+                }
+                if let Some(d) = s.chunks.pop_front() {
+                    s.bytes -= d.len();
+                    return Incoming::Output(d);
+                }
+                if s.ended {
+                    return Incoming::Eof;
+                }
+            }
+            self.ready.notified().await;
+        }
+    }
+}
+
+impl InboxState {
+    /// 从最早的开始丢，直到不超过上限；丢到一行中间时再丢到下一行开头，不从半行或半个字符接着显示。
+    fn trim(&mut self) {
+        let mut at_line_start = true;
+        while self.bytes > MAX_BACKLOG {
+            let Some(d) = self.chunks.pop_front() else { break };
+            self.bytes -= d.len();
+            self.skipped += d.len();
+            at_line_start = d.last() == Some(&b'\n');
+        }
+        if at_line_start {
+            return;
+        }
+        let Some(front) = self.chunks.front_mut() else {
+            return;
+        };
+        if let Some(i) = front.iter().position(|&b| b == b'\n') {
+            front.drain(..=i);
+            self.bytes -= i + 1;
+            self.skipped += i + 1;
+            if front.is_empty() {
+                self.chunks.pop_front();
+            }
+        }
+    }
+}
+
 struct Session {
     writer: Arc<ShellWriter>,
     cancel: CancellationToken,
     flow: Arc<Flow>,
+    inbox: Arc<Inbox>,
 }
 
 pub struct SessionService {
@@ -137,6 +243,7 @@ impl SessionService {
         let id = new_id();
         let cancel = CancellationToken::new();
         let flow = Arc::new(Flow::default());
+        let inbox = Arc::new(Inbox::default());
         let writer = Arc::new(writer);
         self.sessions.lock().unwrap().insert(
             id.clone(),
@@ -144,14 +251,17 @@ impl SessionService {
                 writer,
                 cancel: cancel.clone(),
                 flow: flow.clone(),
+                inbox: inbox.clone(),
             },
         );
         info!(conn = %conn.name, session = %id, "终端会话已打开");
 
+        read_all(reader, inbox.clone(), cancel.clone());
         let svc = self.clone();
         let (sid, name) = (id.clone(), conn.name.clone());
         tokio::spawn(async move {
-            let closed = pump(reader, &sink, &client, &flow, &cancel).await;
+            let closed = pump(&inbox, &sink, &client, &flow, &cancel).await;
+            cancel.cancel();
             match &closed {
                 None => info!(conn = %name, session = %sid, "终端会话已关闭"),
                 Some(c) => match &c.error {
@@ -234,6 +344,12 @@ impl SessionService {
     pub fn session_count(&self) -> usize {
         self.sessions.lock().unwrap().len()
     }
+
+    /// 已从 SSH 读出、还在积压里没发给前端的字节数。
+    pub fn pending(&self, id: &str) -> usize {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.get(id).map_or(0, |s| s.inbox.pending())
+    }
 }
 
 async fn start_shell(
@@ -276,9 +392,29 @@ fn cd_command(dir: &str) -> String {
     format!("cd {arg}\r")
 }
 
-/// 把 shell 输出合并后推给 sink，直到会话结束；用户关闭时返回 None。
+/// 一直从 channel 读到结束，放进积压；前端处理得慢也不停。
+fn read_all(mut reader: ShellReader, inbox: Arc<Inbox>, cancel: CancellationToken) {
+    tokio::spawn(async move {
+        loop {
+            let ev = tokio::select! {
+                _ = cancel.cancelled() => return,
+                ev = reader.next() => ev,
+            };
+            match ev {
+                Some(ShellEvent::Output(d)) => inbox.push(d),
+                Some(ShellEvent::Exit(s)) => inbox.set_exit(s),
+                None => {
+                    inbox.end();
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// 把积压的输出合并后推给 sink，直到会话结束；用户关闭时返回 None。
 async fn pump(
-    mut reader: ShellReader,
+    inbox: &Inbox,
     sink: &SessionSink,
     client: &Client,
     flow: &Flow,
@@ -287,7 +423,6 @@ async fn pump(
     let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_BYTES);
     let mut deadline: Option<Instant> = None;
     let mut last_flush: Option<Instant> = None;
-    let mut exit = None;
     let flush = |buf: &mut Vec<u8>| {
         if !buf.is_empty() {
             let data = std::mem::replace(buf, Vec::with_capacity(FLUSH_BYTES));
@@ -307,8 +442,8 @@ async fn pump(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break End::Closed,
-            ev = reader.next() => match ev {
-                Some(ShellEvent::Output(d)) => {
+            ev = inbox.recv() => match ev {
+                Incoming::Output(d) => {
                     let idle = buf.is_empty()
                         && last_flush.is_none_or(|t| t.elapsed() >= FLUSH_INTERVAL);
                     buf.extend_from_slice(&d);
@@ -320,8 +455,11 @@ async fn pump(
                         deadline = Some(Instant::now() + FLUSH_INTERVAL);
                     }
                 }
-                Some(ShellEvent::Exit(s)) => exit = Some(s),
-                None => break End::Eof,
+                Incoming::Skipped(n) => {
+                    flush(&mut buf);
+                    sink(SessionEvent::Skipped(n));
+                }
+                Incoming::Eof => break End::Eof,
             },
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                 flush(&mut buf);
@@ -337,7 +475,7 @@ async fn pump(
     }
     flush(&mut buf);
     let mut closed = Closed::default();
-    match exit {
+    match inbox.take_exit() {
         Some(ExitStatus::Code(c)) => closed.exit_code = Some(c),
         Some(ExitStatus::Signal(s)) => closed.exit_signal = Some(s),
         None if matches!(end, End::Dead) || client.ssh.is_closed() => {
@@ -356,6 +494,60 @@ async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 每包 1KB，以 tail 结尾；填到正好 MAX_BACKLOG。
+    fn filled(tail: &[u8]) -> Inbox {
+        let inbox = Inbox::default();
+        for _ in 0..MAX_BACKLOG / 1024 {
+            let mut v = vec![b'a'; 1024 - tail.len()];
+            v.extend_from_slice(tail);
+            inbox.push(v);
+        }
+        assert_eq!(inbox.pending(), MAX_BACKLOG, "到上限前不丢");
+        inbox
+    }
+
+    async fn skipped_then_output(inbox: &Inbox) -> (usize, Vec<u8>) {
+        let Incoming::Skipped(n) = inbox.recv().await else {
+            panic!("应先报告丢掉的字节数");
+        };
+        let Incoming::Output(d) = inbox.recv().await else {
+            panic!("应接着输出");
+        };
+        (n, d)
+    }
+
+    #[tokio::test]
+    async fn inbox_drops_whole_lines() {
+        let inbox = filled(b"\n");
+        inbox.push(b"new\n".to_vec());
+        assert!(inbox.pending() <= MAX_BACKLOG);
+        let (skipped, first) = skipped_then_output(&inbox).await;
+        assert_eq!(skipped, 1024, "丢掉的正好是整行，不多丢");
+        assert_eq!(first.len(), 1024);
+    }
+
+    #[tokio::test]
+    async fn inbox_resumes_at_next_line() {
+        // 每包末尾是半行，下一包的开头接着这一行。
+        let inbox = filled(b"\nhalf");
+        inbox.push(b"new\n".to_vec());
+        let (skipped, first) = skipped_then_output(&inbox).await;
+        assert_eq!(skipped, 1024 + 1024 - 4, "丢到下一包里的换行为止");
+        assert_eq!(first, b"half", "从一行的开头接着显示");
+        assert_eq!(inbox.pending() + skipped + first.len(), MAX_BACKLOG + 4);
+    }
+
+    #[tokio::test]
+    async fn inbox_reports_end_after_output() {
+        let inbox = Inbox::default();
+        inbox.push(b"bye".to_vec());
+        inbox.set_exit(ExitStatus::Code(3));
+        inbox.end();
+        assert!(matches!(inbox.recv().await, Incoming::Output(d) if d == b"bye"));
+        assert!(matches!(inbox.recv().await, Incoming::Eof));
+        assert_eq!(inbox.take_exit(), Some(ExitStatus::Code(3)));
+    }
 
     #[test]
     fn cd_quotes_dir() {

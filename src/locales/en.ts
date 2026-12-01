@@ -31,6 +31,7 @@ const en: Messages = {
   "terminal.exited": "Session ended",
   "terminal.exitCode": "Session ended (exit code {code})",
   "terminal.exitSignal": "Session ended (signal {signal})",
+  "terminal.skipped": "Too much output to display, skipped {size}",
   "terminal.reconnect": "Reconnect",
   "status.connected": "Connected to {name}",
   "status.incognito": "Incognito",

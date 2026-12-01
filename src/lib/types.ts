@@ -298,7 +298,11 @@ export interface SessionClosed {
   error?: I18nMsg;
 }
 
-export type SessionEvent = { type: "output"; data: Uint8Array } | ({ type: "closed" } & SessionClosed);
+export type SessionEvent =
+  | { type: "output"; data: Uint8Array }
+  /** 输出太多来不及显示，后端丢掉了这么多字节。 */
+  | { type: "skipped"; bytes: number }
+  | ({ type: "closed" } & SessionClosed);
 
 // ---------- SFTP，见 src-tauri/src/service/sftp.rs ----------
 

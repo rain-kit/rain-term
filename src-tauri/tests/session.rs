@@ -17,7 +17,7 @@ use rain_term::service::conn::ConnService;
 use rain_term::service::hostkey::HostKeyService;
 use rain_term::service::pool::ClientPool;
 use rain_term::service::session::{
-    Closed, FLUSH_BYTES, FLUSH_INTERVAL, MAX_UNACKED, SessionEvent, SessionService,
+    Closed, FLUSH_BYTES, FLUSH_INTERVAL, MAX_BACKLOG, MAX_UNACKED, SessionEvent, SessionService,
 };
 use rain_term::store::ConnStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -158,7 +158,7 @@ impl Term {
         tokio::time::timeout(WAIT, async {
             loop {
                 match self.rx.recv().await {
-                    Some(SessionEvent::Output(_)) => continue,
+                    Some(SessionEvent::Output(_) | SessionEvent::Skipped(_)) => continue,
                     Some(SessionEvent::Closed(c)) => {
                         assert!(self.rx.recv().await.is_none(), "Closed 之后不应再有消息");
                         return c;
@@ -353,6 +353,91 @@ async fn output_batched_and_flow_controlled() {
     .await
     .expect("接收大量输出超时");
     assert_eq!(got, TOTAL);
+}
+
+#[tokio::test]
+async fn flooding_tab_does_not_block_others() {
+    // 超过上限 4MB，前端不确认时一定会丢掉最早的一部分。
+    const TOTAL: usize = MAX_BACKLOG + 4 * 1024 * 1024;
+    const LONG_WAIT: Duration = Duration::from_secs(120);
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(srv.addr.port(), 30, "");
+    let mut a = f.open(&id).await;
+    let mut b = f.open(&id).await;
+    a.read_until("$ ").await;
+    b.read_until("$ ").await;
+
+    // A 一直不确认：发出 MAX_UNACKED 后停发，之后的输出只能留在积压里。
+    a.send(&format!("lines {TOTAL}")).await;
+    // 超过 russh 每个 channel 100 条消息的缓冲，原来这时整条连接都会停住。
+    let ok = tokio::time::timeout(LONG_WAIT, async {
+        while f.svc.pending(&a.id) < 8 * 1024 * 1024 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "A 的输出没有继续读进积压");
+
+    // 同一条连接上的 B 照常收发。
+    b.send("echo still here").await;
+    b.read_until("\r\nstill here\r\n").await;
+
+    // 等服务器发完：积压一段时间不再变化。
+    let mut last = usize::MAX;
+    let ok = tokio::time::timeout(LONG_WAIT, async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let now = f.svc.pending(&a.id);
+            assert!(now <= MAX_BACKLOG, "积压 {now} 字节，超过上限");
+            if now == last {
+                break;
+            }
+            last = now;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "A 的输出一直没有发完");
+
+    // 确认后收完：先报告丢掉的字节数，接着从完整的一行开始。
+    let (mut unacked, mut skipped, mut after_skip) = (0usize, 0usize, None::<Vec<u8>>);
+    let mut tail = Vec::new();
+    tokio::time::timeout(LONG_WAIT, async {
+        loop {
+            if unacked > 0 {
+                f.svc.ack(&a.id, unacked);
+                unacked = 0;
+            }
+            match a.rx.recv().await {
+                Some(SessionEvent::Output(d)) => {
+                    unacked += d.len();
+                    if skipped > 0 && after_skip.is_none() {
+                        after_skip = Some(d.clone());
+                    }
+                    tail.extend_from_slice(&d);
+                    tail.drain(..tail.len().saturating_sub(16));
+                    if String::from_utf8_lossy(&tail).contains("done") {
+                        return;
+                    }
+                }
+                Some(SessionEvent::Skipped(n)) => {
+                    assert_eq!(skipped, 0, "只丢了一段，应只报告一次");
+                    skipped = n;
+                }
+                other => panic!("收到 {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("接收积压的输出超时");
+    assert!(skipped > 0, "超过上限时应丢掉最早的输出");
+    let first = String::from_utf8_lossy(after_skip.as_deref().unwrap_or_default()).to_string();
+    let head = first.get(..9).unwrap_or_default();
+    assert!(
+        head.len() == 9 && head[..8].bytes().all(|c| c.is_ascii_digit()) && head.ends_with(' '),
+        "丢掉之后应从一行的开头接着显示，实际是 {:?}",
+        first.chars().take(40).collect::<String>()
+    );
 }
 
 #[tokio::test]
