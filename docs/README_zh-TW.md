@@ -45,7 +45,7 @@ Linux 上用 `sudo apt install ./<檔名>.deb` 或 `sudo dnf install ./<檔名>.
 
 ## 功能
 
-- **連線管理**：分組、顏色標記、備註、搜尋、拖曳調整連線和分組順序、複製。儲存前可以測試連線。可以匯出全部（連線、金鑰、使用者、隧道和設定）或單一連線，私鑰和密碼用匯出密碼加密；也可以從 FinalShell、MobaXterm 匯入，或從 OpenSSH 設定、Xshell、SecureCRT 匯入（這三種不匯入密碼）。
+- **連線管理**：分組、顏色標記、備註、搜尋、拖曳調整連線和分組順序、複製。儲存前可以測試連線。可以匯出全部（連線、金鑰、使用者、隧道和設定）或單一連線，私鑰和密碼用匯出密碼加密；也可以從 FinalShell、MobaXterm、PuTTY / KiTTY、WinSCP、mRemoteNG、Tabby、WindTerm、electerm 匯入，或從 OpenSSH 設定、Xshell、SecureCRT 匯入；Windows 上可以直接讀取本機 PuTTY、KiTTY 和 WinSCP 儲存的工作階段。來源檔案裡的密碼能讀出來時一併匯入（FinalShell、electerm、沒有設定主密碼的 WinSCP、沒有改過預設主密碼的 mRemoteNG），其他來源不匯入密碼。
 - **金鑰和登入使用者**：私鑰匯入後加密儲存在程式裡，支援 OpenSSH、PEM 和 PuTTY（`.ppk`），可以設定私鑰密碼。常用使用者名稱可以連同密碼或私鑰儲存成登入使用者，多個連線共用；修改使用者後，使用它的連線一起生效。連線的驗證方式可以是登入使用者、密碼或私鑰。
 - **終端機**
   - 可以同時開啟多個分頁，同一台伺服器的多個分頁共用一條 SSH 連線。

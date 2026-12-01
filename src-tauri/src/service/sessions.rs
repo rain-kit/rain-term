@@ -1,4 +1,4 @@
-//! 从 OpenSSH 配置、Xshell、SecureCRT 导入时共用的读取和收尾。
+//! 从其他终端的会话文件导入时共用的读取和收尾。
 
 use std::collections::HashSet;
 use std::fs;
@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use tracing::warn;
 
+use crate::i18n::Msg;
 use crate::model::{AuthType, ConnParams, Connection, DEFAULT_SSH_PORT, SshParams};
 
 /// 会话文件和配置文件都很小，超过这个大小的不读。
@@ -108,6 +109,57 @@ pub(super) fn default_user() -> String {
     std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_default()
+}
+
+pub(crate) fn invalid_file() -> Msg {
+    msg!("err.import.invalidFile", "文件格式不正确")
+}
+
+pub(crate) fn no_local() -> Msg {
+    msg!("err.import.noLocal", "这台电脑上没有找到保存的会话")
+}
+
+pub(crate) fn encrypted() -> Msg {
+    msg!("err.import.encrypted", "文件已加密，请在原软件里取消加密或改回默认主密码后再导入")
+}
+
+/// `user@host` 拆成用户名和主机；没有写用户名时用 user。
+pub(super) fn split_user(target: &str, user: &str) -> (String, String) {
+    match target.trim().rsplit_once('@') {
+        Some((u, h)) if !u.trim().is_empty() => (u.trim().to_string(), h.trim().to_string()),
+        Some((_, h)) => (user.trim().to_string(), h.trim().to_string()),
+        None => (user.trim().to_string(), target.trim().to_string()),
+    }
+}
+
+/// 会话里直接写的跳板机（不是另一个已保存的会话）补成单独的 SSH 连接；同一地址、端口和用户只补一个。
+#[derive(Default)]
+pub(super) struct Hops(Vec<Connection>);
+
+impl Hops {
+    /// 返回跳板连接的 ID：conns 或已经补出的连接里有同一地址、端口和用户的 SSH 连接时直接用它。
+    pub fn id_for(&mut self, conns: &[Connection], p: SshParams) -> String {
+        let same = |c: &&Connection| {
+            matches!(&c.params, ConnParams::Ssh(x)
+                if x.host.eq_ignore_ascii_case(&p.host) && x.port == p.port && x.user == p.user)
+        };
+        if let Some(c) = conns.iter().chain(&self.0).find(same) {
+            return c.id.clone();
+        }
+        let id = format!("hop-{}", self.0.len());
+        let name = if p.user.is_empty() { p.host.clone() } else { format!("{}@{}", p.user, p.host) };
+        self.0.push(Connection {
+            id: id.clone(),
+            name,
+            params: ConnParams::Ssh(p),
+            ..Connection::default()
+        });
+        id
+    }
+
+    pub fn into_inner(self) -> Vec<Connection> {
+        self.0
+    }
 }
 
 /// 依次试私钥文件，用第一个能导入的；都不行时用密码认证，之后在连接里再选密钥。

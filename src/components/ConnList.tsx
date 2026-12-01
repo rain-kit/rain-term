@@ -1,8 +1,8 @@
-import { Cable, ChevronRight, CopyPlus, Download, FileInput, FolderInput, FolderPlus, Globe, Import, MoreHorizontal, Pencil, Play, Plus, Search, Trash2, Upload, Waypoints, X } from "lucide-react";
+import { Cable, ChevronRight, CopyPlus, Download, FileInput, FolderInput, FolderPlus, Globe, Import, Monitor, MoreHorizontal, Pencil, Play, Plus, Search, Trash2, Upload, Waypoints, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import { connApi } from "../lib/api";
 import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups } from "../lib/groups";
-import { colorClass, connAddress, isIncognito, jumpRef } from "../lib/format";
+import { colorClass, connAddress, isIncognito, isWindows, jumpRef } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useConns, useToast, useTunnels } from "../lib/store";
 import type { MessageKey } from "../locales/zh-CN";
@@ -25,13 +25,36 @@ interface Props {
 /** 按下后移动超过这么多像素才开始拖动，避免点击时误触。 */
 const DRAG_THRESHOLD = 4;
 
-/** 「从其他终端导入」里的来源，图标表示选文件还是选文件夹。新增一种终端时在这里加一项。 */
-const OTHER_SOURCES: { kind: string; label: MessageKey; hint: MessageKey; icon: ReactNode; run: () => Promise<number | null> }[] = [
+interface OtherSource {
+  kind: string;
+  label: MessageKey;
+  hint: MessageKey;
+  icon: ReactNode;
+  run: () => Promise<number | null>;
+  /** 主操作读本机保存的会话时，旁边的「选择文件」按钮。 */
+  file?: () => Promise<number | null>;
+}
+
+/** 会话保存在注册表里的来源：Windows 上直接读本机，也可以选导出的文件；其他系统只能选文件。 */
+function registrySource(kind: string, label: MessageKey, hint: MessageKey, fileHint: MessageKey, load: (file: boolean) => Promise<number | null>): OtherSource {
+  return isWindows
+    ? { kind, label, hint, icon: <Monitor size={16} />, run: () => load(false), file: () => load(true) }
+    : { kind, label, hint: fileHint, icon: <FileInput size={16} />, run: () => load(true) };
+}
+
+/** 「从其他终端导入」里的来源，图标表示选文件、选文件夹还是读本机。新增一种终端时在这里加一项。 */
+const OTHER_SOURCES: OtherSource[] = [
   { kind: "finalshell", label: "conn.importFinalShell", hint: "conn.importFinalShellHint", icon: <FolderInput size={16} />, run: connApi.importFinalShellDir },
   { kind: "moba", label: "conn.importMobaXterm", hint: "conn.importMobaXtermHint", icon: <FileInput size={16} />, run: connApi.importMobaXterm },
   { kind: "openssh", label: "conn.importSshConfig", hint: "conn.importSshConfigHint", icon: <FileInput size={16} />, run: connApi.importSshConfig },
   { kind: "xshell", label: "conn.importXshell", hint: "conn.importXshellHint", icon: <FolderInput size={16} />, run: connApi.importXshell },
   { kind: "securecrt", label: "conn.importSecureCrt", hint: "conn.importSecureCrtHint", icon: <FolderInput size={16} />, run: connApi.importSecureCrt },
+  registrySource("putty", "conn.importPutty", "conn.importPuttyHint", "conn.importPuttyFileHint", connApi.importPutty),
+  registrySource("winscp", "conn.importWinScp", "conn.importWinScpHint", "conn.importWinScpFileHint", connApi.importWinScp),
+  { kind: "mremoteng", label: "conn.importMremoteng", hint: "conn.importMremotengHint", icon: <FileInput size={16} />, run: connApi.importMremoteng },
+  { kind: "tabby", label: "conn.importTabby", hint: "conn.importTabbyHint", icon: <FileInput size={16} />, run: connApi.importTabby },
+  { kind: "windterm", label: "conn.importWindTerm", hint: "conn.importWindTermHint", icon: <FileInput size={16} />, run: connApi.importWindTerm },
+  { kind: "electerm", label: "conn.importElecterm", hint: "conn.importElectermHint", icon: <FileInput size={16} />, run: connApi.importElecterm },
 ];
 
 function useCollapsed(key: string) {
@@ -541,26 +564,35 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
 
       <BackupDialog task={backup} onClose={() => setBackup(null)} />
 
-      <Dialog open={otherOpen} onClose={() => setOtherOpen(false)} title={t("conn.importOthers")} width="max-w-sm">
+      <Dialog open={otherOpen} onClose={() => setOtherOpen(false)} title={t("conn.importOthers")} width="max-w-md">
         <p className="mb-2 text-sm text-muted">{t("conn.importOthersHint")}</p>
         <div className="mb-2 flex flex-col gap-1">
-          {OTHER_SOURCES.map((src) => (
-            <button
-              key={src.kind}
-              className="flex items-center gap-3 rounded-lg px-2 py-2 text-left hover:bg-subtle"
-              onClick={() => {
-                setOtherOpen(false);
-                importOthers(src.run);
-              }}
-            >
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-subtle text-muted">{src.icon}</span>
-              <span className="min-w-0 flex-1">
-                <span className="block text-sm font-medium">{t(src.label)}</span>
-                <span className="block text-xs text-muted">{t(src.hint)}</span>
-              </span>
-              <ChevronRight size={14} className="shrink-0 text-muted" />
-            </button>
-          ))}
+          {OTHER_SOURCES.map((src) => {
+            const start = (load: () => Promise<number | null>) => {
+              setOtherOpen(false);
+              importOthers(load);
+            };
+            return (
+              <div key={src.kind} className="flex items-center rounded-lg hover:bg-subtle">
+                <button className="flex min-w-0 flex-1 items-center gap-3 px-2 py-2 text-left" onClick={() => start(src.run)}>
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-subtle text-muted">{src.icon}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-medium">{t(src.label)}</span>
+                    <span className="block text-xs text-muted">{t(src.hint)}</span>
+                  </span>
+                  {!src.file && <ChevronRight size={14} className="shrink-0 text-muted" />}
+                </button>
+                {src.file && (
+                  <button
+                    className="mr-1.5 shrink-0 rounded-md px-2 py-1 text-xs text-accent hover:bg-surface"
+                    onClick={() => start(src.file!)}
+                  >
+                    {t("conn.importFromFile")}
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </div>
       </Dialog>
 

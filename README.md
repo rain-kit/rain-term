@@ -45,7 +45,7 @@ When you run a newer Windows installer over an existing installation, it recomme
 
 ## Features
 
-- **Connection management**: groups, color labels, notes, search, drag-to-reorder connections and groups, and duplicate. Test a connection before saving. Export everything (connections, keys, users, tunnels and settings) or a single connection; private keys and passwords are encrypted with the export password. Import from FinalShell and MobaXterm, or from an OpenSSH config, Xshell and SecureCRT (those three do not import passwords).
+- **Connection management**: groups, color labels, notes, search, drag-to-reorder connections and groups, and duplicate. Test a connection before saving. Export everything (connections, keys, users, tunnels and settings) or a single connection; private keys and passwords are encrypted with the export password. Import from FinalShell, MobaXterm, PuTTY / KiTTY, WinSCP, mRemoteNG, Tabby, WindTerm and electerm, or from an OpenSSH config, Xshell and SecureCRT. On Windows, PuTTY, KiTTY and WinSCP sessions can be read straight from this computer. Passwords come along when the source file contains them in readable form (FinalShell, electerm, WinSCP without a master password, mRemoteNG with the default master password); the others import without passwords.
 - **Keys and login users**: import a private key (OpenSSH, PEM or PuTTY `.ppk`, with an optional passphrase) and store it encrypted in the app. Save a login user with a password or a key and reuse it across connections; editing the user updates every connection that uses it. A connection authenticates with a login user, a password, or a private key.
 - **Terminal**
   - Open as many tabs as you like; tabs to the same server share one SSH connection.

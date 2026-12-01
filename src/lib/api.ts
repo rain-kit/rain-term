@@ -122,6 +122,18 @@ export const connApi = {
   importXshell: () => invoke<number | null>("conn_import_xshell"),
   /** 选择 SecureCRT 的 Sessions 目录并导入。取消时返回 null。 */
   importSecureCrt: () => invoke<number | null>("conn_import_securecrt"),
+  /** 导入 PuTTY / KiTTY 会话：file 为 false 时读本机注册表，否则选择 .reg 文件。取消时返回 null。 */
+  importPutty: (file: boolean) => invoke<number | null>("conn_import_putty", { file }),
+  /** 导入 WinSCP 站点：file 为 false 时读本机保存的站点，否则选择 WinSCP.ini 或 .reg 文件。取消时返回 null。 */
+  importWinScp: (file: boolean) => invoke<number | null>("conn_import_winscp", { file }),
+  /** 选择 mRemoteNG 的 confCons.xml 并导入。取消时返回 null。 */
+  importMremoteng: () => invoke<number | null>("conn_import_mremoteng"),
+  /** 选择 Tabby 的 config.yaml 并导入。取消时返回 null。 */
+  importTabby: () => invoke<number | null>("conn_import_tabby"),
+  /** 选择 WindTerm 的 user.sessions 并导入。取消时返回 null。 */
+  importWindTerm: () => invoke<number | null>("conn_import_windterm"),
+  /** 选择 electerm 导出的书签文件并导入。取消时返回 null。 */
+  importElecterm: () => invoke<number | null>("conn_import_electerm"),
 };
 
 /** 密钥管理，见 src-tauri/src/service/keys.rs。 */

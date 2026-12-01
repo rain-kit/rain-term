@@ -244,6 +244,118 @@ pub async fn conn_import_securecrt(app: AppHandle, s: S<'_>) -> ApiResult<Option
     s.conns.import_securecrt(&path).map(Some)
 }
 
+/// 导入 PuTTY / KiTTY 的会话：file 为 false 时读本机注册表，否则选择注册表导出的 .reg 文件。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_putty(app: AppHandle, s: S<'_>, file: bool) -> ApiResult<Option<usize>> {
+    if !file {
+        let conns = s.conns.clone();
+        return blocking(move || conns.import_putty(None)).await.map(Some);
+    }
+    let dlg = app
+        .dialog()
+        .file()
+        .set_title(pick(["导入 PuTTY / KiTTY", "匯入 PuTTY / KiTTY", "Import PuTTY / KiTTY"]))
+        .add_filter(pick(["注册表文件", "登錄檔", "Registry file"]), &["reg"]);
+    let Some(path) = choose(dlg, false).await else {
+        return Ok(None);
+    };
+    s.conns.import_putty(Some(&path)).map(Some)
+}
+
+/// 导入 WinSCP 的站点：file 为 false 时读本机保存的站点，否则选择 WinSCP.ini 或 .reg 文件。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_winscp(app: AppHandle, s: S<'_>, file: bool) -> ApiResult<Option<usize>> {
+    if !file {
+        let conns = s.conns.clone();
+        return blocking(move || conns.import_winscp(None)).await.map(Some);
+    }
+    let mut dlg = app
+        .dialog()
+        .file()
+        .set_title(pick(["导入 WinSCP", "匯入 WinSCP", "Import WinSCP"]))
+        .add_filter("WinSCP", &["ini", "reg"]);
+    if let Some(dir) = dirs::config_dir().filter(|d| d.join("WinSCP.ini").is_file()) {
+        dlg = dlg.set_directory(dir);
+    }
+    let Some(path) = choose(dlg, false).await else {
+        return Ok(None);
+    };
+    s.conns.import_winscp(Some(&path)).map(Some)
+}
+
+/// 选择 mRemoteNG 的 confCons.xml 并导入。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_mremoteng(app: AppHandle, s: S<'_>) -> ApiResult<Option<usize>> {
+    let mut dlg = app
+        .dialog()
+        .file()
+        .set_title(pick(["导入 mRemoteNG", "匯入 mRemoteNG", "Import mRemoteNG"]))
+        .add_filter("mRemoteNG", &["xml"]);
+    if let Some(dir) = dirs::config_dir().map(|d| d.join("mRemoteNG")).filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    let Some(path) = choose(dlg, false).await else {
+        return Ok(None);
+    };
+    s.conns.import_mremoteng(&path).map(Some)
+}
+
+/// 选择 Tabby 的 config.yaml 并导入。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_tabby(app: AppHandle, s: S<'_>) -> ApiResult<Option<usize>> {
+    let mut dlg = app
+        .dialog()
+        .file()
+        .set_title(pick(["导入 Tabby", "匯入 Tabby", "Import Tabby"]))
+        .add_filter("YAML", &["yaml", "yml"]);
+    if let Some(dir) = dirs::config_dir().map(|d| d.join("tabby")).filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    let Some(path) = choose(dlg, false).await else {
+        return Ok(None);
+    };
+    s.conns.import_tabby(&path).map(Some)
+}
+
+/// 选择 WindTerm 的 user.sessions 并导入。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_windterm(app: AppHandle, s: S<'_>) -> ApiResult<Option<usize>> {
+    let mut dlg = app
+        .dialog()
+        .file()
+        .set_title(pick(["导入 WindTerm", "匯入 WindTerm", "Import WindTerm"]))
+        .add_filter("WindTerm", &["sessions", "json"]);
+    let default = dirs::home_dir().map(|h| h.join(".wind").join("profiles").join("default.v10").join("terminal"));
+    if let Some(dir) = default.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    let Some(path) = choose(dlg, false).await else {
+        return Ok(None);
+    };
+    s.conns.import_windterm(&path).map(Some)
+}
+
+/// 选择 electerm 导出的书签文件并导入。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_electerm(app: AppHandle, s: S<'_>) -> ApiResult<Option<usize>> {
+    let dlg = app
+        .dialog()
+        .file()
+        .set_title(pick(["导入 electerm", "匯入 electerm", "Import electerm"]))
+        .add_filter("electerm", &["json", "nedb"]);
+    let Some(path) = choose(dlg, false).await else {
+        return Ok(None);
+    };
+    s.conns.import_electerm(&path).map(Some)
+}
+
+/// 读注册表要启动 reg 命令，放到阻塞线程里。
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> ApiResult<T> + Send + 'static) -> ApiResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| error::SERVICE_ERROR.cause(e))?
+}
+
 async fn choose_folder(dlg: FileDialogBuilder<Wry>) -> Option<PathBuf> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     dlg.pick_folder(move |p| {

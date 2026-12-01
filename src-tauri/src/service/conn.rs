@@ -54,6 +54,8 @@ enum ImportSource {
     MobaXterm,
     /// OpenSSH 配置、Xshell、SecureCRT：密码不导入。
     Sessions,
+    /// WinSCP、mRemoteNG、electerm 等：能解开的密码和连接一起保存，读不到的留空。
+    SessionsWithPasswords,
 }
 
 pub struct ConnService {
@@ -582,24 +584,86 @@ impl ConnService {
 
     /// 导入 OpenSSH 配置文件（通常是 ~/.ssh/config）和它 Include 的文件。
     pub fn import_ssh_config(&self, path: &Path) -> ApiResult<usize> {
-        self.import_sessions("OpenSSH", |k| super::sshconfig::load(path, k))
+        self.import_sessions("OpenSSH", ImportSource::Sessions, |k| {
+            super::sshconfig::load(path, k).ok_or_else(super::sessions::invalid_file)
+        })
     }
 
     /// 导入 Xshell 的会话目录或单个 .xsh。
     pub fn import_xshell(&self, path: &Path) -> ApiResult<usize> {
-        self.import_sessions("Xshell", |k| super::xshell::load(path, k))
+        self.import_sessions("Xshell", ImportSource::Sessions, |k| {
+            super::xshell::load(path, k).ok_or_else(super::sessions::invalid_file)
+        })
     }
 
     /// 导入 SecureCRT 的 Sessions 目录或单个会话 .ini。
     pub fn import_securecrt(&self, path: &Path) -> ApiResult<usize> {
-        self.import_sessions("SecureCRT", |k| super::securecrt::load(path, k))
+        self.import_sessions("SecureCRT", ImportSource::Sessions, |k| {
+            super::securecrt::load(path, k).ok_or_else(super::sessions::invalid_file)
+        })
     }
 
-    /// 密码不导入；会话引用的私钥文件导入密钥管理，同一个文件只读一次，带密码或读不到的留空，之后再选择密钥。
+    /// 导入 PuTTY / KiTTY 的会话：path 是注册表导出的 .reg 文件，为 None 时读本机注册表。
+    pub fn import_putty(&self, path: Option<&Path>) -> ApiResult<usize> {
+        self.import_sessions("PuTTY", ImportSource::Sessions, |k| match path {
+            Some(path) => super::putty::load_file(path, k),
+            #[cfg(windows)]
+            None => super::putty::load_local(k),
+            #[cfg(not(windows))]
+            None => Err(super::sessions::no_local()),
+        })
+    }
+
+    /// 导入 WinSCP 的站点：path 是 WinSCP.ini 或 .reg 文件，为 None 时读本机保存的站点。没有设置主密码时一并导入密码。
+    pub fn import_winscp(&self, path: Option<&Path>) -> ApiResult<usize> {
+        self.import_sessions("WinSCP", ImportSource::SessionsWithPasswords, |k| match path {
+            Some(path) => super::winscp::load_file(path, k),
+            #[cfg(windows)]
+            None => super::winscp::load_local(k),
+            #[cfg(not(windows))]
+            None => Err(super::sessions::no_local()),
+        })
+    }
+
+    /// 导入 mRemoteNG 的 confCons.xml；没改过默认主密码时一并导入密码。
+    pub fn import_mremoteng(&self, path: &Path) -> ApiResult<usize> {
+        self.import_sessions("mRemoteNG", ImportSource::SessionsWithPasswords, |_| {
+            super::mremoteng::load(path)
+        })
+    }
+
+    /// 导入 Tabby 的 config.yaml。
+    pub fn import_tabby(&self, path: &Path) -> ApiResult<usize> {
+        self.import_sessions("Tabby", ImportSource::SessionsWithPasswords, |k| {
+            super::tabby::load(path, k)
+        })
+    }
+
+    /// 导入 WindTerm 的 user.sessions。
+    pub fn import_windterm(&self, path: &Path) -> ApiResult<usize> {
+        self.import_sessions("WindTerm", ImportSource::Sessions, |k| super::windterm::load(path, k))
+    }
+
+    /// 导入 electerm 导出的书签；书签里的私钥直接放进密钥管理。
+    pub fn import_electerm(&self, path: &Path) -> ApiResult<usize> {
+        let mut import_key = |name: &str, text: &str, passphrase: &str| {
+            self.keys
+                .add(name, text, passphrase)
+                .inspect_err(|e| warn!(key = name, err = %e.msg.text(), "electerm 私钥没能导入密钥管理"))
+                .ok()
+                .map(|(k, _)| k.id)
+        };
+        let conns = super::electerm::load(path, &mut import_key)
+            .map_err(|m| error::IMPORT_FAILED.msg(m))?;
+        self.commit_import(conns, ImportSource::SessionsWithPasswords)
+    }
+
+    /// 会话引用的私钥文件导入密钥管理，同一个文件只读一次，带密码或读不到的留空，之后再选择密钥。
     fn import_sessions(
         &self,
         source: &str,
-        load: impl FnOnce(&mut super::sessions::ImportKey) -> Option<Vec<Connection>>,
+        kind: ImportSource,
+        load: impl FnOnce(&mut super::sessions::ImportKey) -> Result<Vec<Connection>, Msg>,
     ) -> ApiResult<usize> {
         let mut imported: HashMap<String, Option<String>> = HashMap::new();
         let mut import_key = |key_path: &str| {
@@ -612,10 +676,8 @@ impl ConnService {
                 })
                 .clone()
         };
-        let Some(conns) = load(&mut import_key) else {
-            return Err(error::IMPORT_FAILED.msg(msg!("err.import.invalidFile", "文件格式不正确")));
-        };
-        self.commit_import(conns, ImportSource::Sessions)
+        let conns = load(&mut import_key).map_err(|m| error::IMPORT_FAILED.msg(m))?;
+        self.commit_import(conns, kind)
     }
 
     fn commit_import(&self, conns: Vec<Connection>, source: ImportSource) -> ApiResult<usize> {
@@ -632,7 +694,10 @@ impl ConnService {
         if conns.is_empty() {
             return Err(error::IMPORT_FAILED.msg(msg!("err.import.empty", "文件中没有连接")));
         }
-        let keep_secrets = matches!(source, ImportSource::Rain | ImportSource::FinalShell);
+        let keep_secrets = matches!(
+            source,
+            ImportSource::Rain | ImportSource::FinalShell | ImportSource::SessionsWithPasswords
+        );
         let now = Local::now();
         let new_ids: Vec<String> = conns.iter().map(|_| new_id()).collect();
         let mut ids: HashMap<String, String> = HashMap::new();
@@ -1481,6 +1546,43 @@ win=#91#4%10.0.0.3%3389%admin%
         assert_eq!(f.svc.import_xshell(&only_tel).unwrap_err().msg.i18n, "err.import.empty");
         let note = write_file(&f, "note.txt", "hello");
         assert_eq!(f.svc.import_ssh_config(&note).unwrap_err().msg.i18n, "err.import.invalidFile");
+    }
+
+    #[test]
+    fn import_other_terminals_keeps_readable_passwords() {
+        let f = fixture();
+        let reg = "Windows Registry Editor Version 5.00\n\n[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\p1]\n\"HostName\"=\"root@10.0.3.1\"\n\"Protocol\"=\"ssh\"\n";
+        assert_eq!(f.svc.import_putty(Some(&write_file(&f, "putty.reg", reg))).unwrap(), 1);
+
+        let pw = super::super::winscp::tests::encrypt("scp-secret", "u10.0.3.2");
+        let ini = format!("[Sessions\\w1]\nHostName=10.0.3.2\nUserName=u\nPassword={pw}\n");
+        assert_eq!(f.svc.import_winscp(Some(&write_file(&f, "WinSCP.ini", &ini))).unwrap(), 1);
+
+        let key = keyfile::generate(KeyKind::Ed25519, "", "").unwrap();
+        let bookmarks = serde_json::json!({
+            "bookmarks": [
+                { "id": "e1", "title": "e1", "host": "10.0.3.3", "username": "e", "password": "et-secret" },
+                { "id": "e2", "title": "e2", "host": "10.0.3.4", "username": "e", "authType": "privateKey", "privateKey": key },
+            ],
+            "bookmarkGroups": [],
+        });
+        let path = write_file(&f, "bookmarks.json", &bookmarks.to_string());
+        assert_eq!(f.svc.import_electerm(&path).unwrap(), 2);
+
+        let list = f.svc.list().unwrap();
+        let view = |name: &str| list.iter().find(|v| v.conn.name == name).unwrap();
+        assert!(!view("p1").has_password, "PuTTY 不保存密码");
+        for (name, secret) in [("w1", "scp-secret"), ("e1", "et-secret")] {
+            assert!(view(name).has_password, "{name}");
+            assert_eq!(ssh_of(&f.svc.resolve(&view(name).conn.id).unwrap()).password, secret);
+        }
+        let keys = f.svc.keys.list().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(ssh_of(&view("e2").conn).key_id, keys[0].id, "书签里的私钥放进密钥管理");
+
+        let bad = write_file(&f, "bad.reg", "hello");
+        assert_eq!(f.svc.import_putty(Some(&bad)).unwrap_err().msg.i18n, "err.import.invalidFile");
+        assert_eq!(f.svc.import_mremoteng(&bad).unwrap_err().msg.i18n, "err.import.invalidFile");
     }
 
     #[test]

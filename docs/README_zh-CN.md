@@ -45,7 +45,7 @@ Linux 上用 `sudo apt install ./<文件名>.deb` 或 `sudo dnf install ./<文�
 
 ## 功能
 
-- **连接管理**：分组、颜色标记、备注、搜索、拖动调整连接和分组顺序、复制。保存前可以测试连接。可以导出全部（连接、密钥、用户、隧道和设置）或单个连接，私钥和密码用导出密码加密；也可以从 FinalShell、MobaXterm 导入，或从 OpenSSH 配置、Xshell、SecureCRT 导入（这三种不导入密码）。
+- **连接管理**：分组、颜色标记、备注、搜索、拖动调整连接和分组顺序、复制。保存前可以测试连接。可以导出全部（连接、密钥、用户、隧道和设置）或单个连接，私钥和密码用导出密码加密；也可以从 FinalShell、MobaXterm、PuTTY / KiTTY、WinSCP、mRemoteNG、Tabby、WindTerm、electerm 导入，或从 OpenSSH 配置、Xshell、SecureCRT 导入；Windows 上可以直接读取本机 PuTTY、KiTTY 和 WinSCP 保存的会话。来源文件里的密码能读出来时一并导入（FinalShell、electerm、没有设置主密码的 WinSCP、没有改过默认主密码的 mRemoteNG），其他来源不导入密码。
 - **密钥和登录用户**：私钥导入后加密保存在程序里，支持 OpenSSH、PEM 和 PuTTY（`.ppk`），可以带私钥密码。常用用户名可以连同密码或私钥保存成登录用户，多个连接共用；修改用户后，使用它的连接一起生效。连接的认证方式可以是登录用户、密码或私钥。
 - **终端**
   - 可以同时开多个标签，同一台服务器的多个标签共用一条 SSH 连接。

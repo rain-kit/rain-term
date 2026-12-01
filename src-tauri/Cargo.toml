@@ -1,6 +1,6 @@
 [package]
 name = "rain-term"
-version = "1.5.1"
+version = "1.5.2"
 description = "SSH 客户端"
 license = "MIT"
 edition = "2024"
@@ -15,6 +15,7 @@ name = "rain-term"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
 base64 = "0.23.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 des = "0.8.1"
@@ -42,6 +43,7 @@ ironrdp-tokio = "0.12.0"
 md-5 = "0.10.6"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "native-tls", "system-proxy", "socks"] }
 ring = "0.17.14"
+roxmltree = "0.20.0"
 russh = { version = "0.65.1", default-features = false, features = ["ring", "rsa", "flate2"] }
 russh-sftp = "3"
 serde = { version = "1.0.229", features = ["derive"] }
