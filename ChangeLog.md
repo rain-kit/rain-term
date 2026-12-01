@@ -10,6 +10,7 @@
 
 - 从其他终端导入新增 PuTTY / KiTTY、WinSCP、mRemoteNG、Tabby、WindTerm 和 electerm。Windows 上可以直接读取本机 PuTTY、KiTTY 保存的会话和 WinSCP 保存的站点，也可以选择导出的 .reg 文件或 WinSCP.ini；mRemoteNG 的 SSH 和远程桌面连接一起导入。
 - WinSCP 没有设置主密码、mRemoteNG 没有改过默认主密码时，密码会一起导入；electerm 书签里的密码和私钥也会导入。分组、跳板机和能读到的私钥文件会保留。
+- 修复窗口全屏或调整到某些大小后，终端最底下一行文字只显示一半的问题。
 
 ## v1.5.1
 

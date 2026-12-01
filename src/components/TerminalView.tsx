@@ -469,9 +469,9 @@ function TerminalView({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      {/* 内边距放在外层：FitAddon 按父元素的 border-box 高度算行数，内边距加在父元素上会把最后一行挤出可见区域。 */}
       <div
-        ref={box}
-        className="min-h-0 flex-1 overflow-hidden py-1 pl-2"
+        className="flex min-h-0 flex-1 flex-col py-1 pl-2"
         style={{ background: bg }}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -481,7 +481,9 @@ function TerminalView({
           if (!xt || (xt.modes.mouseTrackingMode !== "none" && !e.shiftKey)) return;
           setMenu({ x: e.clientX, y: e.clientY, selected: xt.hasSelection() });
         }}
-      />
+      >
+        <div ref={box} className="min-h-0 flex-1 overflow-hidden" />
+      </div>
 
       <ContextMenu
         at={menu}
