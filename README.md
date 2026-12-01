@@ -12,18 +12,6 @@ Languages: English · [简体中文](./docs/README_zh-CN.md) · [繁體中文](.
 
 <p align="center">
   <img src="./docs/images/screenshot-en.png" alt="Rain Term in English" width="100%">
-  <br>
-  <sub>English</sub>
-</p>
-<p align="center">
-  <img src="./docs/images/screenshot-zh-CN.png" alt="Rain Term in Simplified Chinese" width="100%">
-  <br>
-  <sub>简体中文</sub>
-</p>
-<p align="center">
-  <img src="./docs/images/screenshot-zh-TW.png" alt="Rain Term in Traditional Chinese" width="100%">
-  <br>
-  <sub>繁體中文</sub>
 </p>
 
 ## Install
