@@ -143,7 +143,7 @@ fn pubkey(app: &AppHandle) -> String {
         .to_string()
 }
 
-/// 检查、更新时访问 GitHub 的方式：直接访问（设置里配置了代理时经代理），或经跳板机。
+/// 检查、更新时访问 GitHub 的方式：直接访问、经设置里的代理，或经跳板机。
 /// 经跳板机时借用连接池里的 SSH 连接（终端开着时直接复用），在本机起一个经它转发的 SOCKS5 代理，用完释放。
 pub struct Route {
     via: Via,
@@ -170,18 +170,19 @@ impl Drop for Jump {
 }
 
 impl Route {
-    /// via 为连接 ID 时经这台跳板机访问；为空时设置里配置了代理就经代理，否则直接访问。
-    /// 连不上跳板机时返回说明原因的错误。
-    pub async fn open(app: &AppHandle, via: Option<&str>) -> ApiResult<Route> {
+    /// via 为连接 ID 时经这台跳板机访问；为空时 proxy 为 true 经设置里的代理，否则直接访问。
+    /// 连不上跳板机或设置里没有启用代理时返回说明原因的错误。
+    pub async fn open(app: &AppHandle, via: Option<&str>, proxy: bool) -> ApiResult<Route> {
         let st = app.state::<AppState>();
         let Some(id) = via.filter(|id| !id.is_empty()) else {
-            let Some(p) = st.conns.proxy().current()? else {
+            if !proxy {
                 return Ok(Route { via: Via::Direct });
-            };
-            let url = Url::parse(&p.url()).map_err(|e| error::UPDATE_PROXY_FAILED.cause(e))?;
-            info!(proxy = %p.addr(), "经代理访问 GitHub");
-            return Ok(Route {
-                via: Via::Proxy { addr: p.addr(), url },
+            }
+            return Route::proxy(app)?.ok_or_else(|| {
+                error::UPDATE_PROXY_FAILED.msg(msg!(
+                    "err.update.proxyNotConfigured",
+                    "设置里还没有启用代理"
+                ))
             });
         };
         let conn = st.conns.resolve(id)?;
@@ -227,7 +228,19 @@ impl Route {
         })
     }
 
-    fn proxy(&self) -> Option<Url> {
+    /// 经设置里的代理访问，没有启用代理时返回 None。
+    fn proxy(app: &AppHandle) -> ApiResult<Option<Route>> {
+        let Some(p) = app.state::<AppState>().conns.proxy().current()? else {
+            return Ok(None);
+        };
+        let url = Url::parse(&p.url()).map_err(|e| error::UPDATE_PROXY_FAILED.cause(e))?;
+        info!(proxy = %p.addr(), "经代理访问 GitHub");
+        Ok(Some(Route {
+            via: Via::Proxy { addr: p.addr(), url },
+        }))
+    }
+
+    fn url(&self) -> Option<Url> {
         match &self.via {
             Via::Direct => None,
             Via::Proxy { url, .. } => Some(url.clone()),
@@ -392,7 +405,7 @@ pub fn request_open(app: &AppHandle) {
 pub async fn check_now(app: &AppHandle, route: &Route) -> Result<UpdateInfo, ApiError> {
     let st = app.state::<AppState>();
     let before = st.updater.info().latest;
-    let proxy = route.proxy();
+    let proxy = route.url();
     match st.updater.check(proxy.as_ref()).await {
         Ok(mut info) => {
             if info.has_update
@@ -420,7 +433,7 @@ pub async fn check_now(app: &AppHandle, route: &Route) -> Result<UpdateInfo, Api
 /// Windows 由安装程序退出并重新启动应用，其他系统安装后重启；程序退出时所有终端和 SFTP 随之断开。
 pub async fn install(app: &AppHandle, route: &Route) -> ApiResult<()> {
     let fail = |e: tauri_plugin_updater::Error| error::UPDATE_INSTALL_FAILED.cause(e);
-    let update = updater(app, route.proxy(), None)
+    let update = updater(app, route.url(), None)
         .map_err(fail)?
         .check()
         .await
@@ -469,11 +482,16 @@ pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_DELAY).await;
         loop {
-            match Route::open(&app, None).await {
-                Ok(route) => {
-                    let _ = check_now(&app, &route).await;
+            // 后台检查先直接访问，连不上且设置里启用了代理时再经代理试一次。
+            let direct = Route { via: Via::Direct };
+            if check_now(&app, &direct).await.is_err() {
+                match Route::proxy(&app) {
+                    Ok(Some(route)) => {
+                        let _ = check_now(&app, &route).await;
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!(err = %e, "检查更新失败"),
                 }
-                Err(e) => warn!(err = %e, "检查更新失败"),
             }
             tokio::time::sleep(INTERVAL).await;
         }

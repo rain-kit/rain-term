@@ -426,7 +426,7 @@ const zhCN = {
   "settings.shellDesc": "复制终端代理命令时使用该终端的语法",
   "settings.proxy": "代理",
   "settings.proxyDesc":
-    "启用后，SSH 和远程桌面连接可以在编辑连接的“高级”中选择经代理连接，跳板机和代理只能选一个；检查更新和直接更新也会经代理访问 GitHub。不使用代理时一切照旧。",
+    "启用后，SSH 和远程桌面连接可以在编辑连接的“高级”中选择经代理连接，跳板机和代理只能选一个；检查更新和直接更新时也可以选择经代理访问 GitHub。不使用代理时一切照旧。",
   "settings.proxy.kind": "类型",
   "settings.proxy.kind.none": "不使用",
   "settings.proxy.host": "地址",
@@ -700,6 +700,7 @@ const zhCN = {
   "err.update.jumpConnectFailed": "无法连接跳板机 {name}：{reason}",
   "err.updateProxyFailed": "经代理访问 GitHub 失败",
   "err.update.proxyFailed": "经代理 {proxy} 访问 GitHub 失败：{reason}",
+  "err.update.proxyNotConfigured": "设置里还没有启用代理",
   "err.config.logLevelInvalid": "日志级别无效：{value}",
   "err.config.themeInvalid": "主题无效：{value}",
   "err.config.languageInvalid": "语言无效：{value}",

@@ -124,6 +124,12 @@ export interface UpdateInfo {
   canInstall: boolean;
 }
 
+/** 检查、更新时访问 GitHub 的方式：via 为跳板机的连接 ID；为空时 proxy 为 true 经设置里的代理，否则直接访问。 */
+export interface UpdateRoute {
+  via?: string;
+  proxy?: boolean;
+}
+
 // ---------- 连接 ----------
 
 export type ConnKind = "ssh" | "rdp";

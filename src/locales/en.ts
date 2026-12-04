@@ -436,7 +436,7 @@ const en: Messages = {
   "settings.shellDesc": "Syntax used when copying the terminal proxy command",
   "settings.proxy": "Proxy",
   "settings.proxyDesc":
-    "When enabled, SSH and remote desktop connections can choose to connect through the proxy under Advanced in the connection editor (either a jump host or the proxy, not both). Checking for and installing updates also reach GitHub through the proxy. With no proxy, nothing changes.",
+    "When enabled, SSH and remote desktop connections can choose to connect through the proxy under Advanced in the connection editor (either a jump host or the proxy, not both). Checking for and installing updates can also reach GitHub through the proxy. With no proxy, nothing changes.",
   "settings.proxy.kind": "Type",
   "settings.proxy.kind.none": "None",
   "settings.proxy.host": "Host",
@@ -716,6 +716,7 @@ const en: Messages = {
   "err.update.jumpConnectFailed": "Couldn't connect to jump host {name}: {reason}",
   "err.updateProxyFailed": "Failed to reach GitHub through the proxy",
   "err.update.proxyFailed": "Couldn't reach GitHub through proxy {proxy}: {reason}",
+  "err.update.proxyNotConfigured": "No proxy is enabled in Settings",
   "err.config.logLevelInvalid": "Invalid log level: {value}",
   "err.config.themeInvalid": "Invalid theme: {value}",
   "err.config.languageInvalid": "Invalid language: {value}",

@@ -41,6 +41,7 @@ import type {
   TunnelStatus,
   TunnelView,
   UpdateInfo,
+  UpdateRoute,
   UsageView,
   Workspace,
   WorkspaceTab,
@@ -331,12 +332,11 @@ export const workspaceApi = {
 
 export const updateApi = {
   status: () => invoke<UpdateInfo>("update_status"),
-  /** via 为跳板机的连接 ID 时经它访问 GitHub；为空时设置里配置了代理就经代理，否则直接访问。 */
-  check: (via?: string) => invoke<UpdateInfo>("update_check", { via: via ?? null }),
+  check: (route: UpdateRoute = {}) => invoke<UpdateInfo>("update_check", { via: route.via ?? null, proxy: !!route.proxy }),
   /** 托盘是否请求打开更新窗口，取出后清除。 */
   takeOpenRequest: () => invoke<boolean>("update_take_open_request"),
-  /** 下载并安装，成功后程序会重启，不会正常返回。via 同 check。 */
-  install: (via?: string) => invoke<void>("update_install", { via: via ?? null }),
+  /** 下载并安装，成功后程序会重启，不会正常返回。 */
+  install: (route: UpdateRoute = {}) => invoke<void>("update_install", { via: route.via ?? null, proxy: !!route.proxy }),
   openReleasePage: () => invoke<void>("open_release_page"),
 };
 

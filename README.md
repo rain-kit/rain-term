@@ -56,7 +56,7 @@ When you run a newer Windows installer over an existing installation, it recomme
   - Quick connect with `Ctrl+Shift+K` (`⌘K` on macOS). Tabs from the last session are restored on restart, without connecting automatically.
 - **Remote desktop (RDP)**: open Windows remote desktops in tabs with Network Level Authentication. The resolution follows the tab size or stays fixed, with fullscreen. Text can be copied and pasted both ways, and the toolbar sends `Ctrl+Alt+Del` and the Windows key. Server certificates are confirmed on first connection and again if they change. Share a local folder with the remote desktop, or transfer files by copy-paste and drag-and-drop.
 - **Jump hosts**: connect through one or more jump hosts, for terminals, SFTP and remote desktops. Each hop's fingerprint is verified, and errors tell you which hop failed.
-- **Outbound proxy**: set a SOCKS5 or HTTP proxy, with an optional username and password, and test it. Each connection uses a direct connection, a jump host, or the proxy. Terminals, SFTP, tunnels and remote desktops follow that choice. With a proxy configured, update checks go through it as well.
+- **Outbound proxy**: set a SOCKS5 or HTTP proxy, with an optional username and password, and test it. Each connection uses a direct connection, a jump host, or the proxy. Terminals, SFTP, tunnels and remote desktops follow that choice. With a proxy configured, update checks and downloads can also go through it.
 - **SFTP**
   - Opens in the terminal sidebar and shares its connection. Browsing stays smooth even in folders with tens of thousands of files.
   - Create folders, rename, delete and copy paths. Preview text files, and edit and save them when editing is enabled.
@@ -80,7 +80,7 @@ Rain Term has no telemetry and does not collect personal data. All data stays on
 
 - To the SSH servers, jump hosts and remote desktops you connect to.
 - To the SOCKS5 or HTTP proxy you configure, when a connection or an update check uses it.
-- To GitHub, to check for updates: the app requests the latest release information from `api.github.com` after launch and every 6 hours. The request carries only the app version. When a proxy is enabled, this request goes through it; you can also send the check and the download through an SSH server. When you choose to update, the installer is downloaded from GitHub Releases. GitHub sees your IP address as with any web request; see the [GitHub Privacy Statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
+- To GitHub, to check for updates: the app requests the latest release information from `api.github.com` after launch and every 6 hours. The request carries only the app version. The scheduled check connects directly first and retries through the proxy if that fails and a proxy is enabled; when you check or update manually, you choose direct, the proxy, or an SSH server. When you choose to update, the installer is downloaded from GitHub Releases. GitHub sees your IP address as with any web request; see the [GitHub Privacy Statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
 
 ## Development
 

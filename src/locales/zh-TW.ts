@@ -428,7 +428,7 @@ const zhTW: Messages = {
   "settings.shellDesc": "複製終端機代理指令時使用該終端機的語法",
   "settings.proxy": "代理",
   "settings.proxyDesc":
-    "啟用後，SSH 和遠端桌面連線可以在編輯連線的「進階」中選擇經代理連線，跳板機和代理只能選一個；檢查更新和直接更新也會經代理存取 GitHub。不使用代理時一切照舊。",
+    "啟用後，SSH 和遠端桌面連線可以在編輯連線的「進階」中選擇經代理連線，跳板機和代理只能選一個；檢查更新和直接更新時也可以選擇經代理存取 GitHub。不使用代理時一切照舊。",
   "settings.proxy.kind": "類型",
   "settings.proxy.kind.none": "不使用",
   "settings.proxy.host": "位址",
@@ -701,6 +701,7 @@ const zhTW: Messages = {
   "err.update.jumpConnectFailed": "無法連線跳板機 {name}：{reason}",
   "err.updateProxyFailed": "經代理存取 GitHub 失敗",
   "err.update.proxyFailed": "經代理 {proxy} 存取 GitHub 失敗：{reason}",
+  "err.update.proxyNotConfigured": "設定裡還沒有啟用代理",
   "err.config.logLevelInvalid": "日誌級別無效：{value}",
   "err.config.themeInvalid": "主題無效：{value}",
   "err.config.languageInvalid": "語言無效：{value}",

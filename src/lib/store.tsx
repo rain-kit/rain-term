@@ -13,6 +13,7 @@ import type {
   TrafficPoint,
   TunnelView,
   UpdateInfo,
+  UpdateRoute,
 } from "./types";
 
 // ---------- 提示 ----------
@@ -426,12 +427,12 @@ function merge(cur: HostKeyPrompt[], add: HostKeyPrompt[]) {
 interface UpdateCtx {
   info: UpdateInfo | null;
   checking: boolean;
-  /** 主动检查，结果用提示告知。via 为跳板机的连接 ID 时经它访问，为空时直接访问。 */
-  check: (via?: string) => Promise<void>;
+  /** 主动检查，结果用提示告知。route 为空时直接访问。 */
+  check: (route?: UpdateRoute) => Promise<void>;
   installing: boolean;
   /** 下载进度百分比，大小未知时为 null。 */
   progress: number | null;
-  install: (via?: string) => Promise<void>;
+  install: (route?: UpdateRoute) => Promise<void>;
   /** 更新窗口（新版本的更新内容和更新按钮） */
   dialogOpen: boolean;
   setDialogOpen: (open: boolean) => void;
@@ -492,12 +493,12 @@ function UpdateProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const check = useCallback(async (via?: string) => {
-    remember(via);
+  const check = useCallback(async (route?: UpdateRoute) => {
+    remember(route?.via);
     manual.current = true;
     setChecking(true);
     try {
-      const u = await updateApi.check(via);
+      const u = await updateApi.check(route);
       setInfo(u);
       if (u.hasUpdate) setDialogOpen(true);
       else toast.success(t("update.upToDate"));
@@ -513,12 +514,12 @@ function UpdateProvider({ children }: { children: ReactNode }) {
   const [progress, setProgress] = useState<number | null>(null);
   useEffect(() => events.onUpdateProgress((p) => setProgress(p.total ? Math.floor((p.downloaded / p.total) * 100) : null)), []);
 
-  const install = useCallback(async (via?: string) => {
-    remember(via);
+  const install = useCallback(async (route?: UpdateRoute) => {
+    remember(route?.via);
     setInstalling(true);
     setProgress(0);
     try {
-      await updateApi.install(via);
+      await updateApi.install(route);
     } catch (e) {
       toast.error(e);
     } finally {
