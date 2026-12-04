@@ -35,6 +35,8 @@ pub enum ClipEvent {
     /// 远程锁定了本地剪贴板当前的文件列表，粘贴期间本地剪贴板变了也按这份列表读取。
     Locked(u32),
     Unlocked(u32),
+    /// 远程接受了本地通告的剪贴板内容，之后在远程粘贴才会取到它。
+    Accepted,
     /// 远程拒绝了本地通告的剪贴板内容。
     Rejected,
 }
@@ -83,9 +85,8 @@ impl CliprdrBackend for SharedClipboard {
     }
 
     fn on_format_list_response(&mut self, ok: bool) {
-        if !ok {
-            self.events.push(ClipEvent::Rejected);
-        }
+        self.events
+            .push(if ok { ClipEvent::Accepted } else { ClipEvent::Rejected });
     }
 
     fn on_process_negotiated_capabilities(&mut self, flags: ClipboardGeneralCapabilityFlags) {
@@ -162,6 +163,8 @@ mod tests {
         c.on_format_data_response(FormatDataResponse::new_unicode_string("你好"));
         c.on_format_data_response(FormatDataResponse::new_error());
         c.on_file_contents_response(FileContentsResponse::new_error(7));
+        c.on_format_list_response(true);
+        c.on_format_list_response(false);
         assert_eq!(
             c.take_events(),
             vec![
@@ -171,6 +174,8 @@ mod tests {
                 ClipEvent::RemoteText("你好".into()),
                 ClipEvent::DataFailed,
                 ClipEvent::FileData { stream_id: 7, data: None },
+                ClipEvent::Accepted,
+                ClipEvent::Rejected,
             ]
         );
         assert!(c.take_events().is_empty());

@@ -59,8 +59,8 @@ pub enum Command {
     },
     /// 窗口失去焦点时松开所有按键，避免远程卡在按下状态。
     ReleaseAll,
-    /// 本地剪贴板的文本变了。
-    Clipboard(String),
+    /// 本地剪贴板的文本变了；远程回复了这次通告才回应，不用通告时直接丢弃。
+    Clipboard(String, oneshot::Sender<()>),
     /// 把本机文件放到远程剪贴板，远程粘贴时读取。
     Upload(Upload, Reply),
     /// 把远程复制的文件下载到本机文件夹。
@@ -294,6 +294,8 @@ struct Session<E> {
     emit: E,
     clipboard: bool,
     local_text: Option<String>,
+    /// 等远程回复剪贴板通告的请求。
+    announcing: Vec<oneshot::Sender<()>>,
     /// 等显示控制通道就绪后再发的分辨率。
     pending_resize: Option<(u32, u32, u32)>,
     files: Files,
@@ -518,7 +520,9 @@ impl<E: FnMut(Event) + Send> Session<E> {
             ClipEvent::Unlocked(lock) => {
                 self.files.locks.remove(&lock);
             }
+            ClipEvent::Accepted => self.announced(),
             ClipEvent::Rejected => {
+                self.announced();
                 let current = self.files.current;
                 if let Some(u) = current.and_then(|id| self.files.uploads.get_mut(&id))
                     && u.state() == State::Waiting
@@ -543,6 +547,12 @@ impl<E: FnMut(Event) + Send> Session<E> {
         };
         let msgs = self.cliprdr().map(|c| c.initiate_copy(&formats));
         self.svc(msgs).await
+    }
+
+    fn announced(&mut self) {
+        for done in self.announcing.drain(..) {
+            let _ = done.send(());
+        }
     }
 
     /// 远程剪贴板里的文件变了，通知前端。
@@ -855,7 +865,7 @@ impl<E: FnMut(Event) + Send> Session<E> {
                 self.pending_resize = Some((width, height, scale));
                 self.try_resize().await
             }
-            Command::Clipboard(text) => {
+            Command::Clipboard(text, done) => {
                 if self.local_text.as_deref() == Some(text.as_str()) {
                     return Ok(());
                 }
@@ -864,6 +874,7 @@ impl<E: FnMut(Event) + Send> Session<E> {
                 if !self.cliprdr().is_some_and(|c| c.is_ready()) {
                     return Ok(());
                 }
+                self.announcing.push(done);
                 self.announce().await
             }
             Command::Upload(up, reply) => {
@@ -937,6 +948,7 @@ pub async fn run(
         emit,
         clipboard,
         local_text: None,
+        announcing: Vec::new(),
         pending_resize: None,
         files: Files::default(),
         lock_checked: Instant::now(),

@@ -37,6 +37,10 @@ const DOWNLOAD_DIR_KEY = "sftp.downloadDir";
 const fetchTimer = devTimer("RDP 取帧");
 const drawTimer = devTimer("RDP 绘制");
 
+/** Ctrl+V、Shift+Insert，macOS 上 ⌘ 当作 Ctrl。 */
+const isPaste = (e: ReactKeyboardEvent) =>
+  (e.code === "KeyV" && (e.ctrlKey || (isMac && e.metaKey))) || (e.code === "Insert" && e.shiftKey && !e.ctrlKey);
+
 const dpr = () => window.devicePixelRatio || 1;
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 
@@ -110,7 +114,12 @@ function RdpView({
   const session = useRef<string | null>(null);
   /** 每次连接加一，旧连接迟到的消息据此丢弃。 */
   const gen = useRef(0);
-  const input = useRef<{ queue: RdpInput[]; busy: boolean }>({ queue: [], busy: false });
+  /** gate 完成前排队的输入先不发。 */
+  const input = useRef<{ queue: RdpInput[]; busy: boolean; gate: Promise<void> }>({
+    queue: [],
+    busy: false,
+    gate: Promise.resolve(),
+  });
   const wheel = useRef({ v: 0, h: 0 });
   /** 最近一次和远程同步过的剪贴板文本，避免来回同步同一段内容。 */
   const lastClip = useRef<string | null>(null);
@@ -182,6 +191,7 @@ function RdpView({
     q.busy = true;
     (async () => {
       while (q.queue.length) {
+        await q.gate;
         const batch = q.queue;
         q.queue = [];
         const id = session.current;
@@ -193,17 +203,14 @@ function RdpView({
     })();
   };
 
-  const syncClipboard = () => {
+  /** 本机剪贴板有新文本时交给远程，远程接受后才完成。 */
+  const syncClipboard = async () => {
     const id = session.current;
     if (!id || !clipboardRef.current) return;
-    readText().then(
-      (text) => {
-        if (!text || text === lastClip.current || session.current !== id) return;
-        lastClip.current = text;
-        rdpApi.clipboard(id, text).catch(() => {});
-      },
-      () => {},
-    );
+    const text = await readText().catch(() => "");
+    if (!text || text === lastClip.current || session.current !== id) return;
+    lastClip.current = text;
+    await rdpApi.clipboard(id, text).catch(() => {});
   };
 
   /** shareDir 是这次连接要用的共享文件夹，刚改过时连接设置可能还没刷新到 props。 */
@@ -215,6 +222,8 @@ function RdpView({
     const my = ++gen.current;
     wake();
     let ended = false;
+    // 新会话的远程剪贴板里还没有本机的内容。
+    lastClip.current = null;
     setLinkedDir(shareDir);
     setShare(null);
     setRemoteFiles(null);
@@ -416,6 +425,8 @@ function RdpView({
       if (down && isReconnectEnter(e.nativeEvent)) reconnect();
       return;
     }
+    // 获得焦点时的同步可能还没完成，或者剪贴板是在焦点没离开时变的；粘贴键排在同步之后，否则远程粘贴出旧内容。
+    if (down && isPaste(e)) input.current.gate = syncClipboard();
     if (isMac && (e.code === "MetaLeft" || e.code === "MetaRight")) {
       send({ t: "key", code: e.code === "MetaLeft" ? "ControlLeft" : "ControlRight", down });
       return;

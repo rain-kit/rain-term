@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
@@ -64,6 +65,8 @@ pub struct UploadStarted {
     /// 名字远程不支持、路径太长等原因没有上传的项数。
     pub skipped: u32,
 }
+
+const CLIPBOARD_WAIT: Duration = Duration::from_secs(1);
 
 fn transfer_failed(m: Msg) -> ApiError {
     error::RDP_TRANSFER_FAILED.msg(m)
@@ -281,8 +284,13 @@ impl RdpService {
         )
     }
 
-    pub fn clipboard(&self, id: &str, text: String) -> ApiResult<()> {
-        self.send(id, Command::Clipboard(text))
+    /// 把本机剪贴板的文本交给远程，远程接受后才返回，前端等它返回再发粘贴的按键。
+    /// 服务器迟迟不回复时也只等 [`CLIPBOARD_WAIT`]，粘贴按键不能一直卡住。
+    pub async fn clipboard(&self, id: &str, text: String) -> ApiResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(id, Command::Clipboard(text, tx))?;
+        let _ = tokio::time::timeout(CLIPBOARD_WAIT, rx).await;
+        Ok(())
     }
 
     async fn request(

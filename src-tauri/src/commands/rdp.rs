@@ -64,10 +64,10 @@ pub async fn rdp_resize(
     s.rdp.resize(&id, width, height, scale)
 }
 
-/// 本机剪贴板的文本，远程粘贴时使用。
+/// 本机剪贴板的文本，远程粘贴时使用；远程接受后才返回。
 #[tauri::command]
 pub async fn rdp_clipboard(s: S<'_>, id: String, text: String) -> ApiResult<()> {
-    s.rdp.clipboard(&id, text)
+    s.rdp.clipboard(&id, text).await
 }
 
 /// 等下一条画面，以二进制返回（前端收到 ArrayBuffer）；会话结束时返回空数据。
