@@ -5,15 +5,15 @@ import type { PanelMode, PanelPosition } from "../lib/types";
 import { ResizeHandle, useStoredSize, type SizeSpec } from "./Resizer";
 import { cx, IconButton } from "./ui";
 
-/** 放在右侧时宽度、放在下方时高度占标签内容区域的比例，两者分别保存；服务器状态和 SFTP 共用，切换时大小不变。 */
+/** 放在右侧时宽度、放在下方时高度占标签内容区域的比例，两者分别保存；服务器状态、SFTP 和容器共用，切换时大小不变。 */
 const WIDTH: SizeSpec = { key: "panel.width", initial: 0.25, min: 0.05, max: 0.7 };
 const HEIGHT: SizeSpec = { key: "panel.height", initial: 0.3, min: 0.05, max: 0.7 };
 
-const TITLE = { monitor: "monitor.title", sftp: "sftp.title" } as const;
-const HIDE = { monitor: "monitor.hide", sftp: "sftp.hide" } as const;
+const TITLE = { monitor: "monitor.title", sftp: "sftp.title", docker: "docker.title" } as const;
+const HIDE = { monitor: "monitor.hide", sftp: "sftp.hide", docker: "docker.hide" } as const;
 
 /**
- * 终端右侧或下方的侧栏，显示服务器状态或 SFTP。
+ * 终端右侧或下方的侧栏，显示服务器状态、SFTP 或容器。
  * 隐藏时仍然渲染子元素，SFTP 不会因此断开或取消传输。
  */
 export default function SidePanel({

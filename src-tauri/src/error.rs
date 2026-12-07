@@ -154,3 +154,9 @@ pub const RDP_CONNECT_FAILED: Code = Code(600001, "err.rdpConnectFailed", "远�
 pub const RDP_NOT_FOUND: Code = Code(600002, "err.rdpNotFound", "远程桌面会话不存在或已关闭");
 pub const RDP_TRANSFER_FAILED: Code = Code(600003, "err.rdpTransferFailed", "远程桌面文件传输失败");
 pub const RDP_SHARE_FAILED: Code = Code(600004, "err.rdpShareFailed", "设置共享文件夹失败");
+
+// -------------------- Docker 1000000 -------------------- //
+pub const DOCKER_NOT_CONNECTED: Code =
+    Code(1000001, "err.dockerNotConnected", "连接尚未建立，无法读取容器");
+pub const DOCKER_FAILED: Code = Code(1000002, "err.dockerFailed", "读取容器失败");
+pub const DOCKER_BAD_NAME: Code = Code(1000003, "err.dockerBadName", "容器名称无效");

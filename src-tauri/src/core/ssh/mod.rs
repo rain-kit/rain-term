@@ -403,6 +403,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Killable<S> {
     }
 }
 
+/// [`SshClient::exec_stream`] 收到的一段输出来自标准输出还是标准错误。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    Stdout,
+    Stderr,
+}
+
 pub struct SshClient {
     handle: Handle<ClientHandler>,
     kill: CancellationToken,
@@ -475,6 +482,39 @@ impl SshClient {
             }
         }
         Ok(out)
+    }
+
+    /// 在一条一次性 channel 上执行命令，标准输出和标准错误每收到一段就交给 on_data，命令结束后返回退出码
+    /// （服务器没有报告时为 None）。标准输入一直不关闭，channel 关闭时服务器才关闭它，命令可以据此知道该退出了。
+    /// cancel 取消时关闭 channel，返回 [`SshError::Cancelled`]。
+    pub async fn exec_stream(
+        &self,
+        command: &str,
+        cancel: &CancellationToken,
+        mut on_data: impl FnMut(Output, &[u8]),
+    ) -> Result<Option<u32>, SshError> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel.exec(false, command.as_bytes()).await?;
+        let mut code = None;
+        loop {
+            let msg = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = channel.close().await;
+                    return Err(SshError::Cancelled);
+                }
+                m = channel.wait() => m,
+            };
+            match msg {
+                None | Some(russh::ChannelMsg::Close) => break,
+                Some(russh::ChannelMsg::Data { data }) => on_data(Output::Stdout, &data),
+                Some(russh::ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                    on_data(Output::Stderr, &data)
+                }
+                Some(russh::ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
+                _ => {}
+            }
+        }
+        Ok(code)
     }
 
     /// 通过 direct-tcpip 让服务器连接 t，在这条 channel 上建立到 t 的 SSH 连接；jump 是本连接在提示里的名称。

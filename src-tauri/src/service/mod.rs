@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod conn;
+pub mod docker;
 mod electerm;
 mod finalshell;
 pub mod fonts;

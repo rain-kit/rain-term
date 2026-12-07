@@ -3,6 +3,7 @@
 
 pub mod accounts;
 pub mod conn;
+pub mod docker;
 pub mod keys;
 pub mod monitor;
 pub mod rdp;

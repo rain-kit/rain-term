@@ -6,7 +6,10 @@ import type {
   ActiveConn,
   AutoSizeEnd,
   ConnView,
+  ContainerInfo,
   DirSize,
+  DockerLogEvent,
+  DockerStatus,
   ExportResult,
   FilePreview,
   FileSaved,
@@ -240,6 +243,19 @@ export const monitorApi = {
     return invoke<string>("monitor_open", { connId, onEvent: ch });
   },
   close: (id: string) => invoke<void>("monitor_close", { id }),
+};
+
+/** Docker 容器，见 src-tauri/src/service/docker.rs。只用终端已建立的 SSH 连接；sudo 取检测结果。 */
+export const dockerApi = {
+  detect: (connId: string) => invoke<DockerStatus>("docker_detect", { connId }),
+  list: (connId: string, sudo: boolean, stats: boolean) => invoke<ContainerInfo[]>("docker_list", { connId, sudo, stats }),
+  /** 显示最近 tail 行并跟随新输出，返回日志会话 ID。 */
+  logsOpen: (connId: string, container: string, tail: number, sudo: boolean, onEvent: (e: DockerLogEvent) => void) => {
+    const ch = new Channel<DockerLogEvent>();
+    ch.onmessage = onEvent;
+    return invoke<string>("docker_logs_open", { connId, container, tail, sudo, onEvent: ch });
+  },
+  logsClose: (id: string) => invoke<void>("docker_logs_close", { id }),
 };
 
 /** 远程桌面，见 src-tauri/src/service/rdp.rs。 */

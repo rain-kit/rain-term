@@ -1,6 +1,7 @@
-import { Activity, CopyPlus, FolderOpen, Monitor, PlugZap, SquareTerminal, X, type LucideIcon } from "lucide-react";
+import { Activity, Container, CopyPlus, FolderOpen, Monitor, PlugZap, SquareTerminal, X, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ConnList from "../components/ConnList";
+import DockerPanel from "../components/DockerPanel";
 import ModeLayout from "../components/ModeLayout";
 import MonitorPanel from "../components/MonitorPanel";
 import QuickConnect from "../components/QuickConnect";
@@ -10,23 +11,23 @@ import SidePanel from "../components/SidePanel";
 import TabBar, { type TabStatus } from "../components/TabBar";
 import TerminalView from "../components/TerminalView";
 import { Button, Confirm, cx, Empty, IconButton, type MenuItem } from "../components/ui";
-import { events, workspaceApi } from "../lib/api";
+import { dockerApi, events, workspaceApi } from "../lib/api";
 import { defaultTab, isIncognito } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { onOpenConnRequest, useConns, useSettings } from "../lib/store";
-import type { ConnView, PanelMode, PanelPosition, TabKind } from "../lib/types";
+import type { ConnView, DockerInfo, PanelMode, PanelPosition, TabKind } from "../lib/types";
 import type { MessageKey } from "../locales/zh-CN";
 
 /** 与后端 service/workspace.rs 的 MAX_RECENT 一致。 */
 const MAX_RECENT = 20;
-/** 侧栏显示服务器状态、SFTP 还是隐藏，默认显示服务器状态。 */
+/** 侧栏显示服务器状态、SFTP、容器还是隐藏，默认显示服务器状态。 */
 const PANEL_KEY = "panel.mode";
 /** 侧栏在右侧还是下方，默认右侧。 */
 const POSITION_KEY = "panel.position";
 
 const loadPanel = (): PanelMode | null => {
   const v = localStorage.getItem(PANEL_KEY);
-  return v === "none" ? null : v === "sftp" ? "sftp" : "monitor";
+  return v === "none" ? null : v === "sftp" || v === "docker" ? v : "monitor";
 };
 
 interface Tab {
@@ -44,6 +45,8 @@ interface Tab {
   sftp: boolean;
   /** shell 最近报告的当前目录，侧栏 SFTP 跟随终端时使用。 */
   cwd?: string;
+  /** 连上后检测到服务器上可以使用 Docker；没有安装、没有权限等不可用时为空，不显示容器按钮。 */
+  docker?: DockerInfo;
 }
 
 interface TabHandlers {
@@ -184,7 +187,10 @@ export default function Terminal({
 
   const remove = (keys: string[]) => {
     const gone = new Set(keys);
-    keys.forEach((k) => handlerCache.current.delete(k));
+    keys.forEach((k) => {
+      handlerCache.current.delete(k);
+      dockerGen.current.delete(k);
+    });
     setTabs((list) => list.filter((x) => !gone.has(x.key)));
     if (active && gone.has(active)) {
       // 优先切到右边最近的剩余标签，没有时切到左边的。
@@ -202,7 +208,7 @@ export default function Terminal({
 
   // 没有字段变化时返回原数组，shell 每次报告相同目录不会重新渲染整个终端页。
   const update = useCallback(
-    (key: string, patch: Partial<Pick<Tab, "status" | "busy" | "sftp" | "cwd">>) =>
+    (key: string, patch: Partial<Pick<Tab, "status" | "busy" | "sftp" | "cwd" | "docker">>) =>
       setTabs((list) => {
         const i = list.findIndex((x) => x.key === key);
         const x = list[i];
@@ -214,13 +220,38 @@ export default function Terminal({
     [],
   );
 
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+
+  // 终端连上后检测服务器上能不能用 Docker，断开后清掉，重连后重新检测；过期的检测结果丢弃。
+  const dockerGen = useRef(new Map<string, number>());
+  const detectDocker = (key: string, connected: boolean) => {
+    const gen = (dockerGen.current.get(key) ?? 0) + 1;
+    dockerGen.current.set(key, gen);
+    if (!connected) {
+      update(key, { docker: undefined });
+      return;
+    }
+    const tab = tabsRef.current.find((x) => x.key === key);
+    if (tab?.kind !== "term") return;
+    dockerApi.detect(tab.connId).then(
+      (st) => {
+        if (dockerGen.current.get(key) === gen && st.state === "ok") update(key, { docker: { version: st.version, sudo: st.sudo } });
+      },
+      () => {},
+    );
+  };
+
   // 每个标签的回调只创建一次，配合 memo 的视图组件，props 不变时不重新渲染。
   const handlerCache = useRef(new Map<string, TabHandlers>());
   const handlers = (key: string) => {
     let h = handlerCache.current.get(key);
     if (!h) {
       h = {
-        onStatus: (s) => update(key, { status: s }),
+        onStatus: (s) => {
+          update(key, { status: s });
+          detectDocker(key, s === "connected");
+        },
         onCwd: (p) => update(key, { cwd: p }),
         onBusy: (n) => update(key, { busy: n }),
       };
@@ -319,6 +350,16 @@ export default function Terminal({
                     >
                       <FolderOpen size={15} />
                     </IconButton>
+                    {current.docker && (
+                      <IconButton
+                        label={t(panel === "docker" ? "docker.hide" : "docker.show")}
+                        size="sm"
+                        className={cx(panel === "docker" && "bg-accent/12 text-accent")}
+                        onClick={() => togglePanel("docker")}
+                      >
+                        <Container size={15} />
+                      </IconButton>
+                    )}
                   </>
                 )
               }
@@ -366,7 +407,7 @@ export default function Terminal({
               </div>
               <SidePanel
                 mode={panel ?? "monitor"}
-                visible={!!panel && !!panelTab}
+                visible={!!panel && !!panelTab && (panel !== "docker" || !!panelTab.docker)}
                 position={position}
                 onPosition={movePanel}
                 onClose={() => showPanel(null)}
@@ -374,6 +415,7 @@ export default function Terminal({
                 {panel === "monitor" && panelTab && (
                   <MonitorPanel key={panelTab.key} connId={panelTab.connId} connected={panelTab.status === "connected"} />
                 )}
+                {panel === "docker" && panelTab?.docker && <DockerPanel key={panelTab.key} connId={panelTab.connId} docker={panelTab.docker} />}
                 {panel === "sftp" && panelTab && !panelTab.sftp && (
                   <div className="px-4 py-6 text-center text-xs text-muted">{t("sftp.waiting")}</div>
                 )}

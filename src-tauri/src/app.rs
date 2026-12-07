@@ -13,6 +13,7 @@ use crate::logging;
 use crate::secrets::{FileBackend, Secrets};
 use crate::service::accounts::AccountService;
 use crate::service::conn::ConnService;
+use crate::service::docker::DockerService;
 use crate::service::hostkey::HostKeyService;
 use crate::service::keys::KeyService;
 use crate::service::monitor::MonitorService;
@@ -42,6 +43,7 @@ pub struct AppState {
     pub sftp: Arc<SftpService>,
     pub rdp: Arc<RdpService>,
     pub monitor: Arc<MonitorService>,
+    pub docker: Arc<DockerService>,
     pub tunnels: Arc<TunnelService>,
     pub traffic: TrafficService,
     pub workspace: WorkspaceService,
@@ -53,13 +55,14 @@ impl AppState {
         self.data_dir.join("logs")
     }
 
-    /// 关闭全部终端会话、SFTP 面板、远程桌面、服务器监控和 SSH 连接。
+    /// 关闭全部终端会话、SFTP 面板、远程桌面、服务器监控、容器日志和 SSH 连接。
     /// 隧道不受影响，留在托盘时照常转发，退出程序时才停止。
     pub fn close_all(&self) {
         self.sessions.close_all();
         self.sftp.close_all();
         self.rdp.close_all();
         self.monitor.close_all();
+        self.docker.close_all();
         self.pool.close_all();
     }
 }
@@ -117,6 +120,7 @@ pub fn setup(
     let sftp = SftpService::new(conns.clone(), pool.clone());
     let rdp = RdpService::new(conns.clone(), pool.clone(), host_keys.clone());
     let monitor = MonitorService::new(conns.clone(), pool.clone());
+    let docker = DockerService::new(conns.clone(), pool.clone());
     let workspace = WorkspaceService::new(data_dir.join("workspace.json"));
     let updater = Updater::new(app.package_info().version.to_string());
     let silent = cfg.app.silent_start;
@@ -132,6 +136,7 @@ pub fn setup(
         sftp,
         rdp,
         monitor,
+        docker,
         tunnels: tunnels.clone(),
         traffic,
         workspace,

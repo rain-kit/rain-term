@@ -442,8 +442,49 @@ export type ProcSort = "cpu" | "mem";
 /** 终端侧栏在右侧还是下方。 */
 export type PanelPosition = "right" | "bottom";
 
-/** 终端侧栏显示服务器状态还是 SFTP。 */
-export type PanelMode = "monitor" | "sftp";
+/** 终端侧栏显示服务器状态、SFTP 还是容器。 */
+export type PanelMode = "monitor" | "sftp" | "docker";
+
+// ---------- Docker，见 src-tauri/src/service/docker.rs ----------
+
+/** 检测结果：ok 时可以使用，sudo 表示要通过免密 sudo 使用；其余都不可用。 */
+export type DockerStatus =
+  | { state: "ok"; version: string; sudo: boolean }
+  | { state: "missing" | "denied" | "stopped" | "failed" };
+
+export interface DockerInfo {
+  version: string;
+  sudo: boolean;
+}
+
+export interface ContainerInfo {
+  id: string;
+  name: string;
+  image: string;
+  /** running、exited、paused、restarting、created、dead 等。 */
+  state: string;
+  /** docker 给出的状态说明，如 Up 3 hours。 */
+  status: string;
+  ports: string;
+  /** docker 给出的创建时间原文。 */
+  created: string;
+  /** 100 表示占满一个核；没有读取占用或没在运行时没有。 */
+  cpu?: number;
+  /** 字节。 */
+  mem?: number;
+}
+
+export interface LogLine {
+  text: string;
+  /** 来自标准错误。 */
+  err?: boolean;
+}
+
+/** end 和 failed 一定是最后一条。 */
+export type DockerLogEvent =
+  | { type: "lines"; lines: LogLine[] }
+  | { type: "end"; code?: number }
+  | { type: "failed"; error: I18nMsg };
 
 // ---------- 远程桌面，见 src-tauri/src/service/rdp.rs ----------
 

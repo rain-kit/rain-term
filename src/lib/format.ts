@@ -96,6 +96,13 @@ export function formatTime(secs: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** docker logs 的时间戳（RFC 3339，精确到纳秒）→ 本地时间 2026-11-17 09:05:07；无法解析时原样返回。 */
+export function formatLogTime(ts: string): string {
+  const d = new Date(ts.replace(/(\.\d{3})\d+/, "$1"));
+  if (Number.isNaN(d.getTime())) return ts;
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 /** 密钥类型：ssh-ed25519 → ED25519，ssh-rsa → RSA 4096，ecdsa-sha2-nistp256 → ECDSA P-256。 */
 export function keyTypeLabel(k: { algorithm: string; bits?: number }): string {
   const a = k.algorithm;
