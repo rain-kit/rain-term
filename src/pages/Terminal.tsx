@@ -1,11 +1,13 @@
 import { Activity, Container, CopyPlus, FolderOpen, Monitor, PlugZap, SquareTerminal, X, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ConnList from "../components/ConnList";
+import DockerLogs, { LOGS_HEIGHT } from "../components/DockerLogs";
 import DockerPanel from "../components/DockerPanel";
 import ModeLayout from "../components/ModeLayout";
 import MonitorPanel from "../components/MonitorPanel";
 import QuickConnect from "../components/QuickConnect";
 import RdpView from "../components/RdpView";
+import { useStoredSize } from "../components/Resizer";
 import SftpPanel from "../components/SftpPanel";
 import SidePanel from "../components/SidePanel";
 import TabBar, { type TabStatus } from "../components/TabBar";
@@ -47,6 +49,8 @@ interface Tab {
   cwd?: string;
   /** 连上后检测到服务器上可以使用 Docker；没有安装、没有权限等不可用时为空，不显示容器按钮。 */
   docker?: DockerInfo;
+  /** 在终端下方查看日志的容器；断线期间保留，重连后接着显示。 */
+  logs?: { id: string; name: string };
 }
 
 interface TabHandlers {
@@ -90,6 +94,7 @@ export default function Terminal({
   const [position, setPosition] = useState<PanelPosition>(() =>
     localStorage.getItem(POSITION_KEY) === "bottom" ? "bottom" : "right",
   );
+  const [logsHeight, setLogsHeight, commitLogsHeight] = useStoredSize(LOGS_HEIGHT);
 
   const showPanel = (v: PanelMode | null) => {
     setPanel(v);
@@ -208,7 +213,7 @@ export default function Terminal({
 
   // 没有字段变化时返回原数组，shell 每次报告相同目录不会重新渲染整个终端页。
   const update = useCallback(
-    (key: string, patch: Partial<Pick<Tab, "status" | "busy" | "sftp" | "cwd" | "docker">>) =>
+    (key: string, patch: Partial<Pick<Tab, "status" | "busy" | "sftp" | "cwd" | "docker" | "logs">>) =>
       setTabs((list) => {
         const i = list.findIndex((x) => x.key === key);
         const x = list[i];
@@ -404,6 +409,24 @@ export default function Terminal({
                     )}
                   </div>
                 ))}
+                {tabs.map(
+                  (x) =>
+                    x.docker &&
+                    x.logs && (
+                      <DockerLogs
+                        key={`${x.key}:${x.logs.id}`}
+                        connId={x.connId}
+                        sudo={x.docker.sudo}
+                        container={x.logs.id}
+                        name={x.logs.name}
+                        active={x.key === active}
+                        height={logsHeight}
+                        onResize={setLogsHeight}
+                        onCommit={commitLogsHeight}
+                        onClose={() => update(x.key, { logs: undefined })}
+                      />
+                    ),
+                )}
               </div>
               <SidePanel
                 mode={panel ?? "monitor"}
@@ -415,7 +438,15 @@ export default function Terminal({
                 {panel === "monitor" && panelTab && (
                   <MonitorPanel key={panelTab.key} connId={panelTab.connId} connected={panelTab.status === "connected"} />
                 )}
-                {panel === "docker" && panelTab?.docker && <DockerPanel key={panelTab.key} connId={panelTab.connId} docker={panelTab.docker} />}
+                {panel === "docker" && panelTab?.docker && (
+                  <DockerPanel
+                    key={panelTab.key}
+                    connId={panelTab.connId}
+                    docker={panelTab.docker}
+                    selected={panelTab.logs?.id}
+                    onSelect={(c) => update(panelTab.key, { logs: c ? { id: c.id, name: c.name } : undefined })}
+                  />
+                )}
                 {panel === "sftp" && panelTab && !panelTab.sftp && (
                   <div className="px-4 py-6 text-center text-xs text-muted">{t("sftp.waiting")}</div>
                 )}

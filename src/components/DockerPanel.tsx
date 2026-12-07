@@ -1,39 +1,19 @@
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { ArrowDownToLine, ChevronDown, Clock, Copy, Eraser, Gauge, ListFilter, LoaderCircle, RotateCw, X } from "lucide-react";
-import type { ITheme } from "@xterm/xterm";
-import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { parseAnsi, spanStyle, type AnsiSpan } from "../lib/ansi";
+import { Gauge, ListFilter, LoaderCircle, RotateCw } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
 import { dockerApi, errorMessage } from "../lib/api";
-import { formatBytes, formatLogTime, formatPercent } from "../lib/format";
+import { formatBytes, formatPercent } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { useSettings, useToast } from "../lib/store";
-import { terminalTheme } from "../lib/terminalThemes";
-import type { ContainerInfo, DockerInfo, LogLine } from "../lib/types";
+import type { ContainerInfo, DockerInfo } from "../lib/types";
 import { usePageVisible } from "../lib/visible";
-import { ResizeHandle, useStoredSize, type SizeSpec } from "./Resizer";
-import { cx, IconButton, Menu } from "./ui";
+import { cx, IconButton } from "./ui";
 
 /** 侧栏可见时刷新容器列表的间隔。 */
 const REFRESH_MS = 5000;
-/** 最多保留的日志行数，与后端 service/docker.rs 的 MAX_LINES 一致。 */
-const MAX_LINES = 5000;
-const TAILS = [100, 500, 1000, 5000];
-const DEFAULT_TAIL = 500;
-/** 打开日志后这么久还没有输出，就不再显示“正在读取”。 */
-const LOADING_MS = 1500;
 const RUNNING_KEY = "docker.runningOnly";
 const STATS_KEY = "docker.stats";
-const TIME_KEY = "docker.timestamps";
-const TAIL_KEY = "docker.tail";
-/** 日志区占容器列表和日志总高度的比例。 */
-const LOGS_HEIGHT: SizeSpec = { key: "docker.logsHeight", initial: 0.6, min: 0.15, max: 0.9 };
 
 const loadFlag = (key: string) => localStorage.getItem(key) === "1";
 const saveFlag = (key: string, v: boolean) => localStorage.setItem(key, v ? "1" : "0");
-const loadTail = () => {
-  const n = Number(localStorage.getItem(TAIL_KEY));
-  return TAILS.includes(n) ? n : DEFAULT_TAIL;
-};
 
 const DOT: Record<string, string> = {
   running: "bg-emerald-500",
@@ -47,25 +27,6 @@ const DOT: Record<string, string> = {
 /** 运行中的排在前面，其余保持 docker ps 的顺序（新创建的在前）。 */
 const runningFirst = (list: ContainerInfo[]) =>
   [...list].sort((a, b) => Number(b.state === "running") - Number(a.state === "running"));
-
-/** docker logs -t 加在每行开头的时间戳。 */
-const STAMP = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)) ?/;
-
-interface Row {
-  n: number;
-  /** 已格式化的本地时间。 */
-  time?: string;
-  /** 去掉控制序列后的文字，复制时用。 */
-  text: string;
-  spans: AnsiSpan[];
-  err?: boolean;
-}
-
-function toRow(line: LogLine, n: number): Row {
-  const m = STAMP.exec(line.text);
-  const spans = parseAnsi(m ? line.text.slice(m[0].length) : line.text);
-  return { n, time: m ? formatLogTime(m[1]) : undefined, text: spans.map((s) => s.text).join(""), spans, err: line.err };
-}
 
 function Note({ children, error }: { children: ReactNode; error?: boolean }) {
   return <div className={cx("px-1 py-6 text-center leading-relaxed", error ? "text-red-600 dark:text-red-400" : "text-muted")}>{children}</div>;
@@ -104,195 +65,19 @@ function ContainerRow({ c, active, onClick }: { c: ContainerInfo; active: boolea
   );
 }
 
-/** 一行日志，按日志里的颜色控制序列显示颜色；没有指定颜色的部分，标准错误显示为红色。 */
-const LogRow = memo(function LogRow({ row, time, theme }: { row: Row; time: boolean; theme: ITheme }) {
-  return (
-    <div className={cx("break-all whitespace-pre-wrap", row.err && "text-red-600 dark:text-red-400")}>
-      {time && row.time && <span className="mr-2 text-muted">{row.time}</span>}
-      {row.spans.map((s, i) => (
-        <span key={i} style={spanStyle(s, theme)}>
-          {s.text}
-        </span>
-      ))}
-    </div>
-  );
-});
-
-type LogState = { s: "loading" } | { s: "live" } | { s: "end"; code?: number } | { s: "failed"; error: unknown };
-
-/** 一个容器的日志：先显示最近若干行，再跟随新输出；滚到底部时自动跟随，往上翻看时暂停跟随。 */
-function LogView({
+/** 侧栏里的容器列表；点击容器在终端下方查看它的日志，再点一次关闭。只用终端已建立的 SSH 连接。 */
+export default function DockerPanel({
   connId,
-  sudo,
-  container,
-  name,
-  height,
-  onResize,
-  onCommit,
-  onClose,
+  docker,
+  selected,
+  onSelect,
 }: {
   connId: string;
-  sudo: boolean;
-  container: string;
-  name: string;
-  height: number;
-  onResize: (v: number) => void;
-  onCommit: (v: number) => void;
-  onClose: () => void;
+  docker: DockerInfo;
+  /** 正在查看日志的容器 ID。 */
+  selected?: string;
+  onSelect: (c: ContainerInfo | null) => void;
 }) {
-  const { t } = useI18n();
-  const toast = useToast();
-  const { dark } = useSettings();
-  // 日志区背景跟随界面明暗，颜色也用跟随界面明暗的那套终端配色。
-  const theme = terminalTheme("auto", dark);
-  const [rows, setRows] = useState<Row[]>([]);
-  const [state, setState] = useState<LogState>({ s: "loading" });
-  const [tail, setTail] = useState(loadTail);
-  const [time, setTime] = useState(() => loadFlag(TIME_KEY));
-  const [follow, setFollow] = useState(true);
-  const scroller = useRef<HTMLDivElement>(null);
-  const seq = useRef(0);
-
-  useEffect(() => {
-    setRows([]);
-    setState({ s: "loading" });
-    setFollow(true);
-    let closed = false;
-    let id: string | null = null;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    dockerApi
-      .logsOpen(connId, container, tail, sudo, (e) => {
-        if (closed) return;
-        if (e.type === "lines") {
-          const add = e.lines.map((l) => toRow(l, seq.current++));
-          setRows((r) => {
-            const next = r.concat(add);
-            return next.length > MAX_LINES ? next.slice(next.length - MAX_LINES) : next;
-          });
-          setState((s) => (s.s === "loading" ? { s: "live" } : s));
-        } else if (e.type === "end") setState({ s: "end", code: e.code });
-        else setState({ s: "failed", error: e.error });
-      })
-      .then((x) => {
-        if (closed) {
-          dockerApi.logsClose(x).catch(() => {});
-          return;
-        }
-        id = x;
-        timer = setTimeout(() => setState((s) => (s.s === "loading" ? { s: "live" } : s)), LOADING_MS);
-      })
-      .catch((err) => !closed && setState({ s: "failed", error: err }));
-    return () => {
-      closed = true;
-      clearTimeout(timer);
-      if (id) dockerApi.logsClose(id).catch(() => {});
-    };
-  }, [connId, container, tail, sudo]);
-
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (el && follow) el.scrollTop = el.scrollHeight;
-  }, [rows, follow, time, state]);
-
-  const onScroll = () => {
-    const el = scroller.current;
-    if (!el) return;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
-    if (atBottom !== follow) setFollow(atBottom);
-  };
-
-  const pickTail = (n: number) => {
-    setTail(n);
-    localStorage.setItem(TAIL_KEY, String(n));
-  };
-  const toggleTime = () => {
-    setTime(!time);
-    saveFlag(TIME_KEY, !time);
-  };
-  const copy = () => {
-    const text = rows.map((r) => (time && r.time ? `${r.time} ${r.text}` : r.text)).join("\n");
-    writeText(text).then(() => toast.success(t("docker.logsCopied")), toast.error);
-  };
-
-  let notice: ReactNode = null;
-  if (state.s === "loading") {
-    notice = (
-      <Note>
-        <LoaderCircle size={16} className="mx-auto mb-2 animate-spin" />
-        {t("docker.logsLoading")}
-      </Note>
-    );
-  } else if (state.s === "failed") {
-    notice = <div className="py-1 font-sans text-red-600 dark:text-red-400">{errorMessage(state.error)}</div>;
-  } else if (state.s === "end") {
-    notice = (
-      <div className="py-1 font-sans text-muted">
-        {state.code ? t("docker.logsEndedCode", { code: state.code }) : t("docker.logsEnded")}
-      </div>
-    );
-  } else if (!rows.length) {
-    notice = <Note>{t("docker.logsEmpty")}</Note>;
-  }
-
-  return (
-    <section className="relative flex shrink-0 flex-col border-t border-line bg-canvas" style={{ height: `${height * 100}%` }}>
-      <ResizeHandle spec={LOGS_HEIGHT} side="top" size={height} onChange={onResize} onCommit={onCommit} />
-      <div className="flex h-8 shrink-0 items-center gap-0.5 border-b border-line pr-1 pl-3">
-        <span className="min-w-0 flex-1 truncate font-medium" title={name}>
-          {t("docker.logs")} · {name}
-        </span>
-        <Menu
-          trigger={(open) => (
-            <button
-              type="button"
-              onClick={open}
-              className="flex h-6 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-muted transition-colors hover:bg-subtle hover:text-ink"
-            >
-              {t("docker.tail", { count: tail })}
-              <ChevronDown size={12} />
-            </button>
-          )}
-          items={TAILS.map((n) => ({ label: t("docker.tail", { count: n }), checked: n === tail, onClick: () => pickTail(n) }))}
-        />
-        <IconButton label={t("docker.timestamps")} size="xs" className={cx(time && "bg-accent/12 text-accent")} onClick={toggleTime}>
-          <Clock size={14} />
-        </IconButton>
-        <IconButton label={t("docker.copyLogs")} size="xs" disabled={!rows.length} onClick={copy}>
-          <Copy size={14} />
-        </IconButton>
-        <IconButton label={t("docker.clearLogs")} size="xs" disabled={!rows.length} onClick={() => setRows([])}>
-          <Eraser size={14} />
-        </IconButton>
-        <IconButton label={t("docker.closeLogs")} size="xs" onClick={onClose}>
-          <X size={14} />
-        </IconButton>
-      </div>
-      <div
-        ref={scroller}
-        onScroll={onScroll}
-        className="min-h-0 flex-1 overflow-y-auto px-2.5 py-1.5 font-mono text-[11.5px] leading-[1.5] select-text"
-      >
-        {rows.map((r) => (
-          <LogRow key={r.n} row={r} time={time} theme={theme} />
-        ))}
-        {notice}
-      </div>
-      {!follow && (
-        <button
-          type="button"
-          onClick={() => setFollow(true)}
-          className="absolute right-4 bottom-3 flex h-7 items-center gap-1 rounded-full border border-line bg-surface px-2.5 text-ink shadow-md transition-colors hover:bg-subtle"
-        >
-          <ArrowDownToLine size={13} />
-          {t("docker.follow")}
-        </button>
-      )}
-    </section>
-  );
-}
-
-/** 侧栏里的容器：上面是容器列表，点击容器后下面显示它的日志。只用终端已建立的 SSH 连接。 */
-export default function DockerPanel({ connId, docker }: { connId: string; docker: DockerInfo }) {
   const { t } = useI18n();
   const visible = usePageVisible();
   const [list, setList] = useState<ContainerInfo[] | null>(null);
@@ -301,8 +86,6 @@ export default function DockerPanel({ connId, docker }: { connId: string; docker
   const [reload, setReload] = useState(0);
   const [runningOnly, setRunningOnly] = useState(() => loadFlag(RUNNING_KEY));
   const [stats, setStats] = useState(() => loadFlag(STATS_KEY));
-  const [selected, setSelected] = useState<{ id: string; name: string } | null>(null);
-  const [height, setHeight, commitHeight] = useStoredSize(LOGS_HEIGHT);
 
   // 窗口最小化时停止刷新；上一次没读完不会再发下一次。
   useEffect(() => {
@@ -363,14 +146,7 @@ export default function DockerPanel({ connId, docker }: { connId: string; docker
           </div>
         )}
         {shown.length ? (
-          shown.map((c) => (
-            <ContainerRow
-              key={c.id}
-              c={c}
-              active={c.id === selected?.id}
-              onClick={() => setSelected(c.id === selected?.id ? null : { id: c.id, name: c.name })}
-            />
-          ))
+          shown.map((c) => <ContainerRow key={c.id} c={c} active={c.id === selected} onClick={() => onSelect(c.id === selected ? null : c)} />)
         ) : (
           <Note>{t(runningOnly && list.length ? "docker.emptyRunning" : "docker.empty")}</Note>
         )}
@@ -394,22 +170,7 @@ export default function DockerPanel({ connId, docker }: { connId: string; docker
           <RotateCw size={15} className={cx(loading && "animate-spin")} />
         </IconButton>
       </div>
-      <div className="relative flex min-h-0 flex-1 flex-col">
-        <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-1.5 select-none">{body}</div>
-        {selected && (
-          <LogView
-            key={selected.id}
-            connId={connId}
-            sudo={docker.sudo}
-            container={selected.id}
-            name={selected.name}
-            height={height}
-            onResize={setHeight}
-            onCommit={commitHeight}
-            onClose={() => setSelected(null)}
-          />
-        )}
-      </div>
+      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-1.5 select-none">{body}</div>
     </div>
   );
 }
