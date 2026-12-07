@@ -11,6 +11,7 @@ import type {
   DockerLogEvent,
   DockerStatus,
   ExportResult,
+  FileLogEvent,
   FilePreview,
   FileSaved,
   FontFamily,
@@ -228,6 +229,13 @@ export const sftpApi = {
   download: (id: string, remotePaths: string[], localDir: string) =>
     invoke<Transfer[]>("sftp_download", { id, remotePaths, localDir }),
   cancel: (id: string, taskId: string) => invoke<void>("sftp_cancel", { id, taskId }),
+  /** 显示文件最近 tail 行并跟随新增的内容，返回日志 ID；面板关闭时推送 failed 后停止。 */
+  logOpen: (id: string, path: string, tail: number, onEvent: (e: FileLogEvent) => void) => {
+    const ch = new Channel<FileLogEvent>();
+    ch.onmessage = onEvent;
+    return invoke<string>("sftp_log_open", { id, path, tail, onEvent: ch });
+  },
+  logClose: (logId: string) => invoke<void>("sftp_log_close", { logId }),
   close: (id: string) => invoke<void>("sftp_close", { id }),
   /** 取消时返回空数组。 */
   pickUploadFiles: () => invoke<string[]>("pick_upload_files"),

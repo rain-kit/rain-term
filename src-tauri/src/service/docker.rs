@@ -1,7 +1,7 @@
 //! Docker 容器：在终端已建立的 SSH 连接上执行 docker 命令，检测能不能用、列出容器、跟随容器日志。
 //! 只支持 Linux 服务器；当前用户没有权限但可以免密 sudo 时，命令都加 sudo -n。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::conn::ConnService;
+use super::logbuf::{Batch, LogLine};
 use super::pool::{Client, ClientPool};
 use crate::core::ssh::{Output, SshError};
 use crate::error::{self, ApiResult};
@@ -22,10 +23,6 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 /// 日志攒这么久推送一次，日志很多时不会频繁刷新界面。
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
-/// 一批最多推送的行数，和前端最多保留的行数一致，更早的推过去也会被丢掉。
-const MAX_LINES: usize = 5000;
-/// 单行最长的字节数；没有换行的输出攒到这么长也先作为一行推送。
-const MAX_LINE: usize = 16 * 1024;
 /// 打开日志时最多显示的最近行数。
 const MAX_TAIL: u32 = 10000;
 
@@ -78,14 +75,6 @@ pub struct Container {
     /// 内存占用，字节。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mem: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct LogLine {
-    pub text: String,
-    /// 来自标准错误。
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub err: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -476,65 +465,6 @@ async fn follow(client: &Client, command: &str, sink: &LogSink, cancel: &Cancell
     sink(ev);
 }
 
-/// 还没推送的日志行，最多保留最近 MAX_LINES 行。
-#[derive(Default)]
-struct Batch {
-    /// 还没有换行的半行，标准输出和标准错误分开攒。
-    partial: [Vec<u8>; 2],
-    lines: VecDeque<LogLine>,
-}
-
-impl Batch {
-    fn feed(&mut self, err: bool, data: &[u8]) {
-        for chunk in data.split_inclusive(|&b| b == b'\n') {
-            let (mut text, end) = match chunk.strip_suffix(b"\n") {
-                Some(t) => (t, true),
-                None => (chunk, false),
-            };
-            loop {
-                let buf = &mut self.partial[err as usize];
-                let n = text.len().min(MAX_LINE - buf.len());
-                buf.extend_from_slice(&text[..n]);
-                text = &text[n..];
-                if buf.len() < MAX_LINE {
-                    break;
-                }
-                let line = std::mem::take(buf);
-                self.push(err, &line);
-            }
-            if end {
-                let line = std::mem::take(&mut self.partial[err as usize]);
-                self.push(err, &line);
-            }
-        }
-    }
-
-    /// 命令结束：没有换行的最后半行也作为一行。
-    fn finish(&mut self) {
-        for err in [false, true] {
-            let line = std::mem::take(&mut self.partial[err as usize]);
-            if !line.is_empty() {
-                self.push(err, &line);
-            }
-        }
-    }
-
-    fn push(&mut self, err: bool, line: &[u8]) {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        self.lines.push_back(LogLine {
-            text: String::from_utf8_lossy(line).into_owned(),
-            err,
-        });
-        if self.lines.len() > MAX_LINES {
-            self.lines.pop_front();
-        }
-    }
-
-    fn take(&mut self) -> Vec<LogLine> {
-        std::mem::take(&mut self.lines).into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,56 +565,6 @@ mod tests {
         let cmd = logs_command(true, "web", 500);
         assert!(cmd.contains("sudo -n docker logs --tail 500 -t -f -- web &"));
         assert_eq!(cmd.matches('\'').count(), 2, "整个脚本在一对单引号里");
-    }
-
-    #[test]
-    fn batches_lines() {
-        let mut b = Batch::default();
-        b.feed(false, b"one\r\ntw");
-        b.feed(true, b"oops\n");
-        b.feed(false, b"o\n\nthree");
-        assert_eq!(
-            b.take(),
-            vec![
-                LogLine {
-                    text: "one".into(),
-                    err: false
-                },
-                LogLine {
-                    text: "oops".into(),
-                    err: true
-                },
-                LogLine {
-                    text: "two".into(),
-                    err: false
-                },
-                LogLine {
-                    text: "".into(),
-                    err: false
-                },
-            ]
-        );
-        b.finish();
-        assert_eq!(
-            b.take(),
-            vec![LogLine {
-                text: "three".into(),
-                err: false
-            }]
-        );
-
-        b.feed(false, &vec![b'x'; MAX_LINE + 10]);
-        b.finish();
-        let lines = b.take();
-        assert_eq!(lines.len(), 2, "超长的行拆开推送");
-        assert_eq!(lines[0].text.len(), MAX_LINE);
-
-        for i in 0..MAX_LINES + 5 {
-            b.feed(false, format!("{i}\n").as_bytes());
-        }
-        let lines = b.take();
-        assert_eq!(lines.len(), MAX_LINES);
-        assert_eq!(lines[0].text, "5", "只保留最近的");
     }
 
     #[test]

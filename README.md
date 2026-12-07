@@ -61,6 +61,7 @@ When you run a newer Windows installer over an existing installation, it recomme
 - **SFTP**
   - Opens in the terminal sidebar and shares its connection. Browsing stays smooth even in folders with tens of thousands of files.
   - Create folders, rename, delete and copy paths. Preview text files, and edit and save them when editing is enabled.
+  - Right-click a log file (`.log` and `.out` by default, configurable, rotated files like `app.log.1` included) to follow it live below the terminal like `tail -F`, with the same search as container logs. Truncation, rotation and recreation are picked up automatically, and nothing needs to be installed on the server.
   - Upload and download files and whole folders, or drag files in from your system. Transfers are queued with progress and speed, can be cancelled at any time, and incomplete files are removed. Uploading over an existing file or folder asks for confirmation first.
   - Open as root with sudo, follow the terminal's current directory, and show folder sizes.
 - **SSH tunnels**

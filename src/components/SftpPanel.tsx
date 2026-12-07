@@ -17,6 +17,7 @@ import {
   LoaderCircle,
   Pencil,
   RotateCw,
+  ScrollText,
   Shield,
   ShieldCheck,
   Trash2,
@@ -27,6 +28,7 @@ import { memo, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent 
 import { directFix, ErrorCode, errorCode, errorMessage, sftpApi, type DirectFix } from "../lib/api";
 import { formatBytes, formatTime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { isLogFile } from "../lib/logfile";
 import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { AutoSizeEnd, DirSize, FileEntry, I18nMsg, SftpEvent, SftpOpenOptions, Transfer } from "../lib/types";
@@ -135,6 +137,8 @@ function SftpPanel({
   active,
   termCwd,
   onBusy,
+  onPanel,
+  onViewLog,
 }: {
   connId: string;
   name: string;
@@ -144,10 +148,20 @@ function SftpPanel({
   termCwd?: string;
   /** 排队中和传输中的任务数。 */
   onBusy: (n: number) => void;
+  /** 面板 ID 变化：打开成功时是新的 ID，断开或关闭时为 null。 */
+  onPanel: (id: string | null) => void;
+  /** 右键“查看日志”。 */
+  onViewLog: (e: FileEntry) => void;
 }) {
   const { t, tm, tx } = useI18n();
   const toast = useToast();
   const panel = useRef<string | null>(null);
+  const onPanelRef = useRef(onPanel);
+  onPanelRef.current = onPanel;
+  const setPanel = (id: string | null) => {
+    panel.current = id;
+    onPanelRef.current(id);
+  };
   /** 每次连接加一，旧连接迟到的消息据此丢弃。 */
   const gen = useRef(0);
   const loadSeq = useRef(0);
@@ -203,6 +217,7 @@ function SftpPanel({
   const follow = !!sftpTools?.followTerminal;
   const autoSize = !!sftpTools?.autoDirSize;
   const editFiles = !!sftpTools?.editFiles;
+  const logSuffixes = sftpTools?.logSuffixes ?? [];
   const defaultSudo = conn?.kind === "ssh" && (conn.sftpSudo === "on" || (conn.sftpSudo !== "off" && globalSudo));
   const asRoot = sudo ?? defaultSudo;
 
@@ -356,7 +371,7 @@ function SftpPanel({
     clearSizes(false);
     setDuOk(undefined);
     if (panel.current) sftpApi.close(panel.current).catch(() => {});
-    panel.current = null;
+    setPanel(null);
     let ended = false;
     setStatus({ s: "connecting" });
     const want: SftpOpenOptions = {
@@ -368,7 +383,7 @@ function SftpPanel({
         if (gen.current !== my) return;
         if (e.type !== "closed") return onTaskEvent(e);
         ended = true;
-        panel.current = null;
+        setPanel(null);
         const message = tm(e.error);
         setStatus({ s: "closed", message, fix: directFix(e.error) });
         setTasks((list) => list.map((x) => (finished(x.state) ? x : { ...x, state: "failed", error: message })));
@@ -378,7 +393,7 @@ function SftpPanel({
           if (gen.current !== my) sftpApi.close(o.id).catch(() => {});
           return;
         }
-        panel.current = o.id;
+        setPanel(o.id);
         setSudo(o.sudo);
         if (o.sudo && want.sudoPassword) sudoPassword.current = want.sudoPassword;
         setHome(o.path);
@@ -413,7 +428,7 @@ function SftpPanel({
       gen.current++;
       clearTimeout(refreshTimer.current);
       if (panel.current) sftpApi.close(panel.current).catch(() => {});
-      panel.current = null;
+      setPanel(null);
     };
   }, [connId]);
 
@@ -618,6 +633,9 @@ function SftpPanel({
     ...(list.length === 1 && isDir(list[0]) ? [{ label: t("common.open"), icon: <Folder size={14} />, onClick: () => load(list[0].path) }] : []),
     ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other"
       ? [{ label: t("sftp.preview"), icon: <Eye size={14} />, onClick: () => preview(list[0]) }]
+      : []),
+    ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && isLogFile(list[0].name, logSuffixes)
+      ? [{ label: t("sftp.viewLog"), icon: <ScrollText size={14} />, onClick: () => onViewLog(list[0]) }]
       : []),
     { label: t("sftp.download"), icon: <Download size={14} />, onClick: () => download(list) },
     {

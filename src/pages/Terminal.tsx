@@ -1,8 +1,10 @@
 import { Activity, Container, CopyPlus, FolderOpen, Monitor, PlugZap, SquareTerminal, X, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ConnList from "../components/ConnList";
-import DockerLogs, { LOGS_HEIGHT } from "../components/DockerLogs";
+import DockerLogs from "../components/DockerLogs";
 import DockerPanel from "../components/DockerPanel";
+import FileLogs from "../components/FileLogs";
+import { LOGS_HEIGHT } from "../components/LogDock";
 import ModeLayout from "../components/ModeLayout";
 import MonitorPanel from "../components/MonitorPanel";
 import QuickConnect from "../components/QuickConnect";
@@ -17,7 +19,7 @@ import { dockerApi, events, workspaceApi } from "../lib/api";
 import { defaultTab, isIncognito } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { onOpenConnRequest, useConns, useSettings } from "../lib/store";
-import type { ConnView, DockerInfo, PanelMode, PanelPosition, TabKind } from "../lib/types";
+import type { ConnView, DockerInfo, FileEntry, PanelMode, PanelPosition, TabKind } from "../lib/types";
 import type { MessageKey } from "../locales/zh-CN";
 
 /** 与后端 service/workspace.rs 的 MAX_RECENT 一致。 */
@@ -27,10 +29,8 @@ const PANEL_KEY = "panel.mode";
 /** 侧栏在右侧还是下方，默认右侧。 */
 const POSITION_KEY = "panel.position";
 
-const loadPanel = (): PanelMode | null => {
-  const v = localStorage.getItem(PANEL_KEY);
-  return v === "none" ? null : v === "sftp" || v === "docker" ? v : "monitor";
-};
+/** 只记住是否隐藏；显示时启动后总是先显示服务器状态，服务器上的 Docker 可能已经不能用了。 */
+const loadPanel = (): PanelMode | null => (localStorage.getItem(PANEL_KEY) === "none" ? null : "monitor");
 
 interface Tab {
   key: string;
@@ -49,14 +49,18 @@ interface Tab {
   cwd?: string;
   /** 连上后检测到服务器上可以使用 Docker；没有安装、没有权限等不可用时为空，不显示容器按钮。 */
   docker?: DockerInfo;
-  /** 在终端下方查看日志的容器；断线期间保留，重连后接着显示。 */
-  logs?: { id: string; name: string };
+  /** 在终端下方查看的日志：容器或 SFTP 上的文件，同一时间只有一个；断线期间保留，重连后接着显示。 */
+  logs?: { kind: "docker"; id: string; name: string } | { kind: "file"; path: string; name: string };
+  /** 侧栏 SFTP 面板当前的 ID，文件日志用它读取；断开期间为空。 */
+  sftpPanel?: string;
 }
 
 interface TabHandlers {
   onStatus: (s: TabStatus) => void;
   onCwd: (path: string) => void;
   onBusy: (n: number) => void;
+  onSftpPanel: (id: string | null) => void;
+  onViewLog: (e: FileEntry) => void;
 }
 
 const needsConfirm = (x: Tab) => x.status === "connected" || x.busy > 0;
@@ -101,6 +105,10 @@ export default function Terminal({
     localStorage.setItem(PANEL_KEY, v ?? "none");
   };
   const togglePanel = (v: PanelMode) => showPanel(panel === v ? null : v);
+  /** 进入服务器时侧栏统一先显示服务器状态；隐藏着的保持隐藏。 */
+  const enterServer = (kind: TabKind) => {
+    if (kind === "term" && panel && panel !== "monitor") showPanel("monitor");
+  };
   const movePanel = (p: PanelPosition) => {
     setPosition(p);
     localStorage.setItem(POSITION_KEY, p);
@@ -172,6 +180,7 @@ export default function Terminal({
     setTabs((list) => [...list, { key, kind, connId: c.id, name: c.name, seq: nextSeq(list, c.id, kind), status: "connecting", busy: 0, sftp: false }]);
     setActive(key);
     touch(c.id);
+    enterServer(kind);
   };
 
   // 托盘菜单里点击最近连接：打开终端标签并切回终端页。
@@ -188,6 +197,7 @@ export default function Terminal({
   const connect = (tab: Tab) => {
     update(tab.key, { status: "connecting" });
     touch(tab.connId);
+    enterServer(tab.kind);
   };
 
   const remove = (keys: string[]) => {
@@ -213,7 +223,7 @@ export default function Terminal({
 
   // 没有字段变化时返回原数组，shell 每次报告相同目录不会重新渲染整个终端页。
   const update = useCallback(
-    (key: string, patch: Partial<Pick<Tab, "status" | "busy" | "sftp" | "cwd" | "docker" | "logs">>) =>
+    (key: string, patch: Partial<Pick<Tab, "status" | "busy" | "sftp" | "cwd" | "docker" | "logs" | "sftpPanel">>) =>
       setTabs((list) => {
         const i = list.findIndex((x) => x.key === key);
         const x = list[i];
@@ -259,6 +269,11 @@ export default function Terminal({
         },
         onCwd: (p) => update(key, { cwd: p }),
         onBusy: (n) => update(key, { busy: n }),
+        onSftpPanel: (id) => update(key, { sftpPanel: id ?? undefined }),
+        onViewLog: (e) => {
+          const cur = tabsRef.current.find((x) => x.key === key)?.logs;
+          if (cur?.kind !== "file" || cur.path !== e.path) update(key, { logs: { kind: "file", path: e.path, name: e.name } });
+        },
       };
       handlerCache.current.set(key, h);
     }
@@ -409,23 +424,33 @@ export default function Terminal({
                     )}
                   </div>
                 ))}
-                {tabs.map(
-                  (x) =>
-                    x.docker &&
-                    x.logs && (
-                      <DockerLogs
-                        key={`${x.key}:${x.logs.id}`}
-                        connId={x.connId}
-                        sudo={x.docker.sudo}
-                        container={x.logs.id}
-                        name={x.logs.name}
-                        active={x.key === active}
-                        height={logsHeight}
-                        onResize={setLogsHeight}
-                        onCommit={commitLogsHeight}
-                        onClose={() => update(x.key, { logs: undefined })}
-                      />
-                    ),
+                {tabs.map((x) =>
+                  x.logs?.kind === "docker" && x.docker ? (
+                    <DockerLogs
+                      key={`${x.key}:${x.logs.id}`}
+                      connId={x.connId}
+                      sudo={x.docker.sudo}
+                      container={x.logs.id}
+                      name={x.logs.name}
+                      active={x.key === active}
+                      height={logsHeight}
+                      onResize={setLogsHeight}
+                      onCommit={commitLogsHeight}
+                      onClose={() => update(x.key, { logs: undefined })}
+                    />
+                  ) : x.logs?.kind === "file" && x.sftp ? (
+                    <FileLogs
+                      key={`${x.key}:${x.sftpPanel}:${x.logs.path}`}
+                      panelId={x.sftpPanel}
+                      path={x.logs.path}
+                      name={x.logs.name}
+                      active={x.key === active}
+                      height={logsHeight}
+                      onResize={setLogsHeight}
+                      onCommit={commitLogsHeight}
+                      onClose={() => update(x.key, { logs: undefined })}
+                    />
+                  ) : null,
                 )}
               </div>
               <SidePanel
@@ -443,8 +468,8 @@ export default function Terminal({
                     key={panelTab.key}
                     connId={panelTab.connId}
                     docker={panelTab.docker}
-                    selected={panelTab.logs?.id}
-                    onSelect={(c) => update(panelTab.key, { logs: c ? { id: c.id, name: c.name } : undefined })}
+                    selected={panelTab.logs?.kind === "docker" ? panelTab.logs.id : undefined}
+                    onSelect={(c) => update(panelTab.key, { logs: c ? { kind: "docker", id: c.id, name: c.name } : undefined })}
                   />
                 )}
                 {panel === "sftp" && panelTab && !panelTab.sftp && (
@@ -460,6 +485,8 @@ export default function Terminal({
                         active={panel === "sftp" && x.key === panelTab?.key}
                         termCwd={x.cwd}
                         onBusy={handlers(x.key).onBusy}
+                        onPanel={handlers(x.key).onSftpPanel}
+                        onViewLog={handlers(x.key).onViewLog}
                       />
                     </div>
                   ))}

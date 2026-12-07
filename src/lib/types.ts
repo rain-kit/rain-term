@@ -40,6 +40,8 @@ export interface ToolsSettings {
     autoDirSize: boolean;
     /** 预览窗口里可以修改完整读入的文本文件并保存回服务器。 */
     editFiles: boolean;
+    /** 右键“查看日志”适用的文件后缀，小写、带前导点；为空时不显示这一项。 */
+    logSuffixes: string[];
   };
 }
 
@@ -402,6 +404,14 @@ export type SftpEvent =
   | { type: "failed"; id: string; error: I18nMsg }
   | { type: "cancelled"; id: string }
   | { type: "closed"; error: I18nMsg };
+
+/** SFTP 文件日志，见 src-tauri/src/service/sftp_log.rs；failed 一定是最后一条。 */
+export type FileLogEvent =
+  | { type: "lines"; lines: LogLine[] }
+  | { type: "reset"; reason: "truncated" | "replaced" | "recreated" }
+  | { type: "skipped"; bytes: number }
+  | { type: "missing" }
+  | { type: "failed"; error: I18nMsg };
 
 // ---------- 服务器监控，见 src-tauri/src/service/monitor.rs ----------
 

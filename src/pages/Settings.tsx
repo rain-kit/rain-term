@@ -7,6 +7,7 @@ import { Button, Card, Confirm, cx, Field, Input, PasswordInput, Segmented, Sele
 import { errorMessage, settingsApi } from "../lib/api";
 import { PROXY_KIND_LABEL, SHELL_LABEL, shellOptions } from "../lib/format";
 import { useI18n, type Language } from "../lib/i18n";
+import { normalizeSuffixes } from "../lib/logfile";
 import { useConns, useSettings, useToast, useUpdate } from "../lib/store";
 import type {
   ColorScheme,
@@ -43,6 +44,39 @@ function Group({ title, children }: { title: string; children: ReactNode }) {
       <h2 className="mb-2 px-1 text-xs font-semibold tracking-wide text-muted">{title}</h2>
       <Card className="divide-y divide-line [&>*]:px-4 [&>*]:py-3.5">{children}</Card>
     </section>
+  );
+}
+
+/** 逗号分隔的日志文件后缀，失焦或回车时保存；有无效的项时提示并保留输入。 */
+function SuffixInput({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const text = value.join(", ");
+  const [draft, setDraft] = useState(text);
+  useEffect(() => setDraft(text), [text]);
+  const commit = () => {
+    const { list, invalid } = normalizeSuffixes(draft);
+    if (invalid !== undefined) {
+      toast.error(t("tools.sftpLogSuffixesInvalid", { value: invalid }));
+      return;
+    }
+    setDraft(list.join(", "));
+    if (list.join(",") !== value.join(",")) onChange(list);
+  };
+  return (
+    <Input
+      mono
+      className="mt-2.5 h-8 w-full"
+      value={draft}
+      placeholder=".log, .out"
+      aria-label={t("tools.sftpLogSuffixes")}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") commit();
+        else if (e.key === "Escape") setDraft(text);
+      }}
+    />
   );
 }
 
@@ -416,6 +450,11 @@ export default function Settings({ onBack }: { onBack: () => void }) {
         checked={tools.sftp.editFiles}
         onChange={(editFiles) => updateTools("sftp", { editFiles })}
       />
+      <div>
+        <div className="text-sm">{t("tools.sftpLogSuffixes")}</div>
+        <div className="mt-0.5 text-xs text-muted">{t("tools.sftpLogSuffixesDesc")}</div>
+        <SuffixInput value={tools.sftp.logSuffixes} onChange={(logSuffixes) => updateTools("sftp", { logSuffixes })} />
+      </div>
     </Group>
   );
 

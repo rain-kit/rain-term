@@ -142,6 +142,8 @@ pub fn run() {
             commands::sftp::sftp_upload,
             commands::sftp::sftp_download,
             commands::sftp::sftp_cancel,
+            commands::sftp::sftp_log_open,
+            commands::sftp::sftp_log_close,
             commands::sftp::sftp_close,
             commands::sftp::pick_upload_files,
             commands::sftp::pick_download_dir,

@@ -9,6 +9,7 @@ use crate::service::sftp::{
     AutoSizeEnd, DirSize, Listing, OpenOptions, Opened, Preview, Saved, SftpEvent, SftpSink,
     SizedDir, Transfer,
 };
+use crate::service::sftp_log::{FileLogEvent, FileLogSink};
 
 type S<'a> = State<'a, AppState>;
 
@@ -123,6 +124,27 @@ pub async fn sftp_download(
 #[tauri::command]
 pub async fn sftp_cancel(s: S<'_>, id: String, task_id: String) -> ApiResult<()> {
     s.sftp.cancel(&id, &task_id)
+}
+
+/// 用面板 id 的会话显示文件最近 tail 行并跟随新增的内容，返回日志 ID；日志推到 on_event。
+#[tauri::command]
+pub async fn sftp_log_open(
+    s: S<'_>,
+    id: String,
+    path: String,
+    tail: u32,
+    on_event: Channel<FileLogEvent>,
+) -> ApiResult<String> {
+    let sink: FileLogSink = Box::new(move |ev| {
+        let _ = on_event.send(ev);
+    });
+    s.sftp.log_open(&id, &path, tail, sink).await
+}
+
+#[tauri::command]
+pub async fn sftp_log_close(s: S<'_>, log_id: String) -> ApiResult<()> {
+    s.sftp.log_close(&log_id);
+    Ok(())
 }
 
 #[tauri::command]

@@ -19,10 +19,11 @@ use tokio::sync::{OnceCell, Semaphore, mpsc};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::conn::ConnService;
 use super::pool::{Client, ClientPool};
+use super::sftp_log::{FileLogSink, Follower};
 use crate::core::ssh::SshClient;
 use crate::core::ssh::du::DuEnd;
 use crate::core::ssh::sftp::{SudoError, describe, is_not_found};
@@ -261,6 +262,8 @@ pub struct SftpService {
     conns: Arc<ConnService>,
     pool: Arc<ClientPool>,
     panels: Mutex<HashMap<String, Arc<Panel>>>,
+    /// 正在跟随的文件日志。
+    logs: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl SftpService {
@@ -269,6 +272,7 @@ impl SftpService {
             conns,
             pool,
             panels: Mutex::default(),
+            logs: Mutex::default(),
         })
     }
 
@@ -631,8 +635,43 @@ impl SftpService {
         }
     }
 
-    /// 关闭全部面板：程序退出、前端页面重新加载时调用，之后应再关闭连接池。
+    /// 用面板的 SFTP 会话显示文件最近 tail 行并跟随新增的内容，返回日志 ID；日志推到 sink。
+    /// 面板关闭或连接断开时推送 Failed 后停止。
+    pub async fn log_open(
+        self: &Arc<Self>,
+        id: &str,
+        path: &str,
+        tail: u32,
+        sink: FileLogSink,
+    ) -> ApiResult<String> {
+        let p = self.panel(id)?;
+        let follower = Follower::open(p.sftp.clone(), path, tail, sink).await?;
+        let lid = new_id();
+        let cancel = CancellationToken::new();
+        self.logs.lock().unwrap().insert(lid.clone(), cancel.clone());
+        debug!(conn = %p.conn_name, path, log = %lid, "开始跟随文件日志");
+
+        let (svc, log_id, path) = (self.clone(), lid.clone(), path.to_string());
+        tokio::spawn(async move {
+            follower.run(&cancel, &p.closed).await;
+            svc.logs.lock().unwrap().remove(&log_id);
+            debug!(conn = %p.conn_name, path, log = %log_id, "停止跟随文件日志");
+        });
+        Ok(lid)
+    }
+
+    /// 停止跟随文件日志；不再推送任何消息。
+    pub fn log_close(&self, log_id: &str) {
+        if let Some(c) = self.logs.lock().unwrap().remove(log_id) {
+            c.cancel();
+        }
+    }
+
+    /// 关闭全部面板和文件日志：程序退出、前端页面重新加载时调用，之后应再关闭连接池。
     pub fn close_all(&self) {
+        for c in std::mem::take(&mut *self.logs.lock().unwrap()).values() {
+            c.cancel();
+        }
         let ids: Vec<String> = self.panels.lock().unwrap().keys().cloned().collect();
         for id in ids {
             self.close(&id);
@@ -691,7 +730,7 @@ fn failed(path: &str, e: &SftpError) -> ApiError {
     error::SFTP_FAILED.msg(on_path(path, describe(e)))
 }
 
-fn on_path(path: &str, reason: Msg) -> Msg {
+pub(super) fn on_path(path: &str, reason: Msg) -> Msg {
     msg!("err.sftp.onPath", "{path}：{reason}", path, reason)
 }
 

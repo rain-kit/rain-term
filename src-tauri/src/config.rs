@@ -102,6 +102,8 @@ pub struct SftpToolsConfig {
     pub auto_dir_size: bool,
     /// 预览窗口里可以修改完整读入的文本文件并保存回服务器
     pub edit_files: bool,
+    /// 右键“查看日志”适用的文件后缀，小写、带前导点；为空时不显示这一项
+    pub log_suffixes: Vec<String>,
 }
 
 impl Default for SftpToolsConfig {
@@ -111,8 +113,16 @@ impl Default for SftpToolsConfig {
             follow_terminal: false,
             auto_dir_size: false,
             edit_files: false,
+            log_suffixes: vec![".log".into(), ".out".into()],
         }
     }
+}
+
+/// 日志文件后缀：以点开头，2 到 32 个字符，不含路径分隔符和空白。
+fn valid_log_suffix(s: &str) -> bool {
+    s.starts_with('.')
+        && (2..=32).contains(&s.chars().count())
+        && !s.chars().any(|c| c == '/' || c == '\\' || c.is_whitespace())
 }
 
 /// 设置页“隧道”分类。
@@ -315,6 +325,19 @@ impl AppConfig {
         }
         check_range("terminal.fontSize", self.terminal.font_size, FONT_SIZES)?;
         check_range("terminal.scrollback", self.terminal.scrollback, SCROLLBACK)?;
+        if let Some(s) = self
+            .tools
+            .sftp
+            .log_suffixes
+            .iter()
+            .find(|s| !valid_log_suffix(s))
+        {
+            return Err(msg!(
+                "err.config.logSuffixInvalid",
+                "日志文件后缀无效：{value}",
+                value = s
+            ));
+        }
         self.proxy.validate()
     }
 
@@ -365,6 +388,14 @@ impl AppConfig {
             SCROLLBACK,
             def.terminal.scrollback,
         );
+        let mut suffixes: Vec<String> = Vec::new();
+        for s in &self.tools.sftp.log_suffixes {
+            let s = s.trim().to_lowercase();
+            if valid_log_suffix(&s) && !suffixes.contains(&s) {
+                suffixes.push(s);
+            }
+        }
+        self.tools.sftp.log_suffixes = suffixes;
     }
 
     /// 环境变量可以覆盖配置：把 yaml 路径里的 . 换成 _ 并大写，例如 SYSTEM_LOGLEVEL=debug。
@@ -613,6 +644,35 @@ mod tests {
         let err = cfg.validate().unwrap_err();
         assert_eq!(err.i18n, "err.config.outOfRange");
         assert_eq!(err.text(), "terminal.scrollback 应在 100 到 100000 之间：0");
+        cfg.terminal.scrollback = 1000;
+        for bad in ["log", ".", ".a/b", ".a b"] {
+            cfg.tools.sftp.log_suffixes = vec![bad.into()];
+            assert_eq!(
+                cfg.validate().unwrap_err().i18n,
+                "err.config.logSuffixInvalid",
+                "{bad}"
+            );
+        }
+        cfg.tools.sftp.log_suffixes = vec![];
+        assert!(cfg.validate().is_ok(), "可以清空");
+    }
+
+    #[test]
+    fn log_suffixes_default_and_sanitize() {
+        assert_eq!(
+            AppConfig::default().tools.sftp.log_suffixes,
+            vec![".log", ".out"]
+        );
+        let mut cfg: AppConfig =
+            serde_yaml::from_str("tools:\n    sftp:\n        sudo: true\n").unwrap();
+        assert_eq!(
+            cfg.tools.sftp.log_suffixes,
+            vec![".log", ".out"],
+            "旧配置没有这一项时用默认值"
+        );
+        cfg.tools.sftp.log_suffixes = [".LOG", "bad", ".log", ".txt"].map(String::from).to_vec();
+        cfg.sanitize();
+        assert_eq!(cfg.tools.sftp.log_suffixes, vec![".log", ".txt"]);
     }
 
     #[test]
