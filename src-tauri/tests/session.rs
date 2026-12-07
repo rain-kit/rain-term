@@ -276,6 +276,21 @@ async fn shell_exit_reports_status() {
 }
 
 #[tokio::test]
+async fn ping_measures_round_trip() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(srv.addr.port(), 30, "");
+    let mut t = f.open(&id).await;
+    t.read_until("$ ").await;
+
+    let rtt = f.svc.ping(&t.id).await.unwrap().expect("已连接时应测到延迟");
+    assert!(rtt < WAIT, "本机延迟 {rtt:?}");
+
+    let err = f.svc.ping("missing").await.unwrap_err();
+    assert_eq!(err.code, error::SESSION_NOT_FOUND.0);
+}
+
+#[tokio::test]
 async fn server_disconnect_closes_all_tabs() {
     let srv = TestServer::start().await;
     let f = fixture(&srv);

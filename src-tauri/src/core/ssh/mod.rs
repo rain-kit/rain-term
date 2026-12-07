@@ -440,6 +440,17 @@ impl SshClient {
             || self.via.as_ref().is_some_and(|v| v.is_closed())
     }
 
+    /// 发一个要求回复的保活请求，返回收到回复的往返时间；经跳板机时是到最终服务器的整条链路。
+    pub async fn ping(&self) -> Result<Duration, SshError> {
+        let start = Instant::now();
+        self.handle.send_ping().await?;
+        // 连接断开时 russh 不回复也会返回成功。
+        if self.is_closed() {
+            return Err(SshError::Russh(russh::Error::Disconnect));
+        }
+        Ok(start.elapsed())
+    }
+
     /// 在一条一次性 channel 上执行命令，把 input 写到它的标准输入，等命令结束后返回标准输出。
     /// 输出超过 limit 字节的部分丢弃；标准错误丢弃。
     pub async fn exec_output(

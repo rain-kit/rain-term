@@ -78,6 +78,15 @@ pub async fn session_ack(s: S<'_>, id: String, bytes: usize) -> ApiResult<()> {
     Ok(())
 }
 
+/// 会话所在 SSH 连接的往返延迟，毫秒；超时或连接已断开时为 null。
+#[tauri::command]
+pub async fn session_ping(s: S<'_>, id: String) -> ApiResult<Option<f64>> {
+    Ok(s.sessions
+        .ping(&id)
+        .await?
+        .map(|d| d.as_secs_f64() * 1000.0))
+}
+
 #[tauri::command]
 pub async fn session_close(s: S<'_>, id: String) -> ApiResult<()> {
     s.sessions.close(&id).await;

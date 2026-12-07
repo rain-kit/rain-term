@@ -12,12 +12,13 @@ import { directFix, errorMessage, sessionApi, settingsApi, type DirectFix } from
 import { clickMovesCursor } from "../lib/clickMove";
 import { devTimer } from "../lib/devTimer";
 import { terminalFont } from "../lib/fonts";
-import { formatBytes } from "../lib/format";
+import { formatBytes, formatLatency } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
 import { useSettings, useToast } from "../lib/store";
 import { isLightScheme, terminalTheme } from "../lib/terminalThemes";
 import type { SessionClosed, TerminalSettings } from "../lib/types";
+import { usePageVisible } from "../lib/visible";
 import { ConnStatus } from "./StatusBar";
 import { Confirm, ContextMenu, cx, IconButton } from "./ui";
 
@@ -35,6 +36,8 @@ const DRAIN_SLICE = 256 * 1024;
 /** 从按键发出到下一次输出写进终端的间隔。 */
 const echoTimer = devTimer("终端回显");
 const RESIZE_DELAY = 80;
+/** 标签正在显示时测延迟的间隔，上一次有结果后才开始计时。 */
+const PING_INTERVAL = 5000;
 const isMac = navigator.platform.toUpperCase().includes("MAC");
 /** 重新连接前恢复上一个会话可能留下的状态：鼠标上报、括号粘贴、隐藏光标、颜色。 */
 const RESET_MODES = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m";
@@ -137,6 +140,13 @@ function setWebgl(xt: Terminal, gl: { current: WebglAddon | null }, on: boolean,
   });
 }
 
+/** 延迟高时换成醒目的颜色，超时（null）按最高算。 */
+function latencyClass(ms: number | null) {
+  if (ms === null || ms >= 300) return "text-red-500";
+  if (ms >= 150) return "text-amber-600 dark:text-amber-400";
+  return undefined;
+}
+
 /** 一个 SSH 终端标签：xterm 加上后端会话，断开后可以重新连接。 */
 function TerminalView({
   connId,
@@ -192,8 +202,36 @@ function TerminalView({
   const [pasting, setPasting] = useState<string | null>(null);
   const [finding, setFinding] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number; selected: boolean } | null>(null);
+  /** 往返延迟，毫秒；undefined 是还没测到，null 是上一次超时。 */
+  const [latency, setLatency] = useState<number | null>();
+  const visible = usePageVisible();
 
   useEffect(() => onStatusRef.current(status.s), [status.s]);
+
+  // 已连接、标签正在显示且窗口可见时定时测延迟；断开后清掉，重新连接后重新测。
+  useEffect(() => {
+    if (status.s !== "connected") {
+      setLatency(undefined);
+      return;
+    }
+    const id = session.current;
+    if (!active || !visible || !id) return;
+    let stopped = false;
+    let timer: number | undefined;
+    const tick = () => {
+      sessionApi
+        .ping(id)
+        .then((ms) => !stopped && setLatency(ms), () => {})
+        .finally(() => {
+          if (!stopped) timer = window.setTimeout(tick, PING_INTERVAL);
+        });
+    };
+    tick();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [status.s, active, visible]);
 
   // 输入按顺序逐个发送：并发的 invoke 不保证到达顺序。连续的文本合并成一次发送。
   const send = (d: string | Uint8Array) => {
@@ -559,6 +597,13 @@ function TerminalView({
           connectingText={t("terminal.connecting", { name })}
           message={status.message}
           fix={status.fix}
+          extra={
+            latency !== undefined && (
+              <span title={t("status.latencyHint")} className={latencyClass(latency)}>
+                {latency === null ? t("status.latencyTimeout") : formatLatency(latency)}
+              </span>
+            )
+          }
           onReconnect={reconnect}
         />
       )}

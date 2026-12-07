@@ -32,6 +32,8 @@ pub const MAX_BACKLOG: usize = 16 * 1024 * 1024;
 const REASON_GRACE: Duration = Duration::from_millis(500);
 /// 关闭会话时给服务器发 EOF / close 的最长等待时间。
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// 测延迟时等服务器回复的最长时间，超过就算没有结果。
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
 /// 无痕模式：登录后禁止本次会话把命令写进历史文件。
 const INCOGNITO_SETUP: &str = "unset HISTFILE\r";
 /// bash / zsh 每次显示提示符前用 OSC 1337 CurrentDir 报告当前目录，SFTP 据此跟随终端。
@@ -176,6 +178,7 @@ impl InboxState {
 }
 
 struct Session {
+    client: Arc<Client>,
     writer: Arc<ShellWriter>,
     cancel: CancellationToken,
     flow: Arc<Flow>,
@@ -248,6 +251,7 @@ impl SessionService {
         self.sessions.lock().unwrap().insert(
             id.clone(),
             Session {
+                client: client.clone(),
                 writer,
                 cancel: cancel.clone(),
                 flow: flow.clone(),
@@ -304,6 +308,22 @@ impl SessionService {
         w.resize(size)
             .await
             .map_err(|e| error::SESSION_WRITE_FAILED.msg(e.msg()))
+    }
+
+    /// 测一次会话所在 SSH 连接的往返延迟；超时、连接已断开时返回 None。
+    pub async fn ping(&self, id: &str) -> ApiResult<Option<Duration>> {
+        let client = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|s| s.client.clone())
+            .ok_or_else(|| error::SESSION_NOT_FOUND.err())?;
+        let r = tokio::select! {
+            _ = client.dead.cancelled() => return Ok(None),
+            r = tokio::time::timeout(PING_TIMEOUT, client.ssh.ping()) => r,
+        };
+        Ok(r.ok().and_then(Result::ok))
     }
 
     /// 前端已处理完 bytes 字节输出。

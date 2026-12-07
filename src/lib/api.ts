@@ -184,6 +184,8 @@ export const sessionApi = {
     invoke<void>("session_write", { id, data: typeof data === "string" ? data : Array.from(data) }),
   resize: (id: string, cols: number, rows: number) => invoke<void>("session_resize", { id, cols, rows }),
   ack: (id: string, bytes: number) => invoke<void>("session_ack", { id, bytes }),
+  /** SSH 连接的往返延迟，毫秒；超时或连接已断开时为 null。 */
+  ping: (id: string) => invoke<number | null>("session_ping", { id }),
   close: (id: string) => invoke<void>("session_close", { id }),
   /** 页面加载时调用，关掉上一次页面留下的会话和 SFTP 面板。 */
   closeAll: () => invoke<void>("session_close_all"),

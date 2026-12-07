@@ -104,6 +104,7 @@ pub fn run() {
             commands::ssh::session_write,
             commands::ssh::session_resize,
             commands::ssh::session_ack,
+            commands::ssh::session_ping,
             commands::ssh::session_close,
             commands::ssh::session_close_all,
             commands::monitor::monitor_open,

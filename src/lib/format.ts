@@ -58,6 +58,9 @@ export const defaultTab = (c: Connection): TabKind => (c.kind === "rdp" ? "rdp" 
 /** 1920 × 1080 */
 export const formatResolution = (width: number, height: number) => `${width} × ${height}`;
 
+/** 往返延迟（毫秒）：0.4 → 延迟 <1 ms，23.6 → 延迟 24 ms。 */
+export const formatLatency = (ms: number) => t("status.latency", { ms: ms < 1 ? "<1" : Math.round(ms) });
+
 /** 1536 → 1.5 KB；字节数原样显示，其余保留一位小数。 */
 export function formatBytes(n: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"];
