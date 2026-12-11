@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Calculator,
   ChevronDown,
+  Container,
   Copy,
   Download,
   Eye,
@@ -27,11 +28,13 @@ import {
 import { memo, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { directFix, ErrorCode, errorCode, errorMessage, sftpApi, type DirectFix } from "../lib/api";
 import { formatBytes, formatTime } from "../lib/format";
+import { isDockerfile } from "../lib/dockerfile";
 import { useI18n } from "../lib/i18n";
 import { isLogFile } from "../lib/logfile";
 import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { AutoSizeEnd, DirSize, FileEntry, I18nMsg, SftpEvent, SftpOpenOptions, Transfer } from "../lib/types";
+import DockerBuild from "./DockerBuild";
 import SftpPreview, { previewable } from "./SftpPreview";
 import type { TabStatus } from "./TabBar";
 import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, Input, PasswordInput, type MenuItem } from "./ui";
@@ -139,6 +142,8 @@ function SftpPanel({
   onBusy,
   onPanel,
   onViewLog,
+  dockerSudo,
+  onRunCommand,
 }: {
   connId: string;
   name: string;
@@ -152,6 +157,10 @@ function SftpPanel({
   onPanel: (id: string | null) => void;
   /** 右键“查看日志”。 */
   onViewLog: (e: FileEntry) => void;
+  /** 终端检测到要通过 sudo 使用 Docker。 */
+  dockerSudo: boolean;
+  /** 在终端里执行命令；终端没有连接时返回 false。 */
+  onRunCommand: (command: string) => boolean;
 }) {
   const { t, tm, tx } = useI18n();
   const toast = useToast();
@@ -189,6 +198,7 @@ function SftpPanel({
   const [deleting, setDeleting] = useState<FileEntry[] | null>(null);
   /** 正在预览的文件；edit 是打开时“编辑文本文件”开关的状态，之后改开关不影响已经打开的窗口。 */
   const [previewing, setPreviewing] = useState<{ entry: FileEntry; edit: boolean } | null>(null);
+  const [building, setBuilding] = useState<FileEntry | null>(null);
   const [overwriting, setOverwriting] = useState<{ paths: string[]; dir: string; names: string[] } | null>(null);
   const [dropping, setDropping] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -637,6 +647,9 @@ function SftpPanel({
     ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && isLogFile(list[0].name, logSuffixes)
       ? [{ label: t("sftp.viewLog"), icon: <ScrollText size={14} />, onClick: () => onViewLog(list[0]) }]
       : []),
+    ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && isDockerfile(list[0].name)
+      ? [{ label: t("sftp.dockerBuild"), icon: <Container size={14} />, onClick: () => setBuilding(list[0]) }]
+      : []),
     { label: t("sftp.download"), icon: <Download size={14} />, onClick: () => download(list) },
     {
       label: t("sftp.rename"),
@@ -886,6 +899,16 @@ function SftpPanel({
           setPreviewing(null);
           listEl.current?.focus();
         }}
+      />
+
+      <DockerBuild
+        entry={building}
+        name={name}
+        production={!!conn?.production}
+        sudo={dockerSudo}
+        read={(path) => sftpApi.preview(panel.current ?? "", path)}
+        onRun={onRunCommand}
+        onClose={() => setBuilding(null)}
       />
 
       <Dialog

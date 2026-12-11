@@ -156,6 +156,7 @@ function TerminalView({
   incognito = false,
   onStatus,
   onCwd,
+  onRunner,
 }: {
   connId: string;
   name: string;
@@ -167,6 +168,8 @@ function TerminalView({
   onStatus: (s: TermStatus) => void;
   /** shell 报告了当前目录（OSC 7 或 OSC 1337 CurrentDir）。 */
   onCwd?: (path: string) => void;
+  /** 交出在终端里执行一行命令的函数，没有连接时它返回 false；终端释放时交出 null。 */
+  onRunner?: (run: ((command: string) => boolean) | null) => void;
 }) {
   const { t, tm } = useI18n();
   const toast = useToast();
@@ -195,6 +198,8 @@ function TerminalView({
   onStatusRef.current = onStatus;
   const onCwdRef = useRef(onCwd);
   onCwdRef.current = onCwd;
+  const onRunnerRef = useRef(onRunner);
+  onRunnerRef.current = onRunner;
 
   const [status, setStatus] = useState<{ s: TermStatus; message?: string; fix?: DirectFix }>({ s: "connecting" });
   const statusRef = useRef(status.s);
@@ -502,7 +507,14 @@ function TerminalView({
     if (el.clientWidth > 0 && el.clientHeight > 0) fitAddon.fit();
 
     connect();
+    onRunnerRef.current?.((command) => {
+      if (!session.current) return false;
+      send(command + "\r");
+      xt.focus();
+      return true;
+    });
     return () => {
+      onRunnerRef.current?.(null);
       gen.current++;
       ro.disconnect();
       cancelAnimationFrame(frame);

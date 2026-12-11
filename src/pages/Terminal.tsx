@@ -61,6 +61,8 @@ interface TabHandlers {
   onBusy: (n: number) => void;
   onSftpPanel: (id: string | null) => void;
   onViewLog: (e: FileEntry) => void;
+  onRunner: (run: ((command: string) => boolean) | null) => void;
+  onRunCommand: (command: string) => boolean;
 }
 
 const needsConfirm = (x: Tab) => x.status === "connected" || x.busy > 0;
@@ -257,6 +259,8 @@ export default function Terminal({
     );
   };
 
+  /** 各终端标签在终端里执行命令的函数，侧栏 SFTP 的 Docker 构建用它。 */
+  const runners = useRef(new Map<string, (command: string) => boolean>());
   // 每个标签的回调只创建一次，配合 memo 的视图组件，props 不变时不重新渲染。
   const handlerCache = useRef(new Map<string, TabHandlers>());
   const handlers = (key: string) => {
@@ -274,6 +278,11 @@ export default function Terminal({
           const cur = tabsRef.current.find((x) => x.key === key)?.logs;
           if (cur?.kind !== "file" || cur.path !== e.path) update(key, { logs: { kind: "file", path: e.path, name: e.name } });
         },
+        onRunner: (run) => {
+          if (run) runners.current.set(key, run);
+          else runners.current.delete(key);
+        },
+        onRunCommand: (command) => runners.current.get(key)?.(command) ?? false,
       };
       handlerCache.current.set(key, h);
     }
@@ -410,6 +419,7 @@ export default function Terminal({
                         incognito={incognito.has(x.connId)}
                         onStatus={handlers(x.key).onStatus}
                         onCwd={handlers(x.key).onCwd}
+                        onRunner={handlers(x.key).onRunner}
                       />
                     ) : (
                       <RdpView
@@ -487,6 +497,8 @@ export default function Terminal({
                         onBusy={handlers(x.key).onBusy}
                         onPanel={handlers(x.key).onSftpPanel}
                         onViewLog={handlers(x.key).onViewLog}
+                        dockerSudo={!!x.docker?.sudo}
+                        onRunCommand={handlers(x.key).onRunCommand}
                       />
                     </div>
                   ))}
