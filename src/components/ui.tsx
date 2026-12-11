@@ -755,6 +755,8 @@ export interface MenuItem {
   disabled?: boolean;
   /** 在这一项上方画分隔线。 */
   divider?: boolean;
+  /** 悬停时的说明，如不能用的原因；禁用的按钮不显示提示，所以放在外层。 */
+  title?: string;
   onClick: () => void;
 }
 
@@ -762,7 +764,7 @@ const menuCls = "fixed z-50 min-w-40 animate-pop rounded-xl border border-line b
 
 function MenuItems({ items, onPick }: { items: MenuItem[]; onPick: () => void }) {
   return items.map((it) => (
-    <div key={it.label}>
+    <div key={it.label} title={it.title}>
       {it.divider && <div className="mx-1 my-1 border-t border-line" />}
       <button
         disabled={it.disabled}

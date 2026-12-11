@@ -22,12 +22,14 @@ export interface Toast {
   id: number;
   kind: "success" | "error" | "info";
   text: string;
+  /** 点击提示时执行，执行后提示消失。 */
+  onClick?: () => void;
 }
 
 interface ToastCtx {
-  success: (text: string) => void;
-  error: (e: unknown) => void;
-  info: (text: string) => void;
+  success: (text: string, onClick?: () => void) => void;
+  error: (e: unknown, onClick?: () => void) => void;
+  info: (text: string, onClick?: () => void) => void;
   dismiss: (id: number) => void;
 }
 
@@ -42,16 +44,17 @@ function ToastProvider({ children }: { children: ReactNode }) {
   const seq = useRef(0);
   const value = useMemo<ToastCtx>(() => {
     const dismiss = (id: number) => setToasts((l) => l.filter((t) => t.id !== id));
-    const push = (kind: Toast["kind"], text: string) => {
+    const push = (kind: Toast["kind"], text: string, onClick?: () => void) => {
       const id = ++seq.current;
-      setToasts((l) => [...l.slice(-3), { id, kind, text }]);
-      setTimeout(() => dismiss(id), kind === "error" ? 6000 : 3000);
+      setToasts((l) => [...l.slice(-3), { id, kind, text, onClick }]);
+      // 可以点击的提示多留一会儿。
+      setTimeout(() => dismiss(id), (kind === "error" ? 6000 : 3000) * (onClick ? 2 : 1));
     };
     return {
       dismiss,
-      success: (t) => push("success", t),
-      info: (t) => push("info", t),
-      error: (e) => push("error", errorMessage(e)),
+      success: (t, onClick) => push("success", t, onClick),
+      info: (t, onClick) => push("info", t, onClick),
+      error: (e, onClick) => push("error", errorMessage(e), onClick),
     };
   }, []);
   return (

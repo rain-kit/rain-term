@@ -23,7 +23,20 @@ export default function Toaster() {
           )}
         >
           <span className="mt-0.5">{icons[toast.kind]}</span>
-          <span className="selectable flex-1 break-words">{toast.text}</span>
+          {toast.onClick ? (
+            <button
+              type="button"
+              className="flex-1 cursor-pointer text-left break-words hover:underline"
+              onClick={() => {
+                dismiss(toast.id);
+                toast.onClick?.();
+              }}
+            >
+              {toast.text}
+            </button>
+          ) : (
+            <span className="selectable flex-1 break-words">{toast.text}</span>
+          )}
           <button className="mt-0.5 text-muted hover:text-ink" onClick={() => dismiss(toast.id)} aria-label={t("common.close")}>
             <X size={14} />
           </button>

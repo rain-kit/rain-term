@@ -2,8 +2,9 @@ use tauri::State;
 use tauri::ipc::Channel;
 
 use crate::app::AppState;
+use crate::core::docker_run::{Input, Plan, RunEvent};
 use crate::error::ApiResult;
-use crate::service::docker::{Container, DockerStatus, LogEvent, LogSink};
+use crate::service::docker::{Container, DockerStatus, LogEvent, LogSink, RecreateSink};
 
 type S<'a> = State<'a, AppState>;
 
@@ -44,4 +45,36 @@ pub async fn docker_logs_open(
 pub async fn docker_logs_close(s: S<'_>, id: String) -> ApiResult<()> {
     s.docker.logs_close(&id);
     Ok(())
+}
+
+/// 读取容器配置，还原出更换镜像用的创建参数。
+#[tauri::command]
+pub async fn docker_recreate_plan(
+    s: S<'_>,
+    conn_id: String,
+    container: String,
+    sudo: bool,
+) -> ApiResult<Plan> {
+    s.docker.recreate_plan(&conn_id, &container, sudo).await
+}
+
+/// 在后台更换容器的镜像，返回任务 ID；步骤、进度和结果推到 on_event。
+#[tauri::command]
+pub async fn docker_recreate_run(
+    s: S<'_>,
+    conn_id: String,
+    sudo: bool,
+    input: Input,
+    on_event: Channel<RunEvent>,
+) -> ApiResult<String> {
+    let sink: RecreateSink = Box::new(move |ev| {
+        let _ = on_event.send(ev);
+    });
+    s.docker.recreate_run(&conn_id, sudo, input, sink).await
+}
+
+/// 取消更换，只在拉取新镜像时有效；返回是否已取消。
+#[tauri::command]
+pub async fn docker_recreate_cancel(s: S<'_>, id: String) -> ApiResult<bool> {
+    Ok(s.docker.recreate_cancel(&id))
 }

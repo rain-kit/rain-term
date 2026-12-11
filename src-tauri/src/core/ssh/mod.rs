@@ -491,18 +491,44 @@ impl SshClient {
         &self,
         command: &str,
         cancel: &CancellationToken,
+        on_data: impl FnMut(Output, &[u8]),
+    ) -> Result<Option<u32>, SshError> {
+        let (_input, rx) = mpsc::unbounded_channel();
+        self.exec_stream_input(command, cancel, rx, on_data).await
+    }
+
+    /// 和 [`SshClient::exec_stream`] 相同，另外把从 input 收到的数据写到命令的标准输入。
+    pub async fn exec_stream_input(
+        &self,
+        command: &str,
+        cancel: &CancellationToken,
+        mut input: mpsc::UnboundedReceiver<Vec<u8>>,
         mut on_data: impl FnMut(Output, &[u8]),
     ) -> Result<Option<u32>, SshError> {
+        enum Next {
+            Cancel,
+            Input(Vec<u8>),
+            Msg(Option<russh::ChannelMsg>),
+        }
         let mut channel = self.handle.channel_open_session().await?;
         channel.exec(false, command.as_bytes()).await?;
         let mut code = None;
         loop {
-            let msg = tokio::select! {
-                _ = cancel.cancelled() => {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => Next::Cancel,
+                Some(data) = input.recv() => Next::Input(data),
+                m = channel.wait() => Next::Msg(m),
+            };
+            let msg = match next {
+                Next::Cancel => {
                     let _ = channel.close().await;
                     return Err(SshError::Cancelled);
                 }
-                m = channel.wait() => m,
+                Next::Input(data) => {
+                    channel.data(&data[..]).await?;
+                    continue;
+                }
+                Next::Msg(m) => m,
             };
             match msg {
                 None | Some(russh::ChannelMsg::Close) => break,

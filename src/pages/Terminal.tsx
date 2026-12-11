@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ConnList from "../components/ConnList";
 import DockerLogs from "../components/DockerLogs";
 import DockerPanel from "../components/DockerPanel";
+import DockerRecreate, { resultOf } from "../components/DockerRecreate";
 import FileLogs from "../components/FileLogs";
 import { LOGS_HEIGHT } from "../components/LogDock";
 import ModeLayout from "../components/ModeLayout";
@@ -16,9 +17,10 @@ import TabBar, { type TabStatus } from "../components/TabBar";
 import TerminalView from "../components/TerminalView";
 import { Button, Confirm, cx, Empty, IconButton, type MenuItem } from "../components/ui";
 import { dockerApi, events, workspaceApi } from "../lib/api";
+import { findTask, removeTabTasks, removeTask, type RecreateTask } from "../lib/dockerRecreate";
 import { defaultTab, isIncognito } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { onOpenConnRequest, useConns, useSettings } from "../lib/store";
+import { onOpenConnRequest, useConns, useSettings, useToast } from "../lib/store";
 import type { ConnView, DockerInfo, FileEntry, PanelMode, PanelPosition, TabKind } from "../lib/types";
 import type { MessageKey } from "../locales/zh-CN";
 
@@ -96,6 +98,11 @@ export default function Terminal({
   const [restored, setRestored] = useState(false);
   const [panel, setPanel] = useState(loadPanel);
   const seq = useRef(0);
+  const toast = useToast();
+  /** 更换镜像弹窗对应的标签和容器。 */
+  const [recreate, setRecreate] = useState<{ tabKey: string; id: string; name: string } | null>(null);
+  const recreateRef = useRef(recreate);
+  recreateRef.current = recreate;
 
   const [position, setPosition] = useState<PanelPosition>(() =>
     localStorage.getItem(POSITION_KEY) === "bottom" ? "bottom" : "right",
@@ -207,7 +214,9 @@ export default function Terminal({
     keys.forEach((k) => {
       handlerCache.current.delete(k);
       dockerGen.current.delete(k);
+      removeTabTasks(k);
     });
+    if (recreate && gone.has(recreate.tabKey)) setRecreate(null);
     setTabs((list) => list.filter((x) => !gone.has(x.key)));
     if (active && gone.has(active)) {
       // 优先切到右边最近的剩余标签，没有时切到左边的。
@@ -289,6 +298,29 @@ export default function Terminal({
     return h;
   };
 
+  /** 打开更换镜像的弹窗；不是查看时丢掉这个容器上次已结束的任务，重新开始确认。 */
+  const openRecreate = (tabKey: string, c: { id: string; name: string }, view: boolean) => {
+    if (!view && findTask(tabKey, c.id)?.end) removeTask(tabKey, c.id);
+    setRecreate({ tabKey, id: c.id, name: c.name });
+  };
+
+  /** 更换结束时弹出通知，点击通知切到那个标签重新打开弹窗；弹窗正开着时不用通知。 */
+  const onRecreateEnd = useCallback((task: RecreateTask) => {
+    const open = recreateRef.current;
+    if (open?.tabKey === task.tabKey && open.id === task.container) return;
+    const result = resultOf(task);
+    if (!result) return;
+    const text = t("recreate.toast", { name: task.name, result: result.text });
+    const reopen = () => {
+      if (!findTask(task.tabKey, task.container)) return;
+      setActive(task.tabKey);
+      setRecreate({ tabKey: task.tabKey, id: task.container, name: task.name });
+    };
+    if (result.tone === "ok") toast.success(text, reopen);
+    else if (task.end?.type === "cancelled") toast.info(text, reopen);
+    else toast.error(text, reopen);
+  }, []);
+
   // 终端连上后才打开侧栏的 SFTP，复用终端的连接，不会单独再认证一次。
   useEffect(() => {
     if (panel === "sftp" && panelTab?.status === "connected" && !panelTab.sftp) update(panelTab.key, { sftp: true });
@@ -325,6 +357,7 @@ export default function Terminal({
     ];
   };
 
+  const recreateTab = recreate ? tabs.find((x) => x.key === recreate.tabKey) : undefined;
   const closeOne = closing.length === 1 ? closing[0] : null;
   const closeName = <span className="font-medium text-ink">{closeOne && title(closeOne)}</span>;
 
@@ -476,10 +509,12 @@ export default function Terminal({
                 {panel === "docker" && panelTab?.docker && (
                   <DockerPanel
                     key={panelTab.key}
+                    tabKey={panelTab.key}
                     connId={panelTab.connId}
                     docker={panelTab.docker}
                     selected={panelTab.logs?.kind === "docker" ? panelTab.logs.id : undefined}
                     onSelect={(c) => update(panelTab.key, { logs: c ? { kind: "docker", id: c.id, name: c.name } : undefined })}
+                    onRecreate={(c, view) => openRecreate(panelTab.key, c, view)}
                   />
                 )}
                 {panel === "sftp" && panelTab && !panelTab.sftp && (
@@ -518,6 +553,15 @@ export default function Terminal({
               danger
               onConfirm={() => remove(closing.map((x) => x.key))}
               onClose={() => setClosing([])}
+            />
+            <DockerRecreate
+              target={recreateTab ? recreate : null}
+              connId={recreateTab?.connId ?? ""}
+              connName={recreateTab ? title(recreateTab) : ""}
+              production={!!recreateTab && production.has(recreateTab.connId)}
+              sudo={recreateTab?.status === "connected" ? recreateTab.docker?.sudo : undefined}
+              onEnd={onRecreateEnd}
+              onClose={() => setRecreate(null)}
             />
           </>
         )}

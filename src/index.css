@@ -21,7 +21,16 @@
 
   --animate-pop: pop 0.14s ease-out;
   --animate-fade: fade 0.14s ease-out;
+  --animate-indeterminate: indeterminate 1.4s ease-in-out infinite;
 
+  @keyframes indeterminate {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(250%);
+    }
+  }
   @keyframes pop {
     from {
       opacity: 0;

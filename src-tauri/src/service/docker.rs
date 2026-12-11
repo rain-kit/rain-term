@@ -1,17 +1,24 @@
-//! Docker 容器：在终端已建立的 SSH 连接上执行 docker 命令，检测能不能用、列出容器、跟随容器日志。
+//! Docker 容器：在终端已建立的 SSH 连接上执行 docker 命令，检测能不能用、列出容器、跟随容器日志、更换镜像。
 //! 只支持 Linux 服务器；当前用户没有权限但可以免密 sudo 时，命令都加 sudo -n。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, info};
 
 use super::conn::ConnService;
 use super::logbuf::{Batch, LogLine};
 use super::pool::{Client, ClientPool};
+use crate::core::docker_run::{
+    self, COMPOSE_LABEL, Daemon, Input, Parser, Plan, Rollback, RunEvent, Script, Signal, Step,
+};
 use crate::core::ssh::{Output, SshError};
 use crate::error::{self, ApiResult};
 use crate::i18n::Msg;
@@ -75,6 +82,12 @@ pub struct Container {
     /// 内存占用，字节。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mem: Option<u64>,
+    /// docker compose 的项目名，compose 管理的容器不能更换镜像。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose: Option<String>,
+    /// 用 --rm 创建，停止时会被自动删除，不能更换镜像。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_remove: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -97,6 +110,21 @@ pub enum LogEvent {
 /// 日志的去处，commands 层把它接到 tauri::ipc::Channel。
 pub type LogSink = Box<dyn Fn(LogEvent) + Send + Sync>;
 
+/// 更换镜像的步骤和结果的去处。
+pub type RecreateSink = Box<dyn Fn(RunEvent) + Send + Sync>;
+
+/// 更换镜像任务的进度：拉取完成前可以取消，回复 go 以后不能再取消。
+const GATE_OPEN: u8 = 0;
+const GATE_COMMITTED: u8 = 1;
+const GATE_CANCELLED: u8 = 2;
+
+struct RecreateTask {
+    /// 连接 ID 和容器 ID，同一个容器同时只允许一个更换任务。
+    key: String,
+    gate: Arc<AtomicU8>,
+    cancel: CancellationToken,
+}
+
 /// 借用连接池里已建立的 SSH 连接，用完自动归还。
 struct Lease {
     pool: Arc<ClientPool>,
@@ -113,6 +141,7 @@ pub struct DockerService {
     conns: Arc<ConnService>,
     pool: Arc<ClientPool>,
     logs: Mutex<HashMap<String, CancellationToken>>,
+    recreates: Mutex<HashMap<String, RecreateTask>>,
 }
 
 impl DockerService {
@@ -121,6 +150,7 @@ impl DockerService {
             conns,
             pool,
             logs: Mutex::default(),
+            recreates: Mutex::default(),
         })
     }
 
@@ -194,6 +224,147 @@ impl DockerService {
         }
     }
 
+    /// 读取容器和它当前镜像的配置，还原出创建参数。
+    pub async fn recreate_plan(&self, conn_id: &str, container: &str, sudo: bool) -> ApiResult<Plan> {
+        if !valid_name(container) {
+            return Err(error::DOCKER_BAD_NAME.err());
+        }
+        let (lease, _) = self.lease(conn_id)?;
+        read_plan(&lease.client, sudo, container).await
+    }
+
+    /// 重新读取原容器确认没有被改过，检查参数后在后台更换镜像，返回任务 ID；步骤、进度和结果推到 sink。
+    pub async fn recreate_run(
+        self: &Arc<Self>,
+        conn_id: &str,
+        sudo: bool,
+        input: Input,
+        sink: RecreateSink,
+    ) -> ApiResult<String> {
+        if !valid_name(&input.container) {
+            return Err(error::DOCKER_BAD_NAME.err());
+        }
+        docker_run::validate(&input).map_err(|m| error::DOCKER_RECREATE_INVALID.msg(m))?;
+        let (lease, conn_name) = self.lease(conn_id)?;
+        let plan = read_plan(&lease.client, sudo, &input.container).await?;
+        if let Some(m) = unsupported(&plan) {
+            return Err(error::DOCKER_RECREATE_UNSUPPORTED.msg(m));
+        }
+        if plan.id != input.id || plan.image_id != input.image_id || plan.state != input.state {
+            return Err(error::DOCKER_RECREATE_CHANGED.err());
+        }
+
+        let id = new_id();
+        let gate = Arc::new(AtomicU8::new(GATE_OPEN));
+        let cancel = CancellationToken::new();
+        {
+            let key = format!("{conn_id}/{}", plan.id);
+            let mut tasks = self.recreates.lock().unwrap();
+            if tasks.values().any(|t| t.key == key) {
+                return Err(error::DOCKER_RECREATE_BUSY.err());
+            }
+            tasks.insert(
+                id.clone(),
+                RecreateTask {
+                    key,
+                    gate: gate.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
+        }
+
+        let marker = format!("#rt-{}", &new_id()[..8]);
+        let backup = format!(
+            "{}_old_{}",
+            plan.name,
+            chrono::Local::now().format("%Y%m%d%H%M%S")
+        );
+        let script = Script {
+            marker: &marker,
+            sudo,
+            id: &plan.id,
+            name: &plan.name,
+            backup: &backup,
+            state: plan.state,
+            input: &input,
+        }
+        .render();
+        // 脚本编码后交给 sh 执行，不受登录 shell 引号规则的影响；标准输入留给脚本接收 go 和感知取消。
+        let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+        let command = format!("sh -c 'eval \"$(printf %s {encoded} | base64 -d)\"'");
+        info!(conn = %conn_name, container = %plan.name, from = %plan.image, to = %input.image, task = %id, "开始更换容器镜像");
+
+        let (svc, tid, networks) = (self.clone(), id.clone(), input.networks.len() as u32);
+        tokio::spawn(async move {
+            let client = &lease.client;
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut parser = Parser::new(&marker, networks);
+            let result = {
+                let run = client.ssh.exec_stream_input(&command, &cancel, rx, |out, data| {
+                    for s in parser.feed(out == Output::Stderr, data) {
+                        match s {
+                            Signal::Event(e) => sink(e),
+                            Signal::Ready => {
+                                if gate
+                                    .compare_exchange(GATE_OPEN, GATE_COMMITTED, Ordering::SeqCst, Ordering::SeqCst)
+                                    .is_ok()
+                                {
+                                    let _ = tx.send(b"go\n".to_vec());
+                                }
+                            }
+                        }
+                    }
+                });
+                tokio::select! {
+                    r = run => Some(r),
+                    _ = client.dead.cancelled() => None,
+                }
+            };
+            let gate = gate.load(Ordering::SeqCst);
+            let ev = match parser.finish(&backup) {
+                Some(ev) => ev,
+                None if gate == GATE_CANCELLED => RunEvent::Cancelled,
+                None if matches!(result, None | Some(Err(_))) || client.dead.is_cancelled() => {
+                    RunEvent::Disconnected {
+                        changed: gate == GATE_COMMITTED,
+                    }
+                }
+                None => RunEvent::Failed {
+                    step: parser.step().unwrap_or(Step::Pull),
+                    reason: parser.reason(),
+                    state: None,
+                    logs: None,
+                    rollback: if gate == GATE_COMMITTED {
+                        Rollback::Unknown
+                    } else {
+                        Rollback::None
+                    },
+                    backup: backup.clone(),
+                },
+            };
+            info!(conn = %conn_name, task = %tid, result = ?ev, "更换容器镜像结束");
+            sink(ev);
+            svc.recreates.lock().unwrap().remove(&tid);
+        });
+        Ok(id)
+    }
+
+    /// 取消更换：只在拉取新镜像时有效，这时旧容器还没动过；返回是否已取消。
+    pub fn recreate_cancel(&self, id: &str) -> bool {
+        let tasks = self.recreates.lock().unwrap();
+        let Some(t) = tasks.get(id) else {
+            return false;
+        };
+        let ok = t
+            .gate
+            .compare_exchange(GATE_OPEN, GATE_CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if ok {
+            t.cancel.cancel();
+        }
+        ok
+    }
+
     /// 停止全部日志：程序退出、前端页面重新加载时调用，之后应再关闭连接池。
     pub fn close_all(&self) {
         for c in std::mem::take(&mut *self.logs.lock().unwrap()).values() {
@@ -213,6 +384,78 @@ async fn exec(client: &Client, script: &str, timeout: Duration) -> ApiResult<Str
         Err(_) => Err(error::DOCKER_FAILED.msg(msg!("err.docker.timeout", "服务器响应超时"))),
         Ok(Err(e)) => Err(error::DOCKER_FAILED.msg(e.msg())),
         Ok(Ok(out)) => Ok(String::from_utf8_lossy(&out).into_owned()),
+    }
+}
+
+/// 读取容器、它当前镜像和守护进程默认设置的脚本；读不到容器时输出 #error 和报错原文。
+fn plan_script(sudo: bool, container: &str) -> String {
+    let d = docker(sudo);
+    let c = docker_run::quote(container);
+    format!(
+        r##"LC_ALL=C; export LC_ALL
+if ! o=$({d} inspect --type container -- {c} 2>&1); then echo '#error'; printf '%s\n' "$o" | head -n 5; exit 0; fi
+echo '#container'; printf '%s\n' "$o"
+i=$({d} inspect --type container --format '{{{{.Image}}}}' -- {c} 2>/dev/null)
+echo '#image'; [ -n "$i" ] && {d} image inspect -- "$i" 2>/dev/null
+echo '#info'; {d} info --format '{{{{.LoggingDriver}}}} {{{{.CgroupVersion}}}}' 2>/dev/null || {d} info --format '{{{{.LoggingDriver}}}}' 2>/dev/null
+"##
+    )
+}
+
+async fn read_plan(client: &Client, sudo: bool, container: &str) -> ApiResult<Plan> {
+    let out = exec(client, &plan_script(sudo, container), LIST_TIMEOUT).await?;
+    parse_plan(&out).map_err(|e| match e {
+        Bad::Docker(cause) if !cause.is_empty() => error::DOCKER_FAILED.cause(cause),
+        _ => error::DOCKER_FAILED.err(),
+    })
+}
+
+fn parse_plan(text: &str) -> Result<Plan, Bad> {
+    let mut sections: HashMap<&str, String> = HashMap::new();
+    let mut section = "";
+    for line in text.lines() {
+        if let m @ ("#error" | "#container" | "#image" | "#info") = line.trim_end() {
+            section = m;
+            sections.entry(m).or_default();
+            continue;
+        }
+        if let Some(s) = sections.get_mut(section) {
+            s.push_str(line);
+            s.push('\n');
+        }
+    }
+    if let Some(e) = sections.get("#error") {
+        return Err(Bad::Docker(e.trim().to_string()));
+    }
+    let first = |key: &str| -> Option<Value> {
+        let v: Value = serde_json::from_str(sections.get(key)?).ok()?;
+        v.as_array()?.first().cloned()
+    };
+    let container = first("#container").ok_or(Bad::Invalid)?;
+    let image = first("#image");
+    let mut info = sections.get("#info").map(|s| s.split_whitespace()).into_iter().flatten();
+    let daemon = Daemon {
+        log_driver: info.next().unwrap_or_default().to_string(),
+        cgroup: info.next().unwrap_or_default().to_string(),
+    };
+    docker_run::plan(&container, image.as_ref(), &daemon).ok_or(Bad::Invalid)
+}
+
+/// 不支持更换镜像的原因。
+fn unsupported(p: &Plan) -> Option<Msg> {
+    if let Some(project) = &p.compose {
+        Some(msg!(
+            "err.dockerRecreate.compose",
+            "这个容器由 docker compose（项目 {project}）管理，请修改 compose 文件里的镜像后执行 docker compose up -d",
+            project
+        ))
+    } else if p.auto_remove {
+        Some(msg!(
+            "err.dockerRecreate.autoRemove",
+            "这个容器用 --rm 创建，停止时会被自动删除，无法备份和回滚"
+        ))
+    } else {
+        None
     }
 }
 
@@ -254,6 +497,10 @@ if ! out=$({d} ps -a --no-trunc --format '{{{{json .}}}}' 2>&1); then echo '#err
 echo '#ps'; printf '%s\n' "$out"
 "##
     );
+    // docker ps 没有 --rm 的信息，另外读一次。
+    s.push_str(&format!(
+        "echo '#rm'; ids=$({d} ps -aq --no-trunc 2>/dev/null); [ -z \"$ids\" ] || {d} inspect --type container --format '{{{{.Id}}}} {{{{.HostConfig.AutoRemove}}}}' $ids 2>/dev/null\n"
+    ));
     if stats {
         s.push_str(&format!(
             "echo '#stats'; {d} stats --no-stream --no-trunc --format '{{{{json .}}}}' 2>/dev/null\n"
@@ -273,6 +520,8 @@ struct PsLine {
     status: String,
     ports: String,
     created_at: String,
+    /// 逗号分隔的 key=value。
+    labels: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -300,13 +549,19 @@ fn parse_list(text: &str) -> Result<Vec<Container>, Bad> {
     let mut list = Vec::new();
     let mut stats: Vec<StatsLine> = Vec::new();
     let mut error: Vec<&str> = Vec::new();
+    let mut auto_remove: HashSet<&str> = HashSet::new();
     for line in text.lines() {
-        if let m @ ("#ps" | "#stats" | "#error") = line.trim_end() {
+        if let m @ ("#ps" | "#stats" | "#rm" | "#error") = line.trim_end() {
             section = m;
             continue;
         }
         match section {
             "#error" if !line.trim().is_empty() => error.push(line.trim()),
+            "#rm" => {
+                if let Some((id, "true")) = line.trim().split_once(' ') {
+                    auto_remove.insert(id);
+                }
+            }
             "#ps" => {
                 if let Ok(p) = serde_json::from_str::<PsLine>(line)
                     && !p.id.is_empty()
@@ -329,6 +584,7 @@ fn parse_list(text: &str) -> Result<Vec<Container>, Bad> {
         return Err(Bad::Invalid);
     }
     for c in &mut list {
+        c.auto_remove = auto_remove.contains(c.id.as_str());
         if let Some(s) = stats
             .iter()
             .find(|s| s.name == c.name || (!s.id.is_empty() && c.id.starts_with(&s.id)))
@@ -346,6 +602,12 @@ fn container(p: PsLine) -> Container {
     } else {
         p.state.to_ascii_lowercase()
     };
+    let compose = p.labels.split(',').find_map(|kv| {
+        kv.strip_prefix(COMPOSE_LABEL)
+            .and_then(|v| v.strip_prefix('='))
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+    });
     Container {
         // 用过旧版 --link 时 Names 里会有多个名字，第一个是容器自己的。
         name: p.names.split(',').next().unwrap_or_default().to_string(),
@@ -357,6 +619,8 @@ fn container(p: PsLine) -> Container {
         created: p.created_at,
         cpu: None,
         mem: None,
+        compose,
+        auto_remove: false,
     }
 }
 
@@ -538,6 +802,48 @@ mod tests {
             parse_list("#error\npermission denied\n").unwrap_err(),
             Bad::Docker("permission denied".into())
         );
+    }
+
+    #[test]
+    fn parses_compose_and_auto_remove() {
+        let text = concat!(
+            "#ps\n",
+            r#"{"ID":"aaa111","Names":"web","Labels":"com.docker.compose.service=web,com.docker.compose.project=site"}"#,
+            "\n",
+            r#"{"ID":"bbb222","Names":"tmp","Labels":"a=b"}"#,
+            "\n#rm\naaa111 false\nbbb222 true\n",
+        );
+        let list = parse_list(text).unwrap();
+        assert_eq!(list[0].compose.as_deref(), Some("site"));
+        assert!(!list[0].auto_remove);
+        assert_eq!(list[1].compose, None);
+        assert!(list[1].auto_remove);
+    }
+
+    #[test]
+    fn parses_plan_output() {
+        let text = concat!(
+            "#container\n[\n  {\n",
+            r#"    "Id": "abc123", "Name": "/web", "Image": "sha256:aaaa","#,
+            "\n",
+            r#"    "State": { "Running": true }, "Config": { "Image": "nginx:1.25", "Env": ["A=1"] }, "HostConfig": {}"#,
+            "\n  }\n]\n#image\n[]\n#info\njson-file 2\n",
+        );
+        let p = parse_plan(text).unwrap();
+        assert_eq!(p.name, "web");
+        assert_eq!(p.image, "nginx:1.25");
+        assert_eq!(p.options, vec![vec!["-e".to_string(), "A=1".to_string()]]);
+        assert_eq!(p.unsupported[0].i18n, "docker.recreate.lost.noImage", "读不到镜像配置");
+        assert!(unsupported(&p).is_none());
+
+        assert_eq!(
+            parse_plan("#error\nError: No such container: x\n").unwrap_err(),
+            Bad::Docker("Error: No such container: x".into())
+        );
+        assert_eq!(parse_plan("#container\nnot json\n").unwrap_err(), Bad::Invalid);
+        let script = plan_script(true, "web");
+        assert!(script.contains("sudo -n docker inspect --type container -- 'web'"));
+        assert!(script.contains("--format '{{.Image}}'"));
     }
 
     #[test]

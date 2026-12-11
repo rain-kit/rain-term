@@ -160,3 +160,14 @@ pub const DOCKER_NOT_CONNECTED: Code =
     Code(1000001, "err.dockerNotConnected", "连接尚未建立，无法读取容器");
 pub const DOCKER_FAILED: Code = Code(1000002, "err.dockerFailed", "读取容器失败");
 pub const DOCKER_BAD_NAME: Code = Code(1000003, "err.dockerBadName", "容器名称无效");
+pub const DOCKER_RECREATE_INVALID: Code =
+    Code(1000004, "err.dockerRecreateInvalid", "更换镜像的参数无效");
+pub const DOCKER_RECREATE_CHANGED: Code = Code(
+    1000005,
+    "err.dockerRecreateChanged",
+    "容器在打开弹窗后被修改过，请重新打开“更换镜像”",
+);
+pub const DOCKER_RECREATE_BUSY: Code =
+    Code(1000006, "err.dockerRecreateBusy", "这个容器正在更换镜像");
+pub const DOCKER_RECREATE_UNSUPPORTED: Code =
+    Code(1000007, "err.dockerRecreateUnsupported", "这个容器不支持更换镜像");

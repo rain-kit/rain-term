@@ -25,6 +25,9 @@ import type {
   RdpInput,
   RdpNotice,
   RdpTransfer,
+  RecreateEvent,
+  RecreateInput,
+  RecreatePlan,
   SaveAccountReq,
   SaveConnReq,
   SaveTunnelReq,
@@ -264,6 +267,17 @@ export const dockerApi = {
     return invoke<string>("docker_logs_open", { connId, container, tail, sudo, onEvent: ch });
   },
   logsClose: (id: string) => invoke<void>("docker_logs_close", { id }),
+  /** 读取容器配置，还原出更换镜像用的创建参数。 */
+  recreatePlan: (connId: string, container: string, sudo: boolean) =>
+    invoke<RecreatePlan>("docker_recreate_plan", { connId, container, sudo }),
+  /** 在后台更换镜像，返回任务 ID；步骤、进度和结果推到 onEvent。 */
+  recreateRun: (connId: string, sudo: boolean, input: RecreateInput, onEvent: (e: RecreateEvent) => void) => {
+    const ch = new Channel<RecreateEvent>();
+    ch.onmessage = onEvent;
+    return invoke<string>("docker_recreate_run", { connId, sudo, input, onEvent: ch });
+  },
+  /** 只在拉取新镜像时有效，返回是否已取消。 */
+  recreateCancel: (id: string) => invoke<boolean>("docker_recreate_cancel", { id }),
 };
 
 /** 远程桌面，见 src-tauri/src/service/rdp.rs。 */

@@ -482,7 +482,84 @@ export interface ContainerInfo {
   cpu?: number;
   /** 字节。 */
   mem?: number;
+  /** docker compose 的项目名，compose 管理的容器不能更换镜像。 */
+  compose?: string;
+  /** 用 --rm 创建，不能更换镜像。 */
+  autoRemove?: boolean;
 }
+
+/** 容器原来的运行状态，暂停的按运行中处理。 */
+export type RecreateState = "running" | "paused" | "stopped";
+
+export interface RecreateNetwork {
+  name: string;
+  aliases: string[];
+  /** 固定 IP，IPv4 或 IPv6。 */
+  ip?: string | null;
+}
+
+/** 从原容器还原出的创建参数，见 src-tauri/src/core/docker_run.rs。 */
+export interface RecreatePlan {
+  id: string;
+  name: string;
+  image: string;
+  imageId: string;
+  state: RecreateState;
+  compose?: string;
+  autoRemove: boolean;
+  /** 每一项是一个选项和它的值，如 ["-p", "80:80"]。 */
+  options: string[][];
+  command: string[];
+  networks: RecreateNetwork[];
+  /** 无法还原、需要用户自己补上的设置。 */
+  unsupported: I18nMsg[];
+}
+
+/** 交给后端的参数：结构化的数据，不是命令文本。id、imageId、state 是打开弹窗时读到的，后端用来确认期间没被改过。 */
+export interface RecreateInput {
+  container: string;
+  id: string;
+  imageId: string;
+  state: RecreateState;
+  image: string;
+  options: string[][];
+  command: string[];
+  networks: RecreateNetwork[];
+}
+
+export type RecreateStep = "pull" | "stop" | "create" | "network" | "start" | "check" | "cleanup" | "rollback";
+
+/** 检查运行状态失败时新容器的状态。 */
+export interface RecreateCheckState {
+  running: boolean;
+  restarting: boolean;
+  exitCode?: number;
+  restarts: number;
+}
+
+/** none：失败在停止旧容器之前，原来的容器没有变化；unknown：脚本中途结束，不知道现在的状态。 */
+export type RecreateRollback = "none" | "restored" | "unrestored" | "unknown";
+
+/** done、failed、cancelled、disconnected 一定是最后一条。 */
+export type RecreateEvent =
+  | { type: "step"; step: RecreateStep }
+  /** 拉取的层数，或接入网络的个数；total 为 0 表示只知道在进行中。 */
+  | { type: "progress"; done: number; total: number }
+  | { type: "upToDate" }
+  /** leftover 是没能删除的旧容器的备份名。 */
+  | { type: "done"; leftover?: string }
+  | {
+      type: "failed";
+      step: RecreateStep;
+      reason: string[];
+      state?: RecreateCheckState;
+      logs?: string[];
+      rollback: RecreateRollback;
+      backup: string;
+    }
+  | { type: "cancelled" }
+  /** changed 为 true 时已经开始停止旧容器，服务器上会继续完成或回滚。 */
+  | { type: "disconnected"; changed: boolean };
 
 export interface LogLine {
   text: string;
