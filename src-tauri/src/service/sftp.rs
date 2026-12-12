@@ -255,8 +255,8 @@ struct Panel {
     sudo_password: Option<String>,
     /// 服务器能否用 du 统计，第一次用到时检查。
     du: OnceCell<bool>,
-    /// 服务器上能用的压缩格式，第一次用到时检查。
-    archive: OnceCell<Tools>,
+    /// 服务器上能用的压缩格式，第一次用到时检查，打开压缩、解压弹窗时重新检查。
+    archive: tokio::sync::Mutex<Option<Tools>>,
     sink: Arc<Sink>,
     jobs: mpsc::UnboundedSender<Job>,
     /// 排队中和执行中的任务。
@@ -338,7 +338,7 @@ impl SftpService {
             sudo,
             sudo_password,
             du: OnceCell::new(),
-            archive: OnceCell::new(),
+            archive: Default::default(),
             sink: Arc::new(Sink {
                 f: sink,
                 finished: AtomicBool::new(false),
@@ -629,18 +629,17 @@ impl SftpService {
         Ok(list)
     }
 
-    /// 服务器上能用哪些格式压缩和解压；每个面板只检查一次。
-    pub async fn archive_tools(&self, id: &str) -> ApiResult<Tools> {
+    /// 服务器上能用哪些格式压缩和解压。结果按面板记住，refresh 为 true 时重新检查（如刚装了 zip）。
+    pub async fn archive_tools(&self, id: &str, refresh: bool) -> ApiResult<Tools> {
         let p = self.panel(id)?;
-        let tools = p
-            .archive
-            .get_or_init(|| async {
-                let t = p.client.ssh.archive_tools().await;
-                info!(conn = %p.conn_name, compress = ?t.compress, extract = ?t.extract, "检查服务器上能用的压缩格式");
-                t
-            })
-            .await;
-        Ok(tools.clone())
+        let mut cached = p.archive.lock().await;
+        if let Some(t) = cached.as_ref().filter(|_| !refresh) {
+            return Ok(t.clone());
+        }
+        let t = p.client.ssh.archive_tools().await;
+        info!(conn = %p.conn_name, compress = ?t.compress, extract = ?t.extract, installer = ?t.installer, "检查服务器上能用的压缩格式");
+        *cached = Some(t.clone());
+        Ok(t)
     }
 
     /// 把同一目录下的 paths 压缩成 dest 目录下的 name 加上格式的扩展名，dest 不存在时创建。
@@ -666,7 +665,7 @@ impl SftpService {
         if !valid_name(name) || paths.iter().any(|x| parent_remote(x) != dir) {
             return Err(error::PARAM_INVALID.err());
         }
-        if !self.archive_tools(id).await?.can(format, false) {
+        if !self.archive_tools(id, false).await?.can(format, false) {
             return Err(archive_unsupported());
         }
         let real_dest = p
@@ -717,7 +716,7 @@ impl SftpService {
                 msg!("err.archive.notArchive", "不是支持的压缩包"),
             ))
         })?;
-        if !self.archive_tools(id).await?.can(format, true) {
+        if !self.archive_tools(id, false).await?.can(format, true) {
             return Err(archive_unsupported());
         }
         let job = ArchiveJob::Extract {

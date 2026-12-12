@@ -1,6 +1,6 @@
 //! 在服务器上用 tar、zip 等命令压缩和解压：数据不经过本机，大目录也只要执行一条命令。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ const NOISE: [&str; 3] = [
     "Error is not recoverable",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Format {
     Tar,
@@ -122,12 +122,19 @@ impl Format {
     }
 }
 
-/// 服务器上能用的格式。
+/// 服务器上能用的格式，以及不能用的格式缺少哪些命令、能不能用包管理器安装。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tools {
     pub compress: Vec<Format>,
     pub extract: Vec<Format>,
+    /// 压缩成这些格式时缺少的命令；tar 不是 GNU tar 时 tar.zst 缺的是 tar。
+    pub compress_missing: BTreeMap<Format, Vec<&'static str>>,
+    pub extract_missing: BTreeMap<Format, Vec<&'static str>>,
+    /// 服务器上的包管理器，如 apt-get；找不到时为 None。
+    pub installer: Option<String>,
+    /// 登录用户是 root，安装时不用 sudo。
+    pub root: bool,
 }
 
 impl Tools {
@@ -192,25 +199,61 @@ fn probe_script() -> String {
     format!(
         "printf '%s\\n' '{MARKER}'\n\
          for c in tar gzip bzip2 xz zstd zip unzip; do command -v \"$c\" >/dev/null 2>&1 && echo \"$c\"; done\n\
-         tar --version 2>/dev/null | head -n 1\n"
+         for m in {}; do command -v \"$m\" >/dev/null 2>&1 && {{ echo \"pkg:$m\"; break; }}; done\n\
+         echo \"uid:$(id -u)\"\n\
+         tar --version 2>/dev/null | head -n 1\n",
+        INSTALLERS.join(" ")
     )
 }
+
+/// 认识的包管理器，前面的优先：同时有 dnf 和 yum 时用 dnf。
+const INSTALLERS: [&str; 6] = ["apt-get", "dnf", "yum", "apk", "zypper", "pacman"];
 
 fn parse_tools(out: &str) -> Tools {
     let Some((_, body)) = out.split_once(MARKER) else {
         return Tools::default();
     };
-    let found: HashSet<&str> = body.lines().map(str::trim).collect();
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let found: HashSet<&str> = lines.iter().copied().collect();
     let gnu = body.contains("GNU tar");
-    let ok = |f: Format, extract: bool| {
-        f.needs(extract).iter().all(|c| found.contains(c)) && (f != TarZst || gnu)
+    let missing = |f: Format, extract: bool| {
+        let mut m: Vec<&'static str> = f
+            .needs(extract)
+            .iter()
+            .copied()
+            .filter(|c| !found.contains(c))
+            .collect();
+        if f == TarZst && !gnu && !m.contains(&"tar") {
+            m.insert(0, "tar");
+        }
+        m
     };
+    let split = |formats: &[Format], extract: bool| {
+        let mut ok = Vec::new();
+        let mut lack = BTreeMap::new();
+        for &f in formats {
+            let m = missing(f, extract);
+            if m.is_empty() {
+                ok.push(f);
+            } else {
+                lack.insert(f, m);
+            }
+        }
+        (ok, lack)
+    };
+    let (compress, compress_missing) = split(&COMPRESS_FORMATS, false);
+    let (extract, extract_missing) = split(&ALL, true);
     Tools {
-        compress: COMPRESS_FORMATS
-            .into_iter()
-            .filter(|&f| ok(f, false))
-            .collect(),
-        extract: ALL.into_iter().filter(|&f| ok(f, true)).collect(),
+        compress,
+        extract,
+        compress_missing,
+        extract_missing,
+        installer: lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("pkg:"))
+            .find(|m| INSTALLERS.contains(m))
+            .map(str::to_string),
+        root: lines.contains(&"uid:0"),
     }
 }
 
@@ -387,13 +430,25 @@ mod tests {
 
     #[test]
     fn parses_tools() {
-        let t = parse_tools("motd\n#rt-archive\ntar\ngzip\nzip\nunzip\nzstd\ntar (GNU tar) 1.34\n");
+        let t = parse_tools(
+            "motd\n#rt-archive\ntar\ngzip\nzip\nunzip\nzstd\npkg:dnf\nuid:1000\ntar (GNU tar) 1.34\n",
+        );
         assert_eq!(t.compress, [TarGz, Zip, TarZst, Tar]);
         assert_eq!(t.extract, [Tar, TarGz, TarZst, Zip, Gz, Zst]);
+        assert_eq!(t.compress_missing.get(&TarXz).unwrap(), &["xz"]);
+        assert!(!t.compress_missing.contains_key(&Zip));
+        assert_eq!(t.installer.as_deref(), Some("dnf"));
+        assert!(!t.root);
 
-        let busybox = parse_tools("#rt-archive\ntar\ngzip\nzstd\n");
+        let busybox = parse_tools("#rt-archive\ntar\ngzip\nunzip\nzstd\npkg:apk\nuid:0\n");
         assert!(!busybox.can(TarZst, false), "BusyBox tar 不支持 -I");
+        assert_eq!(busybox.compress_missing.get(&TarZst).unwrap(), &["tar"], "要装 GNU tar");
+        assert_eq!(busybox.compress_missing.get(&Zip).unwrap(), &["zip"]);
+        assert!(!busybox.extract_missing.contains_key(&Zip), "解压 zip 只要 unzip");
         assert!(busybox.can(Zst, true));
+        assert_eq!(busybox.installer.as_deref(), Some("apk"));
+        assert!(busybox.root);
+        assert_eq!(parse_tools("#rt-archive\npkg:brew\n").installer, None, "不认识的包管理器");
         assert_eq!(
             parse_tools("tar\ngzip\n"),
             Tools::default(),

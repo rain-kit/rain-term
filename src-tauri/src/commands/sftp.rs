@@ -122,10 +122,10 @@ pub async fn sftp_download(
     s.sftp.download(&id, &remote_paths, &local_dir)
 }
 
-/// 服务器上能用哪些格式压缩和解压。
+/// 服务器上能用哪些格式压缩和解压；refresh 为 true 时重新检查，不用上次的结果。
 #[tauri::command]
-pub async fn sftp_archive_tools(s: S<'_>, id: String) -> ApiResult<Tools> {
-    s.sftp.archive_tools(&id).await
+pub async fn sftp_archive_tools(s: S<'_>, id: String, refresh: Option<bool>) -> ApiResult<Tools> {
+    s.sftp.archive_tools(&id, refresh.unwrap_or(false)).await
 }
 
 /// 在服务器上把同一目录下的 paths 压缩成 dest 目录下的 name（自动加上扩展名），结果推到打开面板时的 on_event。

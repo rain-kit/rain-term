@@ -233,8 +233,8 @@ export const sftpApi = {
   upload: (id: string, localPaths: string[], remoteDir: string) => invoke<Transfer[]>("sftp_upload", { id, localPaths, remoteDir }),
   download: (id: string, remotePaths: string[], localDir: string) =>
     invoke<Transfer[]>("sftp_download", { id, remotePaths, localDir }),
-  /** 服务器上能用哪些格式压缩和解压；每个面板只检查一次。 */
-  archiveTools: (id: string) => invoke<ArchiveTools>("sftp_archive_tools", { id }),
+  /** 服务器上能用哪些格式压缩和解压；refresh 为 true 时重新检查，不用这个面板上次的结果。 */
+  archiveTools: (id: string, refresh = false) => invoke<ArchiveTools>("sftp_archive_tools", { id, refresh }),
   /** 在服务器上把同一目录下的 paths 压缩成 dest 下的 name 加扩展名；任务事件从 open 的 onEvent 推出。 */
   compress: (id: string, paths: string[], dest: string, name: string, format: ArchiveFormat) =>
     invoke<Transfer>("sftp_compress", { id, paths, dest, name, format }),

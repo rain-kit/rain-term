@@ -645,35 +645,37 @@ function SftpPanel({
     else if (top + ROW_H > el.scrollTop + el.clientHeight) el.scrollTop = top + ROW_H - el.clientHeight;
   };
 
-  const fileMenu = (list: FileEntry[]): MenuItem[] => [
-    ...(list.length === 1 && isDir(list[0]) ? [{ label: t("common.open"), icon: <Folder size={14} />, onClick: () => load(list[0].path) }] : []),
-    ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other"
-      ? [{ label: t("sftp.preview"), icon: <Eye size={14} />, onClick: () => preview(list[0]) }]
-      : []),
-    ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && isLogFile(list[0].name, logSuffixes)
-      ? [{ label: t("sftp.viewLog"), icon: <ScrollText size={14} />, onClick: () => onViewLog(list[0]) }]
-      : []),
-    ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && isDockerfile(list[0].name)
-      ? [{ label: t("sftp.dockerBuild"), icon: <Container size={14} />, onClick: () => setBuilding(list[0]) }]
-      : []),
-    ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && detectArchive(list[0].name)
-      ? [{ label: t("sftp.extract"), icon: <PackageOpen size={14} />, onClick: () => setExtracting(list[0]) }]
-      : []),
-    { label: t("sftp.compress"), icon: <Archive size={14} />, onClick: () => setCompressing(list) },
-    { label: t("sftp.download"), icon: <Download size={14} />, onClick: () => download(list) },
-    {
-      label: t("sftp.rename"),
-      icon: <Pencil size={14} />,
-      disabled: list.length !== 1,
-      onClick: () => setNaming({ entry: list[0], value: list[0].name }),
-    },
-    // 自动统计会给出子目录大小，这时只对还没有大小的目录（如指向目录的符号链接）提供手动计算。
-    ...(list.some(isDir) && (!autoSize || duOk === false || list.some((e) => isDir(e) && !sizes.has(e.path)))
-      ? [{ label: t("sftp.calcSize"), icon: <Calculator size={14} />, onClick: () => calcSizes(list) }]
-      : []),
-    { label: t("sftp.copyPath"), icon: <Copy size={14} />, onClick: () => copyPath(list) },
-    { label: t("common.delete"), icon: <Trash2 size={14} />, danger: true, divider: true, onClick: () => setDeleting(list) },
-  ];
+  const fileMenu = (list: FileEntry[]): MenuItem[] => {
+    const archive = list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && !!detectArchive(list[0].name);
+    return [
+      ...(list.length === 1 && isDir(list[0]) ? [{ label: t("common.open"), icon: <Folder size={14} />, onClick: () => load(list[0].path) }] : []),
+      ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && !archive
+        ? [{ label: t("sftp.preview"), icon: <Eye size={14} />, onClick: () => preview(list[0]) }]
+        : []),
+      ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && isLogFile(list[0].name, logSuffixes)
+        ? [{ label: t("sftp.viewLog"), icon: <ScrollText size={14} />, onClick: () => onViewLog(list[0]) }]
+        : []),
+      ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && isDockerfile(list[0].name)
+        ? [{ label: t("sftp.dockerBuild"), icon: <Container size={14} />, onClick: () => setBuilding(list[0]) }]
+        : []),
+      archive
+        ? { label: t("sftp.extract"), icon: <PackageOpen size={14} />, onClick: () => setExtracting(list[0]) }
+        : { label: t("sftp.compress"), icon: <Archive size={14} />, onClick: () => setCompressing(list) },
+      { label: t("sftp.download"), icon: <Download size={14} />, onClick: () => download(list) },
+      {
+        label: t("sftp.rename"),
+        icon: <Pencil size={14} />,
+        disabled: list.length !== 1,
+        onClick: () => setNaming({ entry: list[0], value: list[0].name }),
+      },
+      // 自动统计会给出子目录大小，这时只对还没有大小的目录（如指向目录的符号链接）提供手动计算。
+      ...(list.some(isDir) && (!autoSize || duOk === false || list.some((e) => isDir(e) && !sizes.has(e.path)))
+        ? [{ label: t("sftp.calcSize"), icon: <Calculator size={14} />, onClick: () => calcSizes(list) }]
+        : []),
+      { label: t("sftp.copyPath"), icon: <Copy size={14} />, onClick: () => copyPath(list) },
+      { label: t("common.delete"), icon: <Trash2 size={14} />, danger: true, divider: true, onClick: () => setDeleting(list) },
+    ];
+  };
 
   const dirMenu: MenuItem[] = [
     { label: t("sftp.newFolder"), icon: <FolderPlus size={14} />, onClick: () => setNaming({ value: "" }) },
@@ -918,7 +920,10 @@ function SftpPanel({
         entries={compressing}
         cwd={cwd}
         existing={new Set(entries.map((e) => e.name))}
-        tools={() => sftpApi.archiveTools(panel.current ?? "")}
+        name={name}
+        production={!!conn?.production}
+        onRunCommand={onRunCommand}
+        tools={() => sftpApi.archiveTools(panel.current ?? "", true)}
         onSubmit={async (dest, file, format) => addTasks([await sftpApi.compress(panel.current ?? "", compressing!.map((e) => e.path), dest, file, format)])}
         onClose={() => {
           setCompressing(null);
@@ -931,7 +936,8 @@ function SftpPanel({
         cwd={cwd}
         name={name}
         production={!!conn?.production}
-        tools={() => sftpApi.archiveTools(panel.current ?? "")}
+        onRunCommand={onRunCommand}
+        tools={() => sftpApi.archiveTools(panel.current ?? "", true)}
         onSubmit={async (dest) => addTasks([await sftpApi.extract(panel.current ?? "", extracting!.path, dest)])}
         onClose={() => {
           setExtracting(null);

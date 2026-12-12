@@ -392,10 +392,16 @@ export type TransferDirection = "upload" | "download" | "compress" | "extract";
 /** 压缩包格式，见 src-tauri/src/core/ssh/archive.rs。 */
 export type ArchiveFormat = "tar" | "tarGz" | "tarBz2" | "tarXz" | "tarZst" | "zip" | "gz" | "bz2" | "xz" | "zst";
 
-/** 服务器上能用的格式；缺少对应命令的不在里面。 */
+/** 服务器上能用的格式；缺少对应命令的不在里面，缺了哪些命令见 compressMissing、extractMissing。 */
 export interface ArchiveTools {
   compress: ArchiveFormat[];
   extract: ArchiveFormat[];
+  compressMissing: Partial<Record<ArchiveFormat, string[]>>;
+  extractMissing: Partial<Record<ArchiveFormat, string[]>>;
+  /** 服务器上的包管理器，如 apt-get；找不到时为 null。 */
+  installer: string | null;
+  /** 登录用户是 root，安装时不用 sudo。 */
+  root: boolean;
 }
 
 export interface Transfer {

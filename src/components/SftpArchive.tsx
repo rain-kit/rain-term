@@ -1,8 +1,9 @@
 import { LoaderCircle } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent } from "react";
-import { COMPRESS_FORMATS, detectArchive, FORMAT_EXT, isSingleFile, isWithin, resolvePath } from "../lib/archive";
+import { COMPRESS_FORMATS, detectArchive, FORMAT_EXT, installCommand, isSingleFile, isWithin, resolvePath } from "../lib/archive";
 import { errorMessage } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { useToast } from "../lib/store";
 import type { ArchiveFormat, ArchiveTools, FileEntry } from "../lib/types";
 import type { MessageKey } from "../locales/zh-CN";
 import { Button, Dialog, Field, Input, Select } from "./ui";
@@ -22,6 +23,8 @@ const baseName = (p: string) => p.replace(/\/+$/, "").split("/").pop() ?? "";
 const join = (dir: string, name: string) => (dir.endsWith("/") ? dir + name : `${dir}/${name}`);
 const validName = (s: string) => !!s && s !== "." && s !== ".." && !s.includes("/");
 
+const NO_TOOLS: ArchiveTools = { compress: [], extract: [], compressMissing: {}, extractMissing: {}, installer: null, root: false };
+
 /** 检查服务器上能用的格式；检查前为 null。 */
 function useTools(load: () => Promise<ArchiveTools>) {
   const [tools, setTools] = useState<ArchiveTools | null>(null);
@@ -29,7 +32,7 @@ function useTools(load: () => Promise<ArchiveTools>) {
     let stale = false;
     load().then(
       (t) => !stale && setTools(t),
-      () => !stale && setTools({ compress: [], extract: [] }),
+      () => !stale && setTools(NO_TOOLS),
     );
     return () => {
       stale = true;
@@ -56,7 +59,50 @@ function Checking() {
   );
 }
 
-interface CompressProps {
+interface InstallProps {
+  /** 连接名，生产环境的提示里用。 */
+  name: string;
+  production: boolean;
+  /** 在终端里执行命令；终端没有连接时返回 false。 */
+  onRunCommand: (command: string) => boolean;
+}
+
+/** 服务器上缺少命令时的提示：有包管理器时给出安装命令，可以在终端里执行。 */
+function InstallHint({ commands, tools, name, production, onRunCommand, onStarted }: InstallProps & { commands: string[]; tools: ArchiveTools; onStarted: () => void }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [failed, setFailed] = useState(false);
+  const list = commands.join(" ");
+  const command = tools.installer ? installCommand(tools.installer, tools.root, commands) : null;
+  const install = () => {
+    if (!command) return;
+    if (!onRunCommand(command)) return setFailed(true);
+    toast.success(t("sftp.archiveInstalling", { commands: list }));
+    onStarted();
+  };
+  return (
+    <div className="rounded-lg border border-amber-500/30 bg-amber-500/8 px-3 py-2.5 text-xs">
+      <div className="text-amber-700 dark:text-amber-400">{t("sftp.archiveMissing", { commands: list })}</div>
+      {command ? (
+        <>
+          <pre className="mt-2 overflow-auto rounded-md bg-surface px-2 py-1.5 font-mono break-all whitespace-pre-wrap text-ink select-text">{command}</pre>
+          <div className="mt-2 flex items-center gap-2">
+            <Button size="sm" variant={production ? "danger" : "primary"} onClick={install}>
+              {t("sftp.archiveInstall")}
+            </Button>
+            <span className="text-muted">{t("sftp.archiveInstallHint")}</span>
+          </div>
+          {production && <div className="mt-1.5 text-red-600 dark:text-red-400">{t("sftp.archiveInstallProd", { name })}</div>}
+          {failed && <div className="mt-1.5 text-red-600 dark:text-red-400">{t("sftp.dockerBuildNotConnected")}</div>}
+        </>
+      ) : (
+        <div className="mt-1 text-muted">{t("sftp.archiveNoInstaller", { commands: list })}</div>
+      )}
+    </div>
+  );
+}
+
+interface CompressProps extends InstallProps {
   /** 要压缩的文件和文件夹，都在 cwd 下；为 null 时不显示。 */
   entries: FileEntry[] | null;
   cwd: string;
@@ -74,18 +120,21 @@ export function CompressDialog(props: CompressProps) {
   return <CompressForm {...props} entries={props.entries} />;
 }
 
-function CompressForm({ entries, cwd, existing, tools: load, onSubmit, onClose }: CompressProps & { entries: FileEntry[] }) {
+function CompressForm({ entries, cwd, existing, tools: load, onSubmit, onClose, ...install }: CompressProps & { entries: FileEntry[] }) {
   const { t } = useI18n();
   const tools = useTools(load);
-  const [format, setFormat] = useState<ArchiveFormat>(() => (localStorage.getItem(FORMAT_KEY) as ArchiveFormat | null) ?? "tarGz");
+  const [format, setFormat] = useState<ArchiveFormat>(() => {
+    const saved = localStorage.getItem(FORMAT_KEY) as ArchiveFormat | null;
+    return saved && COMPRESS_FORMATS.includes(saved) ? saved : "tarGz";
+  });
   const [name, setName] = useState(() => (entries.length === 1 ? entries[0].name : baseName(cwd) || "archive"));
   const [destInput, setDestInput] = useState(cwd);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
   const available = tools?.compress ?? [];
-  const missing = tools ? COMPRESS_FORMATS.filter((f) => !available.includes(f)) : [];
-  // 上次用的格式这台服务器上没有时，换成第一个能用的。
+  const missing = tools?.compressMissing[format];
+  // 上次用的格式这台服务器上没有时，默认换成第一个能用的；没装的格式仍然可以选，选了提示安装。
   useEffect(() => {
     if (available.length && !available.includes(format)) setFormat(available[0]);
   }, [tools]);
@@ -136,23 +185,25 @@ function CompressForm({ entries, cwd, existing, tools: load, onSubmit, onClose }
             ))}
           </div>
         </Field>
-        <Field
-          label={t("sftp.archiveFormat")}
-          hint={missing.length && available.length ? t("sftp.archiveFormatMissing", { formats: missing.map((f) => FORMAT_EXT[f]).join(", ") }) : undefined}
-          error={tools && !available.length ? t("sftp.archiveNoFormat") : undefined}
-        >
+        <Field label={t("sftp.archiveFormat")}>
           {!tools ? (
             <Checking />
           ) : (
-            available.length > 0 && (
-              <Select
-                value={format}
-                onChange={setFormat}
-                options={available.map((f) => ({ value: f, label: FORMAT_EXT[f], sub: FORMAT_HINT[f] && t(FORMAT_HINT[f]) }))}
-              />
-            )
+            <Select
+              value={format}
+              onChange={setFormat}
+              options={COMPRESS_FORMATS.map((f) => {
+                const lack = tools.compressMissing[f];
+                return {
+                  value: f,
+                  label: FORMAT_EXT[f],
+                  sub: lack ? t("sftp.archiveNotInstalled", { commands: lack.join(" ") }) : FORMAT_HINT[f] && t(FORMAT_HINT[f]),
+                };
+              })}
+            />
           )}
         </Field>
+        {tools && missing && <InstallHint {...install} commands={missing} tools={tools} onStarted={onClose} />}
         <Field
           label={t("sftp.archiveName")}
           error={!nameOk && trimmed ? t("sftp.archiveNameInvalid") : exists ? t("sftp.archiveExists", { name: file }) : undefined}
@@ -174,13 +225,10 @@ function CompressForm({ entries, cwd, existing, tools: load, onSubmit, onClose }
   );
 }
 
-interface ExtractProps {
+interface ExtractProps extends InstallProps {
   /** 要解压的压缩包；为 null 时不显示。 */
   entry: FileEntry | null;
   cwd: string;
-  /** 连接名，生产环境的提示里用。 */
-  name: string;
-  production: boolean;
   tools: () => Promise<ArchiveTools>;
   /** 开始解压；失败时抛出错误，弹窗显示原因。 */
   onSubmit: (dest: string) => Promise<void>;
@@ -193,7 +241,8 @@ export function ExtractDialog(props: ExtractProps) {
   return <ExtractForm key={props.entry.path} {...props} entry={props.entry} />;
 }
 
-function ExtractForm({ entry, cwd, name, production, tools: load, onSubmit, onClose }: ExtractProps & { entry: FileEntry }) {
+function ExtractForm({ entry, cwd, tools: load, onSubmit, onClose, ...install }: ExtractProps & { entry: FileEntry }) {
+  const { name, production } = install;
   const { t } = useI18n();
   const tools = useTools(load);
   const archive = detectArchive(entry.name);
@@ -256,7 +305,7 @@ function ExtractForm({ entry, cwd, name, production, tools: load, onSubmit, onCl
         )}
         {!tools && <Checking />}
         {tools && archive && !supported && (
-          <div className="text-xs text-red-600 dark:text-red-400">{t("sftp.extractUnsupported", { format: FORMAT_EXT[archive.format] })}</div>
+          <InstallHint {...install} commands={tools.extractMissing[archive.format] ?? []} tools={tools} onStarted={onClose} />
         )}
         {production && <div className="text-xs text-red-600 dark:text-red-400">{t("sftp.extractProd", { name })}</div>}
         {error && <div className="text-xs text-red-600 dark:text-red-400">{error}</div>}

@@ -473,7 +473,7 @@ async fn archive_unavailable_without_exec() {
     std::fs::create_dir_all(srv.remote_file(&format!("{HOME}/sub"))).unwrap();
     std::fs::write(srv.remote_file(&format!("{HOME}/a.tar.gz")), b"x").unwrap();
     let p = f.open(&id).await;
-    let tools = f.sftp.archive_tools(&p.id).await.unwrap();
+    let tools = f.sftp.archive_tools(&p.id, true).await.unwrap();
     assert!(tools.compress.is_empty() && tools.extract.is_empty(), "测试服务器不能执行命令");
 
     let e = f

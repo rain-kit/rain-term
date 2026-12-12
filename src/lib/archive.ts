@@ -46,6 +46,27 @@ export function detectArchive(name: string): { format: ArchiveFormat; stem: stri
 /** 只压缩单个文件的格式，解压出的是一个文件而不是目录。 */
 export const isSingleFile = (f: ArchiveFormat) => f === "gz" || f === "bz2" || f === "xz" || f === "zst";
 
+/** 命令在各包管理器里的包名，没列出的和命令同名。 */
+const PACKAGES: Record<string, Record<string, string>> = {
+  "apt-get": { xz: "xz-utils" },
+};
+
+/** 用服务器的包管理器安装这些命令的命令行；installer 是后端检查出的包管理器，root 为 true 时不加 sudo。 */
+export function installCommand(installer: string, root: boolean, commands: string[]) {
+  const pkgs = commands.map((c) => PACKAGES[installer]?.[c] ?? c).join(" ");
+  const s = root ? "" : "sudo ";
+  switch (installer) {
+    case "apt-get":
+      return `${s}apt-get update && ${s}apt-get install -y ${pkgs}`;
+    case "apk":
+      return `${s}apk add ${pkgs}`;
+    case "pacman":
+      return `${s}pacman -S --noconfirm ${pkgs}`;
+    default:
+      return `${s}${installer} install -y ${pkgs}`;
+  }
+}
+
 /** 把输入的路径转成绝对路径：相对路径按 base 解析，去掉 .、.. 和多余的 /；为空时返回 null。 */
 export function resolvePath(base: string, input: string): string | null {
   const s = input.trim();
