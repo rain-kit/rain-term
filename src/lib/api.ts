@@ -4,6 +4,8 @@ import { tm } from "./i18n";
 import type {
   AccountView,
   ActiveConn,
+  ArchiveFormat,
+  ArchiveTools,
   AutoSizeEnd,
   ConnView,
   ContainerInfo,
@@ -231,6 +233,13 @@ export const sftpApi = {
   upload: (id: string, localPaths: string[], remoteDir: string) => invoke<Transfer[]>("sftp_upload", { id, localPaths, remoteDir }),
   download: (id: string, remotePaths: string[], localDir: string) =>
     invoke<Transfer[]>("sftp_download", { id, remotePaths, localDir }),
+  /** 服务器上能用哪些格式压缩和解压；每个面板只检查一次。 */
+  archiveTools: (id: string) => invoke<ArchiveTools>("sftp_archive_tools", { id }),
+  /** 在服务器上把同一目录下的 paths 压缩成 dest 下的 name 加扩展名；任务事件从 open 的 onEvent 推出。 */
+  compress: (id: string, paths: string[], dest: string, name: string, format: ArchiveFormat) =>
+    invoke<Transfer>("sftp_compress", { id, paths, dest, name, format }),
+  /** 在服务器上把压缩包解压到 dest，同名文件覆盖；任务事件从 open 的 onEvent 推出。 */
+  extract: (id: string, path: string, dest: string) => invoke<Transfer>("sftp_extract", { id, path, dest }),
   cancel: (id: string, taskId: string) => invoke<void>("sftp_cancel", { id, taskId }),
   /** 显示文件最近 tail 行并跟随新增的内容，返回日志 ID；面板关闭时推送 failed 后停止。 */
   logOpen: (id: string, path: string, tail: number, onEvent: (e: FileLogEvent) => void) => {

@@ -386,7 +386,17 @@ export interface SftpOpenOptions {
   sudoPassword?: string;
 }
 
-export type TransferDirection = "upload" | "download";
+/** 压缩和解压在服务器上执行，和传输一起显示在任务列表里，没有字节进度。 */
+export type TransferDirection = "upload" | "download" | "compress" | "extract";
+
+/** 压缩包格式，见 src-tauri/src/core/ssh/archive.rs。 */
+export type ArchiveFormat = "tar" | "tarGz" | "tarBz2" | "tarXz" | "tarZst" | "zip" | "gz" | "bz2" | "xz" | "zst";
+
+/** 服务器上能用的格式；缺少对应命令的不在里面。 */
+export interface ArchiveTools {
+  compress: ArchiveFormat[];
+  extract: ArchiveFormat[];
+}
 
 export interface Transfer {
   id: string;

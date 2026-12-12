@@ -24,8 +24,9 @@ use tracing::{debug, info, warn};
 use super::conn::ConnService;
 use super::pool::{Client, ClientPool};
 use super::sftp_log::{FileLogSink, Follower};
-use crate::core::ssh::SshClient;
+use crate::core::ssh::archive::{ArchiveError, Format, Job as ArchiveJob, Tools};
 use crate::core::ssh::du::DuEnd;
+use crate::core::ssh::{SshClient, SshError};
 use crate::core::ssh::sftp::{SudoError, describe, is_not_found};
 use crate::error::{self, ApiError, ApiResult};
 use crate::i18n::Msg;
@@ -161,11 +162,14 @@ pub struct OpenOptions {
     pub sudo_password: Option<String>,
 }
 
+/// 任务类型；压缩和解压在服务器上执行，不进传输队列，但和传输任务一样显示和取消。
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
     Upload,
     Download,
+    Compress,
+    Extract,
 }
 
 /// 已加入队列的传输任务。
@@ -245,10 +249,14 @@ struct Panel {
     conn_name: String,
     client: Arc<Client>,
     sftp: Arc<SftpSession>,
-    /// 是否用 sudo 以 root 身份打开；用 du 统计时也要用 sudo。
+    /// 是否用 sudo 以 root 身份打开；用 du 统计、压缩和解压时也要用 sudo。
     sudo: bool,
+    /// 打开时 sudo 用的密码，压缩和解压时再用；免密 sudo 时为 None。只放在内存里。
+    sudo_password: Option<String>,
     /// 服务器能否用 du 统计，第一次用到时检查。
     du: OnceCell<bool>,
+    /// 服务器上能用的压缩格式，第一次用到时检查。
+    archive: OnceCell<Tools>,
     sink: Arc<Sink>,
     jobs: mpsc::UnboundedSender<Job>,
     /// 排队中和执行中的任务。
@@ -291,7 +299,7 @@ impl SftpService {
 
         // 复用的连接可能刚断开、还没被发现，这时重新连接再试一次。
         let mut retry = true;
-        let (client, sftp) = loop {
+        let (client, sftp, sudo_password) = loop {
             let (client, reused) = self.pool.acquire(&conn, p).await?;
             let r = if sudo {
                 open_sudo(&client.ssh, p, opts.sudo_password.as_deref()).await
@@ -300,10 +308,11 @@ impl SftpService {
                     .ssh
                     .open_sftp()
                     .await
+                    .map(|s| (s, None))
                     .map_err(|e| error::SFTP_OPEN_FAILED.msg(e.msg()))
             };
             match r {
-                Ok(s) => break (client, s),
+                Ok((s, pw)) => break (client, s, pw),
                 Err(e) => {
                     self.pool.release(&client);
                     if reused && retry && !client.alive() {
@@ -327,7 +336,9 @@ impl SftpService {
             client,
             sftp,
             sudo,
+            sudo_password,
             du: OnceCell::new(),
+            archive: OnceCell::new(),
             sink: Arc::new(Sink {
                 f: sink,
                 finished: AtomicBool::new(false),
@@ -618,6 +629,113 @@ impl SftpService {
         Ok(list)
     }
 
+    /// 服务器上能用哪些格式压缩和解压；每个面板只检查一次。
+    pub async fn archive_tools(&self, id: &str) -> ApiResult<Tools> {
+        let p = self.panel(id)?;
+        let tools = p
+            .archive
+            .get_or_init(|| async {
+                let t = p.client.ssh.archive_tools().await;
+                info!(conn = %p.conn_name, compress = ?t.compress, extract = ?t.extract, "检查服务器上能用的压缩格式");
+                t
+            })
+            .await;
+        Ok(tools.clone())
+    }
+
+    /// 把同一目录下的 paths 压缩成 dest 目录下的 name 加上格式的扩展名，dest 不存在时创建。
+    /// dest 不能在要压缩的目录里，同名文件已存在时拒绝。压缩在后台执行，结果像传输任务一样推送。
+    pub async fn compress(
+        &self,
+        id: &str,
+        paths: &[String],
+        dest: &str,
+        name: &str,
+        format: Format,
+    ) -> ApiResult<Transfer> {
+        let p = self.panel(id)?;
+        let dest = normalize_remote(dest).ok_or_else(|| error::PARAM_INVALID.err())?;
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|x| normalize_remote(x).filter(|x| x != "/"))
+            .collect::<Option<_>>()
+            .ok_or_else(|| error::PARAM_INVALID.err())?;
+        let Some(dir) = paths.first().map(|x| parent_remote(x).to_string()) else {
+            return Err(error::PARAM_INVALID.err());
+        };
+        if !valid_name(name) || paths.iter().any(|x| parent_remote(x) != dir) {
+            return Err(error::PARAM_INVALID.err());
+        }
+        if !self.archive_tools(id).await?.can(format, false) {
+            return Err(archive_unsupported());
+        }
+        let real_dest = p
+            .sftp
+            .canonicalize(dest.as_str())
+            .await
+            .unwrap_or_else(|_| dest.clone());
+        for path in &paths {
+            let real = p
+                .sftp
+                .canonicalize(path.as_str())
+                .await
+                .unwrap_or_else(|_| path.clone());
+            if is_within(&dest, path) || is_within(&real_dest, &real) {
+                return Err(error::SFTP_FAILED.msg(msg!(
+                    "err.archive.destInside",
+                    "不能放在要压缩的文件夹里"
+                )));
+            }
+        }
+        let file = format!("{name}.{}", format.ext());
+        let out = join_remote(&dest, &file);
+        if p.sftp.symlink_metadata(out.as_str()).await.is_ok() {
+            return Err(error::SFTP_FAILED.msg(archive_exists(&file)));
+        }
+        let src = match paths.as_slice() {
+            [one] => one.clone(),
+            _ => dir.clone(),
+        };
+        let job = ArchiveJob::Compress {
+            names: paths.iter().map(|x| remote_name(x).to_string()).collect(),
+            dir,
+            format,
+            dest,
+            file: file.clone(),
+        };
+        Ok(spawn_archive(&p, Direction::Compress, file, src, out, job))
+    }
+
+    /// 把压缩包 path 解压到 dest，dest 不存在时创建，同名文件覆盖。解压在后台执行，结果像传输任务一样推送。
+    pub async fn extract(&self, id: &str, path: &str, dest: &str) -> ApiResult<Transfer> {
+        let p = self.panel(id)?;
+        let dest = normalize_remote(dest).ok_or_else(|| error::PARAM_INVALID.err())?;
+        let name = remote_name(path).to_string();
+        let (format, stem) = Format::detect(&name).ok_or_else(|| {
+            error::SFTP_FAILED.msg(on_path(
+                path,
+                msg!("err.archive.notArchive", "不是支持的压缩包"),
+            ))
+        })?;
+        if !self.archive_tools(id).await?.can(format, true) {
+            return Err(archive_unsupported());
+        }
+        let job = ArchiveJob::Extract {
+            archive: path.to_string(),
+            format,
+            dest: dest.clone(),
+            file: stem.to_string(),
+        };
+        Ok(spawn_archive(
+            &p,
+            Direction::Extract,
+            name,
+            path.to_string(),
+            dest,
+            job,
+        ))
+    }
+
     /// 取消排队中或执行中的任务；任务已结束时什么也不做。
     pub fn cancel(&self, id: &str, task_id: &str) -> ApiResult<()> {
         let p = self.panel(id)?;
@@ -703,8 +821,131 @@ fn enqueue(p: &Panel, direction: Direction, name: String, src: String, dst: Stri
     }
 }
 
+/// 在后台执行压缩或解压；和传输任务一样登记、可以取消，开始和结束时推送事件。
+fn spawn_archive(
+    p: &Arc<Panel>,
+    direction: Direction,
+    name: String,
+    src: String,
+    dst: String,
+    job: ArchiveJob,
+) -> Transfer {
+    let id = new_id();
+    let cancel = CancellationToken::new();
+    p.tasks.lock().unwrap().insert(id.clone(), cancel.clone());
+    let task = Transfer {
+        id: id.clone(),
+        direction,
+        name,
+        src,
+        dst,
+    };
+    let (panel, t) = (p.clone(), task.clone());
+    tokio::spawn(async move {
+        panel.sink.send(SftpEvent::Started {
+            id: id.clone(),
+            total: 0,
+        });
+        let what = if direction == Direction::Compress {
+            "压缩"
+        } else {
+            "解压"
+        };
+        let start = Instant::now();
+        let sudo = panel.sudo.then_some(panel.sudo_password.as_deref());
+        let ev = match panel.client.ssh.run_archive(&job, sudo, &cancel).await {
+            Ok(()) => {
+                let ms = start.elapsed().as_millis() as u64;
+                info!(conn = %panel.conn_name, src = %t.src, dst = %t.dst, ms, "{what}完成");
+                SftpEvent::Done { id: id.clone() }
+            }
+            Err(ArchiveError::Ssh(SshError::Cancelled)) => {
+                info!(conn = %panel.conn_name, src = %t.src, "{what}已取消");
+                SftpEvent::Cancelled { id: id.clone() }
+            }
+            Err(e) => {
+                let error = on_path(&t.src, archive_failed(direction, &t.dst, e));
+                warn!(conn = %panel.conn_name, src = %t.src, err = %error.text(), "{what}失败");
+                SftpEvent::Failed {
+                    id: id.clone(),
+                    error,
+                }
+            }
+        };
+        panel.tasks.lock().unwrap().remove(&id);
+        panel.sink.send(ev);
+    });
+    task
+}
+
+fn archive_failed(direction: Direction, dst: &str, e: ArchiveError) -> Msg {
+    match e {
+        ArchiveError::Exists => archive_exists(remote_name(dst)),
+        ArchiveError::Failed(cause) => {
+            let m = if direction == Direction::Compress {
+                msg!("err.archive.compressFailed", "压缩失败")
+            } else {
+                msg!("err.archive.extractFailed", "解压失败")
+            };
+            if cause.is_empty() { m } else { m.with_cause(cause) }
+        }
+        ArchiveError::Ssh(e) => e.msg(),
+    }
+}
+
+fn archive_exists(name: &str) -> Msg {
+    msg!("err.archive.exists", "已有同名的 {name}", name)
+}
+
+fn archive_unsupported() -> ApiError {
+    error::SFTP_FAILED.msg(msg!(
+        "err.archive.unsupported",
+        "服务器上缺少这种格式需要的命令"
+    ))
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+}
+
+/// 去掉绝对路径里的 .、.. 和多余的 /；不是绝对路径时为 None。
+fn normalize_remote(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for s in path.split('/') {
+        match s {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// 规范化后的绝对路径所在的目录。
+fn parent_remote(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => &path[..i],
+    }
+}
+
+/// path 就是 dir 或在 dir 里面；两者都是规范化后的绝对路径。
+fn is_within(path: &str, dir: &str) -> bool {
+    dir == "/" || path == dir || path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
+}
+
 /// 用 sudo 打开 SFTP：先试免密 sudo，需要密码时用 password；没有提供时再试登录密码（Ubuntu 等系统上 sudo 密码通常就是登录密码）。
-async fn open_sudo(ssh: &SshClient, p: &SshParams, password: Option<&str>) -> ApiResult<SftpSession> {
+/// 同时返回用上的密码，免密 sudo 时为 None。
+async fn open_sudo(
+    ssh: &SshClient,
+    p: &SshParams,
+    password: Option<&str>,
+) -> ApiResult<(SftpSession, Option<String>)> {
     let fail = |e: SudoError| match e {
         SudoError::PasswordRequired => error::SFTP_SUDO_PASSWORD_REQUIRED.err(),
         SudoError::WrongPassword => error::SFTP_SUDO_WRONG_PASSWORD.err(),
@@ -712,15 +953,19 @@ async fn open_sudo(ssh: &SshClient, p: &SshParams, password: Option<&str>) -> Ap
     };
     match ssh.open_sftp_sudo(None).await {
         Err(SudoError::PasswordRequired) => {}
-        r => return r.map_err(fail),
+        r => return r.map(|s| (s, None)).map_err(fail),
     }
     if let Some(pw) = password {
-        return ssh.open_sftp_sudo(Some(pw)).await.map_err(fail);
+        return ssh
+            .open_sftp_sudo(Some(pw))
+            .await
+            .map(|s| (s, Some(pw.to_string())))
+            .map_err(fail);
     }
     if p.auth == AuthType::Password && !p.password.is_empty() {
         match ssh.open_sftp_sudo(Some(&p.password)).await {
             Err(SudoError::WrongPassword) => {}
-            r => return r.map_err(fail),
+            r => return r.map(|s| (s, Some(p.password.clone()))).map_err(fail),
         }
     }
     Err(error::SFTP_SUDO_PASSWORD_REQUIRED.err())
@@ -1142,6 +1387,8 @@ async fn worker(panel: Arc<Panel>, mut rx: mpsc::UnboundedReceiver<Job>, pool: A
             let what = match job.direction {
                 Direction::Upload => "上传",
                 Direction::Download => "下载",
+                Direction::Compress => "压缩",
+                Direction::Extract => "解压",
             };
             match r {
                 Ok(()) => {
@@ -1224,6 +1471,7 @@ async fn run(ctx: &Arc<Ctx>, job: &Job) -> Result<(), Option<Msg>> {
                 });
             try_concurrent(files, FILE_CONCURRENCY, &job.cancel).await
         }
+        Direction::Compress | Direction::Extract => unreachable!("压缩和解压由 spawn_archive 执行"),
     }
 }
 
@@ -1525,6 +1773,20 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(local_name("x:y*?. "), "x_y__");
         }
+    }
+
+    #[test]
+    fn archive_paths() {
+        assert_eq!(normalize_remote("/a//b/./c/../d/").as_deref(), Some("/a/b/d"));
+        assert_eq!(normalize_remote("/..").as_deref(), Some("/"));
+        assert_eq!(normalize_remote("a/b"), None, "只接受绝对路径");
+        assert_eq!(parent_remote("/a/b"), "/a");
+        assert_eq!(parent_remote("/a"), "/");
+        assert!(is_within("/srv/app", "/srv/app"));
+        assert!(is_within("/srv/app/backup", "/srv/app"));
+        assert!(!is_within("/srv/app2", "/srv/app"), "前缀相同但不在里面");
+        assert!(is_within("/tmp", "/"));
+        assert!(valid_name("app") && !valid_name("a/b") && !valid_name("..") && !valid_name(""));
     }
 
     #[test]

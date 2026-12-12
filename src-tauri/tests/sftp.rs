@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rain_term::core::rdp::cert::CertStore;
+use rain_term::core::ssh::archive::Format;
 use rain_term::core::ssh::known_hosts::HostKeyStore;
 use rain_term::core::ssh::shell::PtySize;
 use rain_term::error;
@@ -465,6 +466,43 @@ async fn auto_sizes_unsupported_without_du() {
 }
 
 #[tokio::test]
+async fn archive_unavailable_without_exec() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    std::fs::create_dir_all(srv.remote_file(&format!("{HOME}/sub"))).unwrap();
+    std::fs::write(srv.remote_file(&format!("{HOME}/a.tar.gz")), b"x").unwrap();
+    let p = f.open(&id).await;
+    let tools = f.sftp.archive_tools(&p.id).await.unwrap();
+    assert!(tools.compress.is_empty() && tools.extract.is_empty(), "测试服务器不能执行命令");
+
+    let e = f
+        .sftp
+        .compress(&p.id, &[format!("{HOME}/sub")], HOME, "sub", Format::TarGz)
+        .await
+        .unwrap_err();
+    assert_eq!(e.msg.i18n, "err.archive.unsupported");
+    let e = f
+        .sftp
+        .compress(&p.id, &[format!("{HOME}/sub")], "relative", "sub", Format::TarGz)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, error::PARAM_INVALID.0, "保存位置要是绝对路径");
+    let e = f
+        .sftp
+        .extract(&p.id, &format!("{HOME}/a.tar.gz"), HOME)
+        .await
+        .unwrap_err();
+    assert_eq!(e.msg.i18n, "err.archive.unsupported");
+    let e = f
+        .sftp
+        .extract(&p.id, &format!("{HOME}/sub"), HOME)
+        .await
+        .unwrap_err();
+    assert_eq!(e.msg.i18n, "err.sftp.onPath", "不是压缩包");
+}
+
+#[tokio::test]
 async fn start_dir_follows_init_dir() {
     let srv = TestServer::start().await;
     let f = fixture(&srv);
@@ -893,6 +931,7 @@ async fn transfer_1gb() {
                     )
                     .unwrap(),
             ),
+            Direction::Compress | Direction::Extract => unreachable!(),
         };
         let run = p.finish(&t.id).await;
         assert_eq!(run.end, SftpEvent::Done { id: t.id.clone() });

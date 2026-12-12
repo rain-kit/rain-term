@@ -3,6 +3,7 @@ use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::app::AppState;
+use crate::core::ssh::archive::{Format, Tools};
 use crate::error::ApiResult;
 use crate::i18n::pick;
 use crate::service::sftp::{
@@ -119,6 +120,31 @@ pub async fn sftp_download(
     local_dir: String,
 ) -> ApiResult<Vec<Transfer>> {
     s.sftp.download(&id, &remote_paths, &local_dir)
+}
+
+/// 服务器上能用哪些格式压缩和解压。
+#[tauri::command]
+pub async fn sftp_archive_tools(s: S<'_>, id: String) -> ApiResult<Tools> {
+    s.sftp.archive_tools(&id).await
+}
+
+/// 在服务器上把同一目录下的 paths 压缩成 dest 目录下的 name（自动加上扩展名），结果推到打开面板时的 on_event。
+#[tauri::command]
+pub async fn sftp_compress(
+    s: S<'_>,
+    id: String,
+    paths: Vec<String>,
+    dest: String,
+    name: String,
+    format: Format,
+) -> ApiResult<Transfer> {
+    s.sftp.compress(&id, &paths, &dest, &name, format).await
+}
+
+/// 在服务器上把压缩包解压到 dest，结果推到打开面板时的 on_event。
+#[tauri::command]
+pub async fn sftp_extract(s: S<'_>, id: String, path: String, dest: String) -> ApiResult<Transfer> {
+    s.sftp.extract(&id, &path, &dest).await
 }
 
 #[tauri::command]

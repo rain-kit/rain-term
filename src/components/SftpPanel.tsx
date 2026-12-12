@@ -2,6 +2,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
+  Archive,
   ArrowUp,
   Calculator,
   ChevronDown,
@@ -16,6 +17,7 @@ import {
   FolderSymlink,
   House,
   LoaderCircle,
+  PackageOpen,
   Pencil,
   RotateCw,
   ScrollText,
@@ -27,6 +29,7 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { directFix, ErrorCode, errorCode, errorMessage, sftpApi, type DirectFix } from "../lib/api";
+import { detectArchive, isWithin } from "../lib/archive";
 import { formatBytes, formatTime } from "../lib/format";
 import { isDockerfile } from "../lib/dockerfile";
 import { useI18n } from "../lib/i18n";
@@ -35,6 +38,7 @@ import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { AutoSizeEnd, DirSize, FileEntry, I18nMsg, SftpEvent, SftpOpenOptions, Transfer } from "../lib/types";
 import DockerBuild from "./DockerBuild";
+import { CompressDialog, ExtractDialog } from "./SftpArchive";
 import SftpPreview, { previewable } from "./SftpPreview";
 import type { TabStatus } from "./TabBar";
 import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, Input, PasswordInput, type MenuItem } from "./ui";
@@ -199,6 +203,8 @@ function SftpPanel({
   /** 正在预览的文件；edit 是打开时“编辑文本文件”开关的状态，之后改开关不影响已经打开的窗口。 */
   const [previewing, setPreviewing] = useState<{ entry: FileEntry; edit: boolean } | null>(null);
   const [building, setBuilding] = useState<FileEntry | null>(null);
+  const [compressing, setCompressing] = useState<FileEntry[] | null>(null);
+  const [extracting, setExtracting] = useState<FileEntry | null>(null);
   const [overwriting, setOverwriting] = useState<{ paths: string[]; dir: string; names: string[] } | null>(null);
   const [dropping, setDropping] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -358,8 +364,8 @@ function SftpPanel({
     }
     const now = Date.now();
     setTasks((list) => list.map((x) => (x.id === e.id ? apply(x, e, now, tm) : x)));
-    // 上传结束后刷新目标目录；失败、取消时没传完的文件已被删除，也要刷新。
-    if (e.type !== "started" && e.type !== "progress" && tr.direction === "upload" && parentOf(tr.dst) === cwdRef.current) scheduleRefresh();
+    // 上传、压缩、解压结束后刷新目标所在的目录；失败、取消时没写完的文件已被删除，也要刷新。
+    if (e.type !== "started" && e.type !== "progress" && tr.direction !== "download" && isWithin(tr.dst, cwdRef.current)) scheduleRefresh();
   };
 
   const addTasks = (list: Transfer[]) => {
@@ -650,6 +656,10 @@ function SftpPanel({
     ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && isDockerfile(list[0].name)
       ? [{ label: t("sftp.dockerBuild"), icon: <Container size={14} />, onClick: () => setBuilding(list[0]) }]
       : []),
+    ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && detectArchive(list[0].name)
+      ? [{ label: t("sftp.extract"), icon: <PackageOpen size={14} />, onClick: () => setExtracting(list[0]) }]
+      : []),
+    { label: t("sftp.compress"), icon: <Archive size={14} />, onClick: () => setCompressing(list) },
     { label: t("sftp.download"), icon: <Download size={14} />, onClick: () => download(list) },
     {
       label: t("sftp.rename"),
@@ -657,7 +667,10 @@ function SftpPanel({
       disabled: list.length !== 1,
       onClick: () => setNaming({ entry: list[0], value: list[0].name }),
     },
-    ...(list.some(isDir) ? [{ label: t("sftp.calcSize"), icon: <Calculator size={14} />, onClick: () => calcSizes(list) }] : []),
+    // 自动统计会给出子目录大小，这时只对还没有大小的目录（如指向目录的符号链接）提供手动计算。
+    ...(list.some(isDir) && (!autoSize || duOk === false || list.some((e) => isDir(e) && !sizes.has(e.path)))
+      ? [{ label: t("sftp.calcSize"), icon: <Calculator size={14} />, onClick: () => calcSizes(list) }]
+      : []),
     { label: t("sftp.copyPath"), icon: <Copy size={14} />, onClick: () => copyPath(list) },
     { label: t("common.delete"), icon: <Trash2 size={14} />, danger: true, divider: true, onClick: () => setDeleting(list) },
   ];
@@ -901,6 +914,31 @@ function SftpPanel({
         }}
       />
 
+      <CompressDialog
+        entries={compressing}
+        cwd={cwd}
+        existing={new Set(entries.map((e) => e.name))}
+        tools={() => sftpApi.archiveTools(panel.current ?? "")}
+        onSubmit={async (dest, file, format) => addTasks([await sftpApi.compress(panel.current ?? "", compressing!.map((e) => e.path), dest, file, format)])}
+        onClose={() => {
+          setCompressing(null);
+          listEl.current?.focus();
+        }}
+      />
+
+      <ExtractDialog
+        entry={extracting}
+        cwd={cwd}
+        name={name}
+        production={!!conn?.production}
+        tools={() => sftpApi.archiveTools(panel.current ?? "")}
+        onSubmit={async (dest) => addTasks([await sftpApi.extract(panel.current ?? "", extracting!.path, dest)])}
+        onClose={() => {
+          setExtracting(null);
+          listEl.current?.focus();
+        }}
+      />
+
       <DockerBuild
         entry={building}
         name={name}
@@ -1066,20 +1104,26 @@ function TransferQueue({
   );
 }
 
+const TASK_ICON = { upload: Upload, download: Download, compress: Archive, extract: PackageOpen };
+
 function TaskRow({ task: x, onCancel }: { task: Task; onCancel: () => void }) {
   const { t } = useI18n();
   const pct = x.total > 0 ? Math.min(100, (x.done / x.total) * 100) : x.state === "done" ? 100 : 0;
-  const Icon = x.direction === "upload" ? Upload : Download;
+  /** 压缩和解压在服务器上执行，没有字节进度。 */
+  const onServer = x.direction === "compress" || x.direction === "extract";
+  const Icon = TASK_ICON[x.direction];
   let info: string;
   switch (x.state) {
     case "queued":
       info = t("sftp.state.queued");
       break;
     case "running":
-      info = `${pct.toFixed(0)}% · ${formatBytes(x.done)} / ${formatBytes(x.total)}${x.speed !== undefined ? ` · ${formatBytes(Math.round(x.speed))}/s` : ""}`;
+      info = onServer
+        ? t(x.direction === "compress" ? "sftp.state.compressing" : "sftp.state.extracting")
+        : `${pct.toFixed(0)}% · ${formatBytes(x.done)} / ${formatBytes(x.total)}${x.speed !== undefined ? ` · ${formatBytes(Math.round(x.speed))}/s` : ""}`;
       break;
     case "done":
-      info = `${t("sftp.state.done")} · ${formatBytes(x.total)}`;
+      info = onServer ? t("sftp.state.done") : `${t("sftp.state.done")} · ${formatBytes(x.total)}`;
       break;
     case "failed":
       info = x.error ?? t("sftp.state.failed");
@@ -1105,7 +1149,11 @@ function TaskRow({ task: x, onCancel }: { task: Task; onCancel: () => void }) {
         </div>
         {(x.state === "running" || x.state === "queued") && (
           <div className="mt-1 h-1 overflow-hidden rounded-full bg-subtle">
-            <div className="h-full rounded-full bg-accent transition-[width] duration-100" style={{ width: `${pct}%` }} />
+            {onServer ? (
+              <div className="h-full w-full animate-pulse rounded-full bg-accent/70" />
+            ) : (
+              <div className="h-full rounded-full bg-accent transition-[width] duration-100" style={{ width: `${pct}%` }} />
+            )}
           </div>
         )}
       </div>
