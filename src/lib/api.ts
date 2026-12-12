@@ -17,6 +17,8 @@ import type {
   FilePreview,
   FileSaved,
   FontFamily,
+  ComposeInput,
+  ComposePlan,
   HostKeyPrompt,
   I18nMsg,
   ImageInfo,
@@ -287,6 +289,14 @@ export const dockerApi = {
     const ch = new Channel<RecreateEvent>();
     ch.onmessage = onEvent;
     return invoke<string>("docker_recreate_run", { connId, sudo, input, onEvent: ch });
+  },
+  /** 读取 compose 项目的配置文件，找到各服务的 image 那一行；container 是项目的任意一个容器。 */
+  composePlan: (connId: string, container: string, sudo: boolean) => invoke<ComposePlan>("docker_compose_plan", { connId, container, sudo }),
+  /** 在后台修改 compose 配置文件里各服务的镜像并重建这些服务，返回任务 ID；步骤、进度和结果推到 onEvent。 */
+  composeRun: (connId: string, sudo: boolean, input: ComposeInput, onEvent: (e: RecreateEvent) => void) => {
+    const ch = new Channel<RecreateEvent>();
+    ch.onmessage = onEvent;
+    return invoke<string>("docker_compose_run", { connId, sudo, input, onEvent: ch });
   },
   /** 只在拉取新镜像时有效，返回是否已取消。 */
   recreateCancel: (id: string) => invoke<boolean>("docker_recreate_cancel", { id }),

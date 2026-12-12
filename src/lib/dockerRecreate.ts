@@ -1,7 +1,17 @@
 import { useSyncExternalStore } from "react";
 import { dockerApi } from "./api";
 import { shellQuote } from "./dockerfile";
-import type { RecreateEvent, RecreateInput, RecreateNetwork, RecreatePlan, RecreateState, RecreateStep } from "./types";
+import type {
+  ComposeInput,
+  ComposePlan,
+  ContainerInfo,
+  RecreateEvent,
+  RecreateInput,
+  RecreateNetwork,
+  RecreatePlan,
+  RecreateState,
+  RecreateStep,
+} from "./types";
 
 // ---------- 编辑项的拆词和检查，规则和后端 core/docker_run.rs 一致 ----------
 
@@ -141,8 +151,12 @@ export interface RecreateTask {
   tabKey: string;
   /** 后端的任务 ID，开始执行后才有。 */
   id?: string;
-  /** 原容器的 ID。 */
+  /** 原容器的 ID；更换 compose 服务的镜像时是 composeKey。 */
   container: string;
+  /** 更换的是 compose 项目里服务的镜像：改配置文件后用 docker compose up 重建。 */
+  compose?: boolean;
+  /** compose 项目里要换的各服务；from 和 to 只在只换一个时有值。 */
+  changes?: { service: string; from: string; to: string }[];
   name: string;
   from: string;
   to: string;
@@ -172,6 +186,29 @@ export function plannedSteps(state: RecreateState, networks: number): RecreateSt
   ];
 }
 
+/** 更换 compose 服务的镜像：要换的服务都没在运行时只重建，不启动也不检查。 */
+export function plannedComposeSteps(anyRunning: boolean): RecreateStep[] {
+  return ["pull", "edit", "up", ...(anyRunning ? (["check"] as const) : []), "cleanup"];
+}
+
+/** compose 项目的任务按项目区分：更换时容器会重建，ID 会变。 */
+export const composeKey = (project: string) => `compose:${project}`;
+
+/** 弹窗要更换的对象：普通容器，或 compose 项目（compose.container 是项目的任意一个容器，用来读取配置）。 */
+export interface RecreateTarget {
+  tabKey: string;
+  /** 任务的 key：容器 ID 或 composeKey。 */
+  id: string;
+  name: string;
+  compose?: { container: string };
+}
+
+/** compose 为 true 时（Compose 页的项目）更换整个 compose 项目里服务的镜像。 */
+export function recreateTarget(tabKey: string, c: ContainerInfo, compose = false): RecreateTarget {
+  if (compose && c.compose) return { tabKey, id: composeKey(c.compose), name: c.compose, compose: { container: c.id } };
+  return { tabKey, id: c.id, name: c.name };
+}
+
 export const currentStep = (t: RecreateTask) => t.steps.find((s) => s.status === "run")?.step;
 
 export function apply(t: RecreateTask, ev: RecreateEvent): RecreateTask {
@@ -188,7 +225,8 @@ export function apply(t: RecreateTask, ev: RecreateEvent): RecreateTask {
     case "progress":
       return { ...t, progress: { done: ev.done, total: ev.total } };
     case "upToDate":
-      return { ...t, upToDate: true };
+      // 拉取多个镜像时一个已是最新不代表全部拉完。
+      return (t.changes?.length ?? 1) > 1 ? t : { ...t, upToDate: true };
     case "done":
       return { ...t, end: ev, steps: mark((s) => (s.status === "run" || s.status === "wait" ? "done" : s.status)) };
     case "failed": {
@@ -278,7 +316,7 @@ function update(tabKey: string, container: string, fn: (t: RecreateTask) => Recr
  * 开始更换：后端接受后才放进任务列表，拒绝（参数不对、容器被改过等）时抛出错误，弹窗留在确认阶段。
  * 后端返回之前就推来的事件先攒着。onEnd 在结束时调用一次，用来弹出通知。
  */
-export async function startRecreate(o: {
+export function startRecreate(o: {
   tabKey: string;
   connId: string;
   sudo: boolean;
@@ -286,9 +324,9 @@ export async function startRecreate(o: {
   input: RecreateInput;
   onEnd: (t: RecreateTask) => void;
 }) {
-  const { tabKey, plan, input } = o;
+  const { plan, input } = o;
   const task: RecreateTask = {
-    tabKey,
+    tabKey: o.tabKey,
     container: plan.id,
     name: plan.name,
     from: plan.image,
@@ -297,6 +335,39 @@ export async function startRecreate(o: {
     steps: plannedSteps(plan.state, input.networks.length).map((step) => ({ step, status: "wait" })),
     upToDate: false,
   };
+  return begin(task, (onEvent) => dockerApi.recreateRun(o.connId, o.sudo, input, onEvent), o.onEnd);
+}
+
+/** 更换 compose 项目里服务的镜像，用法同 startRecreate。 */
+export function startComposeRecreate(o: {
+  target: RecreateTarget;
+  connId: string;
+  sudo: boolean;
+  plan: ComposePlan;
+  input: ComposeInput;
+  onEnd: (t: RecreateTask) => void;
+}) {
+  const { plan, input } = o;
+  const changes = input.changes.map((c) => ({ service: c.service, from: c.from, to: c.image }));
+  const anyRunning = input.changes.some((c) => plan.services.find((s) => s.service === c.service)?.state !== "stopped");
+  const one = changes.length === 1 ? changes[0] : undefined;
+  const task: RecreateTask = {
+    tabKey: o.target.tabKey,
+    container: o.target.id,
+    compose: true,
+    changes,
+    name: o.target.name,
+    from: one?.from ?? "",
+    to: one?.to ?? "",
+    state: anyRunning ? "running" : "stopped",
+    steps: plannedComposeSteps(anyRunning).map((step) => ({ step, status: "wait" })),
+    upToDate: false,
+  };
+  return begin(task, (onEvent) => dockerApi.composeRun(o.connId, o.sudo, input, onEvent), o.onEnd);
+}
+
+async function begin(task: RecreateTask, run: (onEvent: (ev: RecreateEvent) => void) => Promise<string>, onEnd: (t: RecreateTask) => void) {
+  const { tabKey, container } = task;
   let pending: RecreateEvent[] | null = [];
   let last = task;
   const onEvent = (ev: RecreateEvent) => {
@@ -304,14 +375,14 @@ export async function startRecreate(o: {
       pending.push(ev);
       return;
     }
-    last = update(tabKey, plan.id, (t) => apply(t, ev)) ?? apply(last, ev);
-    if (last.end) o.onEnd(last);
+    last = update(tabKey, container, (t) => apply(t, ev)) ?? apply(last, ev);
+    if (last.end) onEnd(last);
   };
-  const id = await dockerApi.recreateRun(o.connId, o.sudo, input, onEvent);
+  const id = await run(onEvent);
   last = pending.reduce(apply, { ...task, id });
   pending = null;
-  setTasks([...tasks.filter((t) => !same(t, tabKey, plan.id)), last]);
-  if (last.end) o.onEnd(last);
+  setTasks([...tasks.filter((t) => !same(t, tabKey, container)), last]);
+  if (last.end) onEnd(last);
 }
 
 /** 只在拉取新镜像时可以取消。 */

@@ -2,6 +2,7 @@ import { Boxes, ChevronRight, Container, Layers, ListChecks, ListFilter, LoaderC
 import { useState, type ReactNode } from "react";
 import { dockerApi, errorMessage } from "../lib/api";
 import { formatBytes, formatDockerTime, formatPercent } from "../lib/format";
+import type { RecreateTask } from "../lib/dockerRecreate";
 import { useI18n } from "../lib/i18n";
 import type { ContainerInfo, DockerInfo } from "../lib/types";
 import { DOT, loadFlag, Note, recreateBlocked, recreateMenu, RUNNING_KEY, runningFirst, saveFlag, usePolling, useTabRecreates } from "./DockerPanel";
@@ -152,9 +153,7 @@ function ContainersPage({
               </thead>
               <tbody>
                 {shown.map((c) => {
-                  const task = taskOf(c.id);
-                  const busy = !!task && !task.end;
-                  const blocked = recreateBlocked(c, task);
+                  const task = taskOf(c);
                   return (
                     <tr
                       key={c.id}
@@ -179,34 +178,13 @@ function ContainersPage({
                       <td className={cx(td, "truncate")} title={c.image}>
                         {c.image}
                       </td>
-                      <td className={cx(td, "truncate text-muted")} title={c.status}>
-                        {busy ? (
-                          <span className="flex items-center gap-1 text-accent">
-                            <LoaderCircle size={11} className="shrink-0 animate-spin" />
-                            {t("docker.recreating")}
-                          </span>
-                        ) : (
-                          c.status
-                        )}
-                      </td>
+                      <StatusCell c={c} busy={!!task && !task.end} />
                       <CpuCell c={c} />
                       <MemCell c={c} />
                       <td className={cx(td, "truncate text-muted")} title={c.ports}>
                         {c.ports || "—"}
                       </td>
-                      <td className={cx(td, "text-right whitespace-nowrap")}>
-                        {task && (
-                          <IconButton label={t("docker.recreateView")} size="xs" onClick={() => onRecreate(c, true)}>
-                            <ListChecks size={14} />
-                          </IconButton>
-                        )}
-                        {/* 禁用的按钮不显示提示，原因放在外层。 */}
-                        <span title={blocked} className="inline-flex">
-                          <IconButton label={t("docker.recreate")} size="xs" disabled={!!blocked} onClick={() => onRecreate(c, false)}>
-                            <Replace size={14} />
-                          </IconButton>
-                        </span>
-                      </td>
+                      <ActionsCell c={c} task={task} onRecreate={onRecreate} />
                     </tr>
                   );
                 })}
@@ -327,9 +305,67 @@ const expandedProjects = new Map<string, Set<string>>();
 /** 配置文件在工作目录下时只显示文件名。 */
 const relative = (file: string, dir?: string) => (dir && file.startsWith(`${dir}/`) ? file.slice(dir.length + 1) : file);
 
-function ComposePage({ connId, docker }: { connId: string; docker: DockerInfo }) {
+/** 服务的状态，正在更换镜像时显示更换中。 */
+function StatusCell({ c, busy }: { c: ContainerInfo; busy: boolean }) {
+  const { t } = useI18n();
+  return (
+    <td className={cx(td, "truncate text-muted")} title={c.status}>
+      {busy ? (
+        <span className="flex items-center gap-1 text-accent">
+          <LoaderCircle size={11} className="shrink-0 animate-spin" />
+          {t("docker.recreating")}
+        </span>
+      ) : (
+        c.status
+      )}
+    </td>
+  );
+}
+
+/** 查看更换进度、更换镜像两个按钮；blocked 是不能更换的原因。 */
+function RecreateButtons({ task, blocked, onRecreate }: { task?: RecreateTask; blocked?: string; onRecreate: (view: boolean) => void }) {
+  const { t } = useI18n();
+  return (
+    <>
+      {task && (
+        <IconButton label={t("docker.recreateView")} size="xs" onClick={() => onRecreate(true)}>
+          <ListChecks size={14} />
+        </IconButton>
+      )}
+      {/* 禁用的按钮不显示提示，原因放在外层。 */}
+      <span title={blocked} className="inline-flex">
+        <IconButton label={t("docker.recreate")} size="xs" disabled={!!blocked} onClick={() => onRecreate(false)}>
+          <Replace size={14} />
+        </IconButton>
+      </span>
+    </>
+  );
+}
+
+/** 行尾的按钮：查看更换进度、更换镜像。 */
+function ActionsCell({ c, task, onRecreate }: { c: ContainerInfo; task?: RecreateTask; onRecreate: (c: ContainerInfo, view: boolean) => void }) {
+  return (
+    <td className={cx(td, "text-right whitespace-nowrap")}>
+      <RecreateButtons task={task} blocked={recreateBlocked(c, task)} onRecreate={(view) => onRecreate(c, view)} />
+    </td>
+  );
+}
+
+function ComposePage({
+  tabKey,
+  connId,
+  docker,
+  onRecreate,
+}: {
+  tabKey: string;
+  connId: string;
+  docker: DockerInfo;
+  onRecreate: (c: ContainerInfo, view: boolean, compose: boolean) => void;
+}) {
   const { t } = useI18n();
   const [q, setQ] = useState("");
+  const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
+  const { taskOf, reload } = useTabRecreates(tabKey);
   const [expanded, setExpanded] = useState(() => new Set(expandedProjects.get(connId)));
   const toggle = (name: string) => {
     const next = new Set(expanded);
@@ -337,7 +373,7 @@ function ComposePage({ connId, docker }: { connId: string; docker: DockerInfo })
     expandedProjects.set(connId, next);
     setExpanded(next);
   };
-  const { data: list, error } = usePolling(() => dockerApi.list(connId, docker.sudo, true), [connId, docker.sudo]);
+  const { data: list, error } = usePolling(() => dockerApi.list(connId, docker.sudo, true), [connId, docker.sudo, reload]);
 
   const projects = projectsOf(list ?? []);
   const kw = q.trim().toLowerCase();
@@ -386,70 +422,97 @@ function ComposePage({ connId, docker }: { connId: string; docker: DockerInfo })
                 const files = p.files.map((f) => relative(f, p.dir)).join(", ");
                 // 搜索时展开，直接看到匹配的服务。
                 const open = !!kw || expanded.has(p.name);
+                // 整个项目一起更换，用项目里任意一个容器读取配置。
+                const first = all.containers[0];
+                const task = taskOf(first, true);
+                const busy = !!task && !task.end;
+                const blocked = busy ? t("docker.recreating") : undefined;
+                const recreate = (view: boolean) => onRecreate(first, view, true);
+                const changing = new Set(busy ? task.changes?.map((c) => c.service) : []);
+                const items: MenuItem[] = [
+                  { label: t("docker.recreate"), icon: <Replace size={14} />, disabled: busy, title: blocked, onClick: () => recreate(false) },
+                  ...(task ? [{ label: t("docker.recreateView"), icon: <ListChecks size={14} />, onClick: () => recreate(true) }] : []),
+                ];
                 return (
                   <tbody key={p.name}>
-                    <tr className="border-b border-line bg-subtle/50 hover:bg-subtle">
+                    <tr
+                      className="border-b border-line bg-subtle/50 hover:bg-subtle"
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setMenu({ at: { x: e.clientX, y: e.clientY }, items });
+                      }}
+                    >
                       <td colSpan={7} className="p-0">
-                        <button
-                          type="button"
-                          aria-expanded={open}
-                          title={t(open ? "dockerManager.collapse" : "dockerManager.expand")}
-                          onClick={() => toggle(p.name)}
-                          className="flex w-full items-start gap-1.5 px-3 py-2 text-left"
-                        >
-                          <ChevronRight size={14} className={cx("mt-0.5 shrink-0 text-muted transition-transform", open && "rotate-90")} />
-                          <span className="flex min-w-0 flex-1 flex-col">
-                            <span className="flex items-center gap-2">
-                              <span className={cx("size-2 shrink-0 rounded-full", dot)} />
-                              <span className="min-w-0 truncate text-[13px] font-semibold">{p.name}</span>
-                              <Tag>{t("dockerManager.composeRunning", { running: u.running, total: all.containers.length })}</Tag>
-                              <span className="min-w-0 flex-1" />
-                              <span className="shrink-0 text-muted tabular-nums">
-                                CPU {u.cpu} · {t("dockerManager.memory")} {u.mem}
+                        <div className="flex items-center pr-2">
+                          <button
+                            type="button"
+                            aria-expanded={open}
+                            title={t(open ? "dockerManager.collapse" : "dockerManager.expand")}
+                            onClick={() => toggle(p.name)}
+                            className="flex min-w-0 flex-1 items-start gap-1.5 px-3 py-2 text-left"
+                          >
+                            <ChevronRight size={14} className={cx("mt-0.5 shrink-0 text-muted transition-transform", open && "rotate-90")} />
+                            <span className="flex min-w-0 flex-1 flex-col">
+                              <span className="flex items-center gap-2">
+                                <span className={cx("size-2 shrink-0 rounded-full", dot)} />
+                                <span className="min-w-0 truncate text-[13px] font-semibold">{p.name}</span>
+                                <Tag>{t("dockerManager.composeRunning", { running: u.running, total: all.containers.length })}</Tag>
+                                {busy && (
+                                  <span className="flex shrink-0 items-center gap-1 text-accent">
+                                    <LoaderCircle size={11} className="animate-spin" />
+                                    {t("docker.recreating")}
+                                  </span>
+                                )}
+                                <span className="min-w-0 flex-1" />
+                                <span className="shrink-0 text-muted tabular-nums">
+                                  CPU {u.cpu} · {t("dockerManager.memory")} {u.mem}
+                                </span>
                               </span>
+                              {(p.dir || files) && (
+                                <span className="mt-0.5 flex min-w-0 gap-3 pl-4 font-mono text-[11px] text-muted">
+                                  {p.dir && (
+                                    <span className="min-w-0 truncate" title={p.dir}>
+                                      {p.dir}
+                                    </span>
+                                  )}
+                                  {files && (
+                                    <span className="max-w-1/2 shrink-0 truncate" title={p.files.join("\n")}>
+                                      {files}
+                                    </span>
+                                  )}
+                                </span>
+                              )}
                             </span>
-                            {(p.dir || files) && (
-                              <span className="mt-0.5 flex min-w-0 gap-3 pl-4 font-mono text-[11px] text-muted">
-                                {p.dir && (
-                                  <span className="min-w-0 truncate" title={p.dir}>
-                                    {p.dir}
-                                  </span>
-                                )}
-                                {files && (
-                                  <span className="max-w-1/2 shrink-0 truncate" title={p.files.join("\n")}>
-                                    {files}
-                                  </span>
-                                )}
-                              </span>
-                            )}
+                          </button>
+                          <span className="flex shrink-0 items-center">
+                            <RecreateButtons task={task} blocked={blocked} onRecreate={recreate} />
                           </span>
-                        </button>
+                        </div>
                       </td>
                     </tr>
-                    {open && p.containers.map((c) => (
-                      <tr key={c.id} className="border-b border-line/60 hover:bg-subtle/60">
-                        <td className={cx(td, "truncate font-medium")} title={c.composeService}>
-                          <span className="flex items-center gap-2 pl-4">
-                            <span className={cx("size-2 shrink-0 rounded-full", DOT[c.state] ?? "bg-zinc-400")} />
-                            <span className="truncate">{c.composeService ?? "—"}</span>
-                          </span>
-                        </td>
-                        <td className={cx(td, "truncate")} title={`${c.name}\nID: ${shortId(c.id)}`}>
-                          {c.name}
-                        </td>
-                        <td className={cx(td, "truncate text-muted")} title={c.status}>
-                          {c.status}
-                        </td>
-                        <td className={cx(td, "truncate")} title={c.image}>
-                          {c.image}
-                        </td>
-                        <CpuCell c={c} />
-                        <MemCell c={c} />
-                        <td className={cx(td, "truncate text-muted")} title={c.ports}>
-                          {c.ports || "—"}
-                        </td>
-                      </tr>
-                    ))}
+                    {open &&
+                      p.containers.map((c) => (
+                        <tr key={c.id} className="border-b border-line/60 hover:bg-subtle/60">
+                          <td className={cx(td, "truncate font-medium")} title={c.composeService}>
+                            <span className="flex items-center gap-2 pl-4">
+                              <span className={cx("size-2 shrink-0 rounded-full", DOT[c.state] ?? "bg-zinc-400")} />
+                              <span className="truncate">{c.composeService ?? "—"}</span>
+                            </span>
+                          </td>
+                          <td className={cx(td, "truncate")} title={`${c.name}\nID: ${shortId(c.id)}`}>
+                            {c.name}
+                          </td>
+                          <StatusCell c={c} busy={!!c.composeService && changing.has(c.composeService)} />
+                          <td className={cx(td, "truncate")} title={c.image}>
+                            {c.image}
+                          </td>
+                          <CpuCell c={c} />
+                          <MemCell c={c} />
+                          <td className={cx(td, "truncate text-muted")} title={c.ports}>
+                            {c.ports || "—"}
+                          </td>
+                        </tr>
+                      ))}
                   </tbody>
                 );
               })}
@@ -463,6 +526,7 @@ function ComposePage({ connId, docker }: { connId: string; docker: DockerInfo })
             </Note>
           ))}
       </div>
+      <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
     </>
   );
 }
@@ -482,7 +546,8 @@ export default function DockerManager({
   connId: string;
   connName: string;
   docker?: DockerInfo;
-  onRecreate: (c: ContainerInfo, view: boolean) => void;
+  /** compose 为 true 时更换 compose 服务的镜像（来自 Compose 页）。 */
+  onRecreate: (c: ContainerInfo, view: boolean, compose?: boolean) => void;
   onClose: () => void;
 }) {
   const { t } = useI18n();
@@ -537,7 +602,7 @@ export default function DockerManager({
           </nav>
           <div className="flex min-w-0 flex-1 flex-col">
             {page === "containers" && <ContainersPage tabKey={tabKey} connId={connId} docker={docker} onRecreate={onRecreate} />}
-            {page === "compose" && <ComposePage connId={connId} docker={docker} />}
+            {page === "compose" && <ComposePage tabKey={tabKey} connId={connId} docker={docker} onRecreate={onRecreate} />}
             {page === "images" && <ImagesPage connId={connId} docker={docker} />}
           </div>
         </div>

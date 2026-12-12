@@ -5,7 +5,8 @@ use crate::app::AppState;
 use crate::core::docker_run::{Input, Plan, RunEvent};
 use crate::error::ApiResult;
 use crate::service::docker::{
-    Container, DockerStatus, Image, ImageTags, LogEvent, LogSink, RecreateSink,
+    ComposeInput, ComposePlan, Container, DockerStatus, Image, ImageTags, LogEvent, LogSink,
+    RecreateSink,
 };
 
 type S<'a> = State<'a, AppState>;
@@ -79,6 +80,32 @@ pub async fn docker_recreate_run(
         let _ = on_event.send(ev);
     });
     s.docker.recreate_run(&conn_id, sudo, input, sink).await
+}
+
+/// 读取 compose 项目的配置文件，找到各服务的 image 那一行；container 是项目的任意一个容器。
+#[tauri::command]
+pub async fn docker_compose_plan(
+    s: S<'_>,
+    conn_id: String,
+    container: String,
+    sudo: bool,
+) -> ApiResult<ComposePlan> {
+    s.docker.compose_plan(&conn_id, &container, sudo).await
+}
+
+/// 在后台修改 compose 配置文件里的镜像并重建服务，返回任务 ID；步骤、进度和结果推到 on_event。
+#[tauri::command]
+pub async fn docker_compose_run(
+    s: S<'_>,
+    conn_id: String,
+    sudo: bool,
+    input: ComposeInput,
+    on_event: Channel<RunEvent>,
+) -> ApiResult<String> {
+    let sink: RecreateSink = Box::new(move |ev| {
+        let _ = on_event.send(ev);
+    });
+    s.docker.compose_run(&conn_id, sudo, input, sink).await
 }
 
 /// 列出镜像的可用版本：服务器上已有的和镜像仓库里的；image 是不带版本号的镜像路径。

@@ -18,11 +18,11 @@ import TabBar, { type TabStatus } from "../components/TabBar";
 import TerminalView from "../components/TerminalView";
 import { Button, Confirm, cx, Empty, IconButton, type MenuItem } from "../components/ui";
 import { dockerApi, events, workspaceApi } from "../lib/api";
-import { findTask, removeTabTasks, removeTask, type RecreateTask } from "../lib/dockerRecreate";
+import { findTask, recreateTarget, removeTabTasks, removeTask, type RecreateTarget, type RecreateTask } from "../lib/dockerRecreate";
 import { defaultTab, isIncognito } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { onOpenConnRequest, useConns, useSettings, useToast } from "../lib/store";
-import type { ConnView, DockerInfo, FileEntry, PanelMode, PanelPosition, TabKind } from "../lib/types";
+import type { ConnView, ContainerInfo, DockerInfo, FileEntry, PanelMode, PanelPosition, TabKind } from "../lib/types";
 import type { MessageKey } from "../locales/zh-CN";
 
 /** 与后端 service/workspace.rs 的 MAX_RECENT 一致。 */
@@ -100,8 +100,8 @@ export default function Terminal({
   const [panel, setPanel] = useState(loadPanel);
   const seq = useRef(0);
   const toast = useToast();
-  /** 更换镜像弹窗对应的标签和容器。 */
-  const [recreate, setRecreate] = useState<{ tabKey: string; id: string; name: string } | null>(null);
+  /** 更换镜像弹窗对应的标签和容器（或 compose 服务）。 */
+  const [recreate, setRecreate] = useState<RecreateTarget | null>(null);
   const recreateRef = useRef(recreate);
   recreateRef.current = recreate;
   /** 打开着容器管理窗口的标签。 */
@@ -302,10 +302,11 @@ export default function Terminal({
     return h;
   };
 
-  /** 打开更换镜像的弹窗；不是查看时丢掉这个容器上次已结束的任务，重新开始确认。 */
-  const openRecreate = (tabKey: string, c: { id: string; name: string }, view: boolean) => {
-    if (!view && findTask(tabKey, c.id)?.end) removeTask(tabKey, c.id);
-    setRecreate({ tabKey, id: c.id, name: c.name });
+  /** 打开更换镜像的弹窗，compose 为 true 时（Compose 页）改配置文件；不是查看时丢掉上次已结束的任务，重新开始确认。 */
+  const openRecreate = (tabKey: string, c: ContainerInfo, view: boolean, compose?: boolean) => {
+    const target = recreateTarget(tabKey, c, compose);
+    if (!view && findTask(tabKey, target.id)?.end) removeTask(tabKey, target.id);
+    setRecreate(target);
   };
 
   /** 更换结束时弹出通知，点击通知切到那个标签重新打开弹窗；弹窗正开着时不用通知。 */
@@ -570,7 +571,7 @@ export default function Terminal({
               connId={manageTab?.connId ?? ""}
               connName={manageTab ? title(manageTab) : ""}
               docker={manageTab?.docker}
-              onRecreate={(c, view) => manageTab && openRecreate(manageTab.key, c, view)}
+              onRecreate={(c, view, compose) => manageTab && openRecreate(manageTab.key, c, view, compose)}
               onClose={() => setManage(null)}
             />
             <DockerRecreate

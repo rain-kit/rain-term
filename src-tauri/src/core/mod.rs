@@ -1,3 +1,4 @@
+pub mod compose;
 pub mod docker_run;
 pub mod forward;
 pub mod proxy;

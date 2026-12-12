@@ -576,7 +576,53 @@ export interface RecreateInput {
   networks: RecreateNetwork[];
 }
 
-export type RecreateStep = "pull" | "stop" | "create" | "network" | "start" | "check" | "cleanup" | "rollback";
+/** edit 和 up 只在更换 compose 服务的镜像时出现。 */
+export type RecreateStep = "pull" | "stop" | "create" | "network" | "start" | "check" | "cleanup" | "rollback" | "edit" | "up";
+
+/** compose 项目里的一个服务，见 src-tauri/src/service/docker.rs。 */
+export interface ComposeService {
+  service: string;
+  /** 写着 image 的配置文件和行号（从 1 开始）；找不到时 file 为空。 */
+  file?: string;
+  line: number;
+  image?: string;
+  /** image 那一行里镜像名前后的内容。 */
+  prefix: string;
+  suffix: string;
+  /** 容器正在用的镜像。 */
+  running: string;
+  containers: { id: string; name: string; state: string }[];
+  /** running：有容器在运行，更换后启动并检查；stopped：只重建不启动。 */
+  state: RecreateState;
+  /** 这个服务不能更换的原因。 */
+  blocked?: I18nMsg;
+}
+
+/** 更换 compose 项目里服务镜像的确认信息。 */
+export interface ComposePlan {
+  project: string;
+  dir: string;
+  files: string[];
+  /** compose 命令的开头，不含 sudo 和 up 的参数。 */
+  command: string[];
+  services: ComposeService[];
+  /** 整个项目都不能更换的原因。 */
+  blocked?: I18nMsg;
+}
+
+/** file 和 from 是打开弹窗时看到的配置文件和镜像，后端重新读取后比对。 */
+export interface ComposeChange {
+  service: string;
+  file: string;
+  from: string;
+  image: string;
+}
+
+export interface ComposeInput {
+  /** 项目的任意一个容器。 */
+  container: string;
+  changes: ComposeChange[];
+}
 
 /** 检查运行状态失败时新容器的状态。 */
 export interface RecreateCheckState {

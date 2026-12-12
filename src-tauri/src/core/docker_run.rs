@@ -960,18 +960,21 @@ pub struct Script<'a> {
 /// 拉取镜像时，后台读标准输入：channel 关闭（取消或连接断开）时结束拉取，旧容器还没有动过。
 /// 拉取完成后输出 ready，等后端回复 go 才往下走，过了这一步就不能取消了。
 /// 之后 docker 的输出都由 shell 接住，连接断开、输出写不出去时继续执行到成功或回滚。
-const PRELUDE: &str = r#"trap '' HUP PIPE
+/// 更换 compose 服务的镜像也用这一段，img 可以是空格分隔的多个镜像（镜像名里没有空格和通配符），逐个拉取。
+pub const PRELUDE: &str = r#"trap '' HUP PIPE
 LC_ALL=C; export LC_ALL
 say() { printf '%s\n' "$*"; }
 errs() { printf '%s\n' "$1" | tail -n 5 | while IFS= read -r l; do [ -n "$l" ] && say "$M err $l"; done; }
 new=
 exec 3<&0
 say "$M step pull"
-$D pull -- "$img" & p=$!
-( while read -r x; do :; done; kill "$p" 2>/dev/null ) <&3 & w=$!
-wait "$p"; rc=$?
-kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
-[ "$rc" -eq 0 ] || { say "$M fail pull"; exit 1; }
+for i in $img; do
+  $D pull -- "$i" & p=$!
+  ( while read -r x; do :; done; kill "$p" 2>/dev/null ) <&3 & w=$!
+  wait "$p"; rc=$?
+  kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+  [ "$rc" -eq 0 ] || { say "$M fail pull"; exit 1; }
+done
 say "$M ready"
 read -r go <&3 && [ "$go" = go ] || exit 1
 exec 3<&- </dev/null
@@ -1087,6 +1090,10 @@ pub enum Step {
     Check,
     Cleanup,
     Rollback,
+    /// compose：备份并修改配置文件。
+    Edit,
+    /// compose：用 docker compose up 重建服务。
+    Up,
 }
 
 impl Step {
@@ -1094,6 +1101,8 @@ impl Step {
         Some(match s {
             "pull" => Step::Pull,
             "stop" => Step::Stop,
+            "edit" => Step::Edit,
+            "up" => Step::Up,
             "create" => Step::Create,
             "network" => Step::Network,
             "start" => Step::Start,

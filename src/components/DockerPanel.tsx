@@ -1,7 +1,7 @@
 import { Gauge, ListFilter, ListChecks, LoaderCircle, Maximize2, Replace } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { dockerApi, errorMessage } from "../lib/api";
-import { useRecreateTasks, type RecreateTask } from "../lib/dockerRecreate";
+import { recreateTarget, useRecreateTasks, type RecreateTask } from "../lib/dockerRecreate";
 import { formatBytes, formatPercent } from "../lib/format";
 import { t as translate, useI18n } from "../lib/i18n";
 import type { ContainerInfo, DockerInfo } from "../lib/types";
@@ -74,10 +74,15 @@ export function useTabRecreates(tabKey: string) {
     lastProgress.current = progress;
     setReload((n) => n + 1);
   }, [progress]);
-  return { taskOf: (id: string) => tasks.find((x) => x.container === id), reload };
+  /** compose 为 true 时（Compose 页的项目）看整个 compose 项目的任务。 */
+  const taskOf = (c: ContainerInfo, compose = false) => {
+    const key = recreateTarget(tabKey, c, compose).id;
+    return tasks.find((x) => x.container === key);
+  };
+  return { taskOf, reload };
 }
 
-/** 不能更换镜像的原因；可以更换时为空。 */
+/** 不能更换镜像的原因；可以更换时为空。compose 管理的容器只能在 Compose 页按项目更换。 */
 export function recreateBlocked(c: ContainerInfo, task?: RecreateTask) {
   if (c.compose) return translate("docker.recreateCompose", { project: c.compose });
   if (c.autoRemove) return translate("docker.recreateAutoRemove");
@@ -212,7 +217,7 @@ export default function DockerPanel({
         )}
         {shown.length ? (
           shown.map((c) => {
-            const task = taskOf(c.id);
+            const task = taskOf(c);
             return (
               <ContainerRow
                 key={c.id}

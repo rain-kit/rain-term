@@ -17,8 +17,10 @@ use tracing::{debug, info};
 use super::conn::ConnService;
 use super::logbuf::{Batch, LogLine};
 use super::pool::{Client, ClientPool};
+use crate::core::compose::{self, Found, Project, Tool};
 use crate::core::docker_run::{
-    self, COMPOSE_LABEL, Daemon, Input, Parser, Plan, Rollback, RunEvent, Script, Signal, Step,
+    self, COMPOSE_LABEL, Daemon, Input, Parser, Plan, Rollback, RunEvent, RunState, Script, Signal,
+    Step,
 };
 use crate::core::registry::{self, Credential, DaemonRegistry, FetchError, ImageName, Query};
 use crate::core::ssh::{Output, SshError};
@@ -157,6 +159,71 @@ pub struct ImageTags {
     /// 查询镜像仓库失败的原因。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Msg>,
+}
+
+/// compose 服务的一个容器。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ServiceContainer {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+}
+
+/// compose 项目里的一个服务。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServicePlan {
+    pub service: String,
+    /// 写着 image 的配置文件、行号（从 1 开始）、镜像，以及镜像前后的内容，前端用来显示改动。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    pub prefix: String,
+    pub suffix: String,
+    /// 容器正在用的镜像；配置文件改过但没有 up 时和 image 不同。
+    pub running: String,
+    pub containers: Vec<ServiceContainer>,
+    /// 有一个容器在运行就算运行中，更换后启动并检查；都没在运行时只重建不启动。
+    pub state: RunState,
+    /// 这个服务不能更换的原因。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<Msg>,
+}
+
+/// 更换 compose 项目里服务镜像的确认信息。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposePlan {
+    pub project: String,
+    pub dir: String,
+    pub files: Vec<String>,
+    /// compose 命令的开头，不含 sudo 和 up 的参数；读不到 compose 命令时为空。
+    pub command: Vec<String>,
+    /// 有容器的服务，按名称排序。
+    pub services: Vec<ServicePlan>,
+    /// 整个项目都不能更换的原因。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<Msg>,
+}
+
+/// 一个服务要换的镜像：from 和 file 是打开弹窗时看到的，后端重新读取后比对。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposeChange {
+    pub service: String,
+    pub file: String,
+    pub from: String,
+    pub image: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposeInput {
+    /// 项目的任意一个容器，后端用它重新读取项目信息。
+    pub container: String,
+    pub changes: Vec<ComposeChange>,
 }
 
 /// 日志的去处，commands 层把它接到 tauri::ipc::Channel。
@@ -316,25 +383,6 @@ impl DockerService {
             return Err(error::DOCKER_RECREATE_CHANGED.err());
         }
 
-        let id = new_id();
-        let gate = Arc::new(AtomicU8::new(GATE_OPEN));
-        let cancel = CancellationToken::new();
-        {
-            let key = format!("{conn_id}/{}", plan.id);
-            let mut tasks = self.recreates.lock().unwrap();
-            if tasks.values().any(|t| t.key == key) {
-                return Err(error::DOCKER_RECREATE_BUSY.err());
-            }
-            tasks.insert(
-                id.clone(),
-                RecreateTask {
-                    key,
-                    gate: gate.clone(),
-                    cancel: cancel.clone(),
-                },
-            );
-        }
-
         let marker = format!("#rt-{}", &new_id()[..8]);
         let backup = format!(
             "{}_old_{}",
@@ -351,12 +399,152 @@ impl DockerService {
             input: &input,
         }
         .render();
+        info!(conn = %conn_name, container = %plan.name, from = %plan.image, to = %input.image, "开始更换容器镜像");
+        let key = format!("{conn_id}/{}", plan.id);
+        let networks = input.networks.len() as u32;
+        self.spawn_run(lease, conn_name, key, &script, marker, backup, networks, sink)
+    }
+
+    /// 读取 compose 项目的配置文件，找到各服务的 image 那一行；不能更换时 blocked 是原因。
+    pub async fn compose_plan(&self, conn_id: &str, container: &str, sudo: bool) -> ApiResult<ComposePlan> {
+        if !valid_name(container) {
+            return Err(error::DOCKER_BAD_NAME.err());
+        }
+        let (lease, _) = self.lease(conn_id)?;
+        Ok(read_compose(&lease.client, sudo, container).await?.plan)
+    }
+
+    /// 重新读取配置文件确认没有被改过，在后台改配置文件并重建服务，返回任务 ID；步骤、进度和结果推到 sink。
+    pub async fn compose_run(
+        self: &Arc<Self>,
+        conn_id: &str,
+        sudo: bool,
+        input: ComposeInput,
+        sink: RecreateSink,
+    ) -> ApiResult<String> {
+        if !valid_name(&input.container) {
+            return Err(error::DOCKER_BAD_NAME.err());
+        }
+        let changes: Vec<&ComposeChange> = input.changes.iter().filter(|c| c.image != c.from).collect();
+        if changes.is_empty() {
+            return Err(error::DOCKER_RECREATE_INVALID.err());
+        }
+        for c in &changes {
+            if !docker_run::valid_image(&c.image) {
+                let image = &c.image;
+                return Err(error::DOCKER_RECREATE_INVALID.msg(msg!(
+                    "err.dockerRecreate.image",
+                    "镜像名称格式不对：{image}",
+                    image
+                )));
+            }
+        }
+        let (lease, conn_name) = self.lease(conn_id)?;
+        let read = read_compose(&lease.client, sudo, &input.container).await?;
+        if let Some(m) = read.plan.blocked {
+            return Err(error::DOCKER_RECREATE_UNSUPPORTED.msg(m));
+        }
+        let Some(project) = read.project else {
+            return Err(error::DOCKER_RECREATE_UNSUPPORTED.err());
+        };
+        let changed = || {
+            error::DOCKER_RECREATE_CHANGED.msg(msg!(
+                "err.composeRecreate.changed",
+                "配置文件在打开弹窗后被修改过，请重新打开“更换镜像”"
+            ))
+        };
+
+        // 按配置文件分组：同一个文件里的几行一起改，一个文件只备份一次。
+        let mut running = Vec::new();
+        let mut stopped = Vec::new();
+        let mut by_file: Vec<(&str, Vec<(&compose::ImageLine, &str)>)> = Vec::new();
+        let mut images: Vec<&str> = Vec::new();
+        for c in &changes {
+            let svc = read.plan.services.iter().find(|s| s.service == c.service).ok_or_else(changed)?;
+            if let Some(m) = &svc.blocked {
+                return Err(error::DOCKER_RECREATE_UNSUPPORTED.msg(m.clone()));
+            }
+            let line = read.lines.get(&c.service).ok_or_else(changed)?;
+            if svc.file.as_deref() != Some(c.file.as_str()) || line.value != c.from {
+                return Err(changed());
+            }
+            if running.contains(&c.service.as_str()) || stopped.contains(&c.service.as_str()) {
+                return Err(error::DOCKER_RECREATE_INVALID.err());
+            }
+            if svc.state == RunState::Stopped {
+                stopped.push(c.service.as_str());
+            } else {
+                running.push(c.service.as_str());
+            }
+            if !images.contains(&c.image.as_str()) {
+                images.push(&c.image);
+            }
+            match by_file.iter_mut().find(|(f, _)| *f == c.file) {
+                Some((_, lines)) => lines.push((line, &c.image)),
+                None => by_file.push((&c.file, vec![(line, &c.image)])),
+            }
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
+        let backups: Vec<String> = by_file.iter().map(|(f, _)| format!("{f}.{stamp}.bak")).collect();
+        let edits: Vec<compose::FileEdit> = by_file
+            .into_iter()
+            .zip(&backups)
+            .map(|((file, lines), backup)| compose::FileEdit { file, backup, lines })
+            .collect();
+
+        let marker = format!("#rt-{}", &new_id()[..8]);
+        let script = compose::Script {
+            marker: &marker,
+            sudo,
+            project: &project,
+            images: &images,
+            edits: &edits,
+            running: &running,
+            stopped: &stopped,
+        }
+        .render();
+        let summary: Vec<String> = changes.iter().map(|c| format!("{}: {} -> {}", c.service, c.from, c.image)).collect();
+        info!(conn = %conn_name, project = %project.name, changes = ?summary, "开始更换 compose 服务的镜像");
+        let key = format!("{conn_id}/compose/{}", project.name);
+        self.spawn_run(lease, conn_name, key, &script, marker, backups.join(", "), 0, sink)
+    }
+
+    /// 在后台执行更换镜像的脚本，返回任务 ID；key 相同的任务同时只允许一个。
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_run(
+        self: &Arc<Self>,
+        lease: Lease,
+        conn_name: String,
+        key: String,
+        script: &str,
+        marker: String,
+        backup: String,
+        networks: u32,
+        sink: RecreateSink,
+    ) -> ApiResult<String> {
+        let id = new_id();
+        let gate = Arc::new(AtomicU8::new(GATE_OPEN));
+        let cancel = CancellationToken::new();
+        {
+            let mut tasks = self.recreates.lock().unwrap();
+            if tasks.values().any(|t| t.key == key) {
+                return Err(error::DOCKER_RECREATE_BUSY.err());
+            }
+            tasks.insert(
+                id.clone(),
+                RecreateTask {
+                    key,
+                    gate: gate.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
+        }
         // 脚本编码后交给 sh 执行，不受登录 shell 引号规则的影响；标准输入留给脚本接收 go 和感知取消。
         let encoded = base64::engine::general_purpose::STANDARD.encode(script);
         let command = format!("sh -c 'eval \"$(printf %s {encoded} | base64 -d)\"'");
-        info!(conn = %conn_name, container = %plan.name, from = %plan.image, to = %input.image, task = %id, "开始更换容器镜像");
+        debug!(conn = %conn_name, task = %id, "更换镜像的任务开始执行");
 
-        let (svc, tid, networks) = (self.clone(), id.clone(), input.networks.len() as u32);
+        let (svc, tid) = (self.clone(), id.clone());
         tokio::spawn(async move {
             let client = &lease.client;
             let (tx, rx) = mpsc::unbounded_channel();
@@ -525,6 +713,311 @@ async fn read_plan(client: &Client, sudo: bool, container: &str) -> ApiResult<Pl
         Bad::Docker(cause) if !cause.is_empty() => error::DOCKER_FAILED.cause(cause),
         _ => error::DOCKER_FAILED.err(),
     })
+}
+
+/// 读取到的 compose 项目：确认信息，能更换时要执行的项目，以及各服务要改的那一行。
+struct ComposeRead {
+    plan: ComposePlan,
+    project: Option<Project>,
+    lines: HashMap<String, compose::ImageLine>,
+}
+
+fn labels_script(sudo: bool, container: &str) -> String {
+    let d = docker(sudo);
+    let c = docker_run::quote(container);
+    format!(
+        r##"LC_ALL=C; export LC_ALL
+if ! o=$({d} inspect --type container --format '{{{{json .Config.Labels}}}}' -- {c} 2>&1); then echo '#error'; printf '%s\n' "$o" | head -n 5; exit 0; fi
+echo '#labels'; printf '%s\n' "$o"
+"##
+    )
+}
+
+/// 检测 compose 命令、列出项目的容器和各自的服务、读取配置文件；配置文件的内容前后用随机的 tag 分隔，不会和内容混淆。
+fn compose_probe_script(sudo: bool, tag: &str, project: &str, files: &[String]) -> String {
+    let d = docker(sudo);
+    let s = if sudo { "sudo -n " } else { "" };
+    let filter = |k: &str, v: &str| format!("--filter {}", docker_run::quote(&format!("label={k}={v}")));
+    let mut out = format!(
+        r##"LC_ALL=C; export LC_ALL
+echo '{tag} tool'
+if {d} compose version >/dev/null 2>&1; then echo v2; elif command -v docker-compose >/dev/null 2>&1; then echo v1; fi
+echo '{tag} containers'
+{d} ps -a --no-trunc {} {} --format '{{{{.ID}}}} {{{{.Names}}}} {{{{.State}}}} {{{{.Image}}}} {{{{.Label "{}"}}}}' 2>/dev/null
+"##,
+        filter(compose::PROJECT_LABEL, project),
+        filter(compose::ONEOFF_LABEL, "False"),
+        compose::SERVICE_LABEL,
+    );
+    for f in files {
+        let f = docker_run::quote(f);
+        out.push_str(&format!(
+            "if o=$({s}cat -- {f} 2>&1); then echo '{tag} file'; printf '%s\\n' \"$o\"; else echo '{tag} error'; printf '%s\\n' \"$o\" | head -n 3; fi\n"
+        ));
+    }
+    out
+}
+
+/// 配置文件的内容，或读取失败的原因。
+type FileText = Result<String, String>;
+
+struct ProbeContainer {
+    container: ServiceContainer,
+    image: String,
+    service: String,
+}
+
+struct Probe {
+    tool: Option<Tool>,
+    containers: Vec<ProbeContainer>,
+    files: Vec<FileText>,
+}
+
+fn parse_probe(text: &str, tag: &str) -> Probe {
+    let mut p = Probe {
+        tool: None,
+        containers: Vec::new(),
+        files: Vec::new(),
+    };
+    let mut section = "";
+    let mut buf = String::new();
+    let flush = |section: &str, buf: &mut String, p: &mut Probe| {
+        let s = std::mem::take(buf);
+        match section {
+            "file" => p.files.push(Ok(s)),
+            "error" => p.files.push(Err(s.trim().to_string())),
+            _ => {}
+        }
+    };
+    for line in text.split_inclusive('\n') {
+        if let Some(name @ ("tool" | "containers" | "file" | "error")) =
+            line.trim_end().strip_prefix(tag).and_then(|r| r.strip_prefix(' '))
+        {
+            flush(section, &mut buf, &mut p);
+            section = name;
+            continue;
+        }
+        match section {
+            "tool" => match line.trim() {
+                "v2" => p.tool = Some(Tool::V2),
+                "v1" => p.tool = Some(Tool::V1),
+                _ => {}
+            },
+            "containers" => {
+                let mut it = line.split_whitespace();
+                if let (Some(id), Some(name), Some(state), Some(image), Some(service)) =
+                    (it.next(), it.next(), it.next(), it.next(), it.next())
+                {
+                    p.containers.push(ProbeContainer {
+                        container: ServiceContainer {
+                            id: id.to_string(),
+                            name: name.to_string(),
+                            state: state.to_string(),
+                        },
+                        image: image.to_string(),
+                        service: service.to_string(),
+                    });
+                }
+            }
+            "file" | "error" => buf.push_str(line),
+            _ => {}
+        }
+    }
+    flush(section, &mut buf, &mut p);
+    p
+}
+
+/// compose 的项目名会作为 -p 的参数，不能以 - 开头。
+fn valid_project(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 255 && !s.starts_with('-') && !s.chars().any(char::is_control)
+}
+
+fn label_list(labels: &serde_json::Map<String, Value>, key: &str, dir: &str) -> Vec<String> {
+    let v = labels.get(key).and_then(Value::as_str).unwrap_or_default();
+    v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| compose::absolute(s, dir)).collect()
+}
+
+async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult<ComposeRead> {
+    let out = exec(client, &labels_script(sudo, container), LIST_TIMEOUT).await?;
+    let labels = match out.split_once('\n') {
+        Some(("#labels", rest)) => serde_json::from_str::<Value>(rest.trim()).ok(),
+        Some(("#error", rest)) if !rest.trim().is_empty() => {
+            return Err(error::DOCKER_FAILED.cause(rest.trim().to_string()));
+        }
+        _ => None,
+    };
+    let labels = labels
+        .and_then(|v| v.as_object().cloned())
+        .ok_or_else(|| error::DOCKER_FAILED.err())?;
+    let label = |k: &str| labels.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let (name, dir) = (label(compose::PROJECT_LABEL), label(compose::DIR_LABEL));
+    if name.is_empty() {
+        return Err(error::DOCKER_RECREATE_UNSUPPORTED.msg(msg!(
+            "err.composeRecreate.notCompose",
+            "这个容器不是由 docker compose 创建的"
+        )));
+    }
+    let files = label_list(&labels, compose::FILES_LABEL, &dir);
+    let env_files = label_list(&labels, compose::ENV_FILES_LABEL, &dir);
+
+    let mut read = ComposeRead {
+        plan: ComposePlan {
+            project: name.clone(),
+            dir: dir.clone(),
+            files: files.clone(),
+            command: Vec::new(),
+            services: Vec::new(),
+            blocked: None,
+        },
+        project: None,
+        lines: HashMap::new(),
+    };
+    if !valid_project(&name) {
+        read.plan.blocked = Some(msg!(
+            "err.composeRecreate.name",
+            "项目名含有不支持的字符：{project}",
+            project = name
+        ));
+        return Ok(read);
+    }
+    if dir.is_empty() || files.is_empty() {
+        read.plan.blocked = Some(msg!(
+            "err.composeRecreate.noFiles",
+            "容器上没有记录这个项目的工作目录和配置文件，无法确定要修改哪个文件"
+        ));
+        return Ok(read);
+    }
+
+    let tag = format!("#rc-{}", &new_id()[..8]);
+    let out = exec(client, &compose_probe_script(sudo, &tag, &name, &files), LIST_TIMEOUT).await?;
+    let probe = parse_probe(&out, &tag);
+
+    // 按服务分组，服务按名称排序。
+    let mut groups: Vec<(String, Vec<ProbeContainer>)> = Vec::new();
+    for c in probe.containers {
+        match groups.iter_mut().find(|g| g.0 == c.service) {
+            Some(g) => g.1.push(c),
+            None => groups.push((c.service.clone(), vec![c])),
+        }
+    }
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut texts = Vec::new();
+    let mut read_error = None;
+    for (i, f) in files.iter().enumerate() {
+        match probe.files.get(i) {
+            Some(Ok(t)) => texts.push(t.as_str()),
+            r => {
+                let reason = match r {
+                    Some(Err(e)) => e.lines().last().unwrap_or_default().to_string(),
+                    _ => String::new(),
+                };
+                read_error = Some(msg!(
+                    "err.composeRecreate.readFailed",
+                    "读取配置文件 {file} 失败：{reason}",
+                    file = f,
+                    reason
+                ));
+                break;
+            }
+        }
+    }
+
+    for (service, containers) in groups {
+        let mut s = ServicePlan {
+            service: service.clone(),
+            file: None,
+            line: 0,
+            image: None,
+            prefix: String::new(),
+            suffix: String::new(),
+            running: containers.first().map(|c| c.image.clone()).unwrap_or_default(),
+            state: if containers
+                .iter()
+                .any(|c| matches!(c.container.state.as_str(), "running" | "restarting" | "paused"))
+            {
+                RunState::Running
+            } else {
+                RunState::Stopped
+            },
+            containers: containers.into_iter().map(|c| c.container).collect(),
+            blocked: None,
+        };
+        if read_error.is_none() {
+            match find_service_image(&texts, &files, &service) {
+                Ok((i, line)) => {
+                    s.file = Some(files[i].clone());
+                    s.line = line.index + 1;
+                    s.image = Some(line.value.clone());
+                    s.prefix = line.prefix.clone();
+                    s.suffix = line.suffix.clone();
+                    read.lines.insert(service, line);
+                }
+                Err(m) => s.blocked = Some(m),
+            }
+        }
+        read.plan.services.push(s);
+    }
+
+    if let Some(m) = read_error {
+        read.plan.blocked = Some(m);
+        return Ok(read);
+    }
+    let Some(tool) = probe.tool else {
+        read.plan.blocked = Some(msg!(
+            "err.composeRecreate.noTool",
+            "服务器上找不到 docker compose 或 docker-compose 命令"
+        ));
+        return Ok(read);
+    };
+    let project = Project {
+        tool,
+        name,
+        dir,
+        files,
+        env_files,
+    };
+    read.plan.command = project.base();
+    read.project = Some(project);
+    Ok(read)
+}
+
+/// 在配置文件里找服务的 image 那一行，返回所在文件的序号；不能更换时返回原因。
+fn find_service_image(texts: &[&str], files: &[String], service: &str) -> Result<(usize, compose::ImageLine), Msg> {
+    if !compose::valid_service(service) {
+        return Err(msg!(
+            "err.composeRecreate.serviceName",
+            "服务名 {service} 含有不支持的字符",
+            service
+        ));
+    }
+    let (i, found) = compose::find_in_files(texts, service);
+    let file = &files[i];
+    match found {
+        Found::Image(line) => Ok((i, line)),
+        Found::Variable(image) => Err(msg!(
+            "err.composeRecreate.variable",
+            "配置文件 {file} 里的镜像写成了变量（{image}），请修改变量的值后手动执行 docker compose up -d",
+            file,
+            image
+        )),
+        Found::Unsupported => Err(msg!(
+            "err.composeRecreate.unsupported",
+            "配置文件 {file} 里服务 {service} 的 image 写法无法自动修改，请手动编辑",
+            file,
+            service
+        )),
+        Found::Build => Err(msg!(
+            "err.composeRecreate.build",
+            "服务 {service} 用 build 从源码构建，配置文件里没有可以更换的镜像",
+            service
+        )),
+        Found::Service | Found::Absent => Err(msg!(
+            "err.composeRecreate.notFound",
+            "在配置文件里找不到服务 {service} 的 image",
+            service
+        )),
+    }
 }
 
 fn parse_plan(text: &str) -> Result<Plan, Bad> {
@@ -733,7 +1226,7 @@ fn unsupported(p: &Plan) -> Option<Msg> {
     if let Some(project) = &p.compose {
         Some(msg!(
             "err.dockerRecreate.compose",
-            "这个容器由 docker compose（项目 {project}）管理，请修改 compose 文件里的镜像后执行 docker compose up -d",
+            "这个容器由 docker compose（项目 {project}）管理，请在容器管理窗口的 Compose 页更换镜像",
             project
         ))
     } else if p.auto_remove {
@@ -1193,6 +1686,30 @@ mod tests {
             parse_list("#error\npermission denied\n").unwrap_err(),
             Bad::Docker("permission denied".into())
         );
+    }
+
+    #[test]
+    fn parses_compose_probe() {
+        let tag = "#rc-1";
+        let s = compose_probe_script(true, tag, "site", &["/srv/a b.yml".into()]);
+        assert!(s.contains("--filter 'label=com.docker.compose.project=site'"));
+        assert!(s.contains("{{.Label \"com.docker.compose.service\"}}"));
+        assert!(s.contains("if o=$(sudo -n cat -- '/srv/a b.yml' 2>&1); then echo '#rc-1 file'"));
+
+        let out = "#rc-1 tool\nv2\n#rc-1 containers\nabc site-web-1 running nginx:1.25 web\ndef site-db-1 exited postgres:16 db\nxyz no-service running x \n\
+#rc-1 file\nservices:\n  web:\n    image: nginx:1.25\r\n#rc-1 file\n#rc-1 file x\n#rc-1 error\ncat: x: Permission denied\n";
+        let p = parse_probe(out, tag);
+        assert_eq!(p.tool, Some(Tool::V2));
+        assert_eq!(p.containers.len(), 2, "没有服务标签的容器不算");
+        let db = &p.containers[1];
+        assert_eq!((db.container.name.as_str(), db.container.state.as_str(), db.service.as_str()), ("site-db-1", "exited", "db"));
+        assert_eq!(p.containers[0].image, "nginx:1.25");
+        assert_eq!(p.files.len(), 3);
+        assert_eq!(p.files[0], Ok("services:\n  web:\n    image: nginx:1.25\r\n".to_string()));
+        assert_eq!(p.files[1], Ok("#rc-1 file x\n".to_string()), "内容里不是单独一行的标记照常保留");
+        assert_eq!(p.files[2], Err("cat: x: Permission denied".to_string()));
+        assert!(valid_project("my_site-1"));
+        assert!(!valid_project("-f"));
     }
 
     #[test]
