@@ -478,6 +478,161 @@ export function ComboInput({
   );
 }
 
+export interface Suggestion {
+  value: string;
+  /** 右侧辅助文字，如“当前”。 */
+  sub?: string;
+  /** 分组标题，和上一项不同时显示在这一项上方。 */
+  group?: string;
+}
+
+/** 下拉至少这么宽，输入框较窄时向左展开。 */
+const SUGGEST_MIN_WIDTH = 256;
+
+/**
+ * 可自由输入的文本框，下拉里列出建议项。建议项和底部的状态行（加载中、出错、还有更多）由调用方按输入内容给出；
+ * 点击、方向键或输入时展开，方向键选择、回车填入、Esc 关闭。
+ */
+export function SuggestInput({
+  value,
+  onChange,
+  items,
+  status,
+  menuLabel,
+  className,
+  ...rest
+}: Omit<InputProps, "value" | "onChange" | "suffix"> & {
+  value: string;
+  /** picked 为 true 表示从下拉里选的，否则是输入的。 */
+  onChange: (v: string, picked: boolean) => void;
+  items: Suggestion[];
+  status?: ReactNode;
+  /** 展开按钮的提示文字。 */
+  menuLabel: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(-1);
+  const wrap = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ top: number; left: number; minWidth: number }>({ top: 0, left: 0, minWidth: 0 });
+  const hasMenu = items.length > 0 || !!status;
+  const shown = open && hasMenu;
+  const current = active < items.length ? active : -1;
+
+  useLayoutEffect(() => {
+    if (!shown || !wrap.current || !menu.current) return;
+    const a = wrap.current.getBoundingClientRect();
+    const m = menu.current.getBoundingClientRect();
+    const minWidth = Math.max(a.width, SUGGEST_MIN_WIDTH);
+    const width = Math.max(m.width, minWidth);
+    let top = a.bottom + 4;
+    if (top + m.height > window.innerHeight - 8 && a.top - m.height - 4 >= 8) {
+      top = a.top - m.height - 4;
+    }
+    const left = Math.max(8, Math.min(a.right - width, window.innerWidth - width - 8));
+    setPos({ top, left, minWidth });
+  }, [shown, items.length, !!status]);
+
+  useDismiss(shown, menu, () => setOpen(false), wrap);
+
+  const pick = (v: string) => {
+    onChange(v, true);
+    setOpen(false);
+    setActive(-1);
+  };
+
+  const move = (delta: number) => {
+    if (!items.length) return;
+    const next = current < 0 ? (delta > 0 ? 0 : items.length - 1) : (current + delta + items.length) % items.length;
+    setActive(next);
+    menu.current?.querySelector(`[data-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
+  };
+
+  return (
+    <div ref={wrap} className={cx("relative", className)}>
+      <Input
+        {...rest}
+        ref={input}
+        role="combobox"
+        aria-expanded={shown}
+        value={value}
+        onChange={(e) => {
+          onChange(e.target.value, false);
+          setOpen(true);
+          setActive(-1);
+        }}
+        onClick={() => setOpen(true)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            if (!shown) {
+              setOpen(true);
+              setActive(-1);
+            } else {
+              move(e.key === "ArrowDown" ? 1 : -1);
+            }
+          } else if (e.key === "Enter" && shown && current >= 0) {
+            e.preventDefault();
+            pick(items[current].value);
+          }
+        }}
+        suffix={
+          hasMenu ? (
+            <IconButton
+              label={menuLabel}
+              size="sm"
+              type="button"
+              tabIndex={-1}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setOpen((v) => !v);
+                input.current?.focus();
+              }}
+            >
+              <ChevronDown size={15} className={cx("transition-transform", shown && "rotate-180")} />
+            </IconButton>
+          ) : undefined
+        }
+      />
+      {shown &&
+        createPortal(
+          <div
+            ref={menu}
+            style={{ top: pos.top, left: pos.left, minWidth: pos.minWidth }}
+            className="fixed z-50 max-h-72 max-w-[min(24rem,calc(100vw-16px))] overflow-y-auto animate-pop rounded-xl border border-line bg-surface p-1 shadow-xl"
+          >
+            {items.map((o, i) => (
+              <Fragment key={`${o.group ?? ""}\n${o.value}`}>
+                {o.group && o.group !== items[i - 1]?.group && (
+                  <div className="px-2.5 pt-2 pb-1 text-[11px] font-semibold tracking-wide text-muted">{o.group}</div>
+                )}
+                <button
+                  type="button"
+                  data-idx={i}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onMouseMove={() => i !== current && setActive(i)}
+                  onClick={() => pick(o.value)}
+                  className={cx(
+                    "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-ink transition-colors",
+                    i === current && "bg-subtle",
+                    o.value === value && "font-medium",
+                  )}
+                >
+                  <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{o.value}</span>
+                  {o.sub && <span className="shrink-0 text-[11px] text-muted">{o.sub}</span>}
+                  <span className="flex w-4 shrink-0 justify-center text-accent">{o.value === value && <Check size={14} />}</span>
+                </button>
+              </Fragment>
+            ))}
+            {status && <div className="px-2.5 py-1.5 text-xs leading-relaxed text-muted">{status}</div>}
+          </div>,
+          document.body,
+        )}
+    </div>
+  );
+}
+
 export function Switch({
   checked,
   onChange,

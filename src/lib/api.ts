@@ -19,6 +19,7 @@ import type {
   FontFamily,
   HostKeyPrompt,
   I18nMsg,
+  ImageTags,
   ImportResult,
   KeyImportReq,
   LogEntry,
@@ -287,6 +288,8 @@ export const dockerApi = {
   },
   /** 只在拉取新镜像时有效，返回是否已取消。 */
   recreateCancel: (id: string) => invoke<boolean>("docker_recreate_cancel", { id }),
+  /** 镜像的可用版本：服务器上已有的和镜像仓库里的；image 是不带版本号的镜像路径。 */
+  imageTags: (connId: string, image: string, sudo: boolean) => invoke<ImageTags>("docker_image_tags", { connId, image, sudo }),
 };
 
 /** 远程桌面，见 src-tauri/src/service/rdp.rs。 */

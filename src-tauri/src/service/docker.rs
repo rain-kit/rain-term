@@ -1,4 +1,5 @@
-//! Docker 容器：在终端已建立的 SSH 连接上执行 docker 命令，检测能不能用、列出容器、跟随容器日志、更换镜像。
+//! Docker 容器：在终端已建立的 SSH 连接上执行 docker 命令，检测能不能用、列出容器、跟随容器日志、更换镜像，
+//! 以及经这个连接访问镜像仓库列出可用版本。
 //! 只支持 Linux 服务器；当前用户没有权限但可以免密 sudo 时，命令都加 sudo -n。
 
 use std::collections::{HashMap, HashSet};
@@ -19,6 +20,7 @@ use super::pool::{Client, ClientPool};
 use crate::core::docker_run::{
     self, COMPOSE_LABEL, Daemon, Input, Parser, Plan, Rollback, RunEvent, Script, Signal, Step,
 };
+use crate::core::registry::{self, Credential, DaemonRegistry, FetchError, ImageName, Query};
 use crate::core::ssh::{Output, SshError};
 use crate::error::{self, ApiResult};
 use crate::i18n::Msg;
@@ -32,6 +34,10 @@ const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// 打开日志时最多显示的最近行数。
 const MAX_TAIL: u32 = 10000;
+/// 访问镜像仓库时单个请求的超时，以及包括翻页、改用 http 和镜像加速在内的总超时。
+const REGISTRY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const REGISTRY_TIMEOUT: Duration = Duration::from_secs(30);
+const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 检测脚本，从标准输入交给 sh 执行，不受用户登录 shell（如 fish）语法的影响。
 const DETECT: &str = r##"LC_ALL=C; export LC_ALL
@@ -105,6 +111,19 @@ pub enum LogEvent {
     Failed {
         error: Msg,
     },
+}
+
+/// 镜像的可用版本。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageTags {
+    /// 服务器上已有的版本。
+    pub local: Vec<String>,
+    /// 镜像仓库里的全部版本；查询失败时为空。
+    pub remote: Vec<String>,
+    /// 查询镜像仓库失败的原因。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Msg>,
 }
 
 /// 日志的去处，commands 层把它接到 tauri::ipc::Channel。
@@ -365,6 +384,61 @@ impl DockerService {
         ok
     }
 
+    /// 列出镜像的可用版本：服务器上已有的，以及经这个连接从服务器访问镜像仓库查到的全部版本。
+    /// 仓库需要登录时使用服务器上 docker login 保存的凭据，凭据只在这次查询中使用。
+    pub async fn image_tags(&self, conn_id: &str, image: &str, sudo: bool) -> ApiResult<ImageTags> {
+        let name = ImageName::parse(image).ok_or_else(|| {
+            error::DOCKER_RECREATE_INVALID.msg(msg!(
+                "err.dockerRecreate.image",
+                "镜像名称格式不对：{image}",
+                image
+            ))
+        })?;
+        let (lease, conn_name) = self.lease(conn_id)?;
+        let client = &lease.client;
+        let out = exec(client, &tags_script(sudo, &name.repo), LIST_TIMEOUT).await?;
+        let (local, daemon, lookup) = {
+            let s = parse_tags_output(&out);
+            let lookup = registry::find_credential(s.config, &name.registry);
+            (s.local, DaemonRegistry::parse(s.registry), lookup)
+        };
+        drop(out);
+
+        let mut helper_error = None;
+        let mut cred = None;
+        if let Some(helper) = &lookup.helper {
+            match read_helper(client, sudo, helper, &registry::helper_key(&name.registry)).await {
+                Ok(c) => cred = c,
+                Err(m) => helper_error = Some(m),
+            }
+        }
+        let cred = cred.or(lookup.stored);
+        let (remote, error) =
+            match remote_tags(client, &conn_name, &name, &daemon, cred.as_ref()).await {
+                Ok(tags) => (tags, None),
+                // 凭据助手失败后匿名访问也被拒绝时，说明凭据助手的问题更有用。
+                Err((FetchError::NeedLogin, _)) if helper_error.is_some() => {
+                    (Vec::new(), helper_error)
+                }
+                Err((_, m)) => (Vec::new(), Some(m)),
+            };
+        debug!(
+            conn = %conn_name,
+            registry = %name.registry,
+            path = %name.path,
+            authed = cred.is_some(),
+            local = local.len(),
+            remote = remote.len(),
+            error = error.as_ref().map(|m| m.text()),
+            "列出镜像版本"
+        );
+        Ok(ImageTags {
+            local,
+            remote,
+            error,
+        })
+    }
+
     /// 停止全部日志：程序退出、前端页面重新加载时调用，之后应再关闭连接池。
     pub fn close_all(&self) {
         for c in std::mem::take(&mut *self.logs.lock().unwrap()).values() {
@@ -439,6 +513,176 @@ fn parse_plan(text: &str) -> Result<Plan, Bad> {
         cgroup: info.next().unwrap_or_default().to_string(),
     };
     docker_run::plan(&container, image.as_ref(), &daemon).ok_or(Bad::Invalid)
+}
+
+/// 读取服务器上已有的版本、守护进程的仓库设置和 docker login 保存凭据的 config.json。
+/// 用 sudo 时 config.json 也以 root 身份读，和 sudo docker pull 用的是同一份。
+fn tags_script(sudo: bool, repo: &str) -> String {
+    let d = docker(sudo);
+    let r = docker_run::quote(repo);
+    let cat = r#"cat "${DOCKER_CONFIG:-$HOME/.docker}/config.json" 2>/dev/null"#;
+    let config = if sudo {
+        format!("sudo -n sh -c '{cat}'")
+    } else {
+        cat.to_string()
+    };
+    format!(
+        r##"LC_ALL=C; export LC_ALL
+echo '#local'
+{d} image ls --format '{{{{.Tag}}}}' -- {r} 2>/dev/null
+echo '#registry'
+{d} info --format '{{{{json .RegistryConfig}}}}' 2>/dev/null
+echo '#config'
+{config}
+"##
+    )
+}
+
+struct TagsOutput<'a> {
+    local: Vec<String>,
+    registry: &'a str,
+    config: &'a str,
+}
+
+fn parse_tags_output(text: &str) -> TagsOutput<'_> {
+    let mut starts: Vec<(&str, usize, usize)> = Vec::new();
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        if let m @ ("#local" | "#registry" | "#config") = line.trim_end() {
+            starts.push((m, pos, pos + line.len()));
+        }
+        pos += line.len();
+    }
+    let section = |name: &str| -> &str {
+        let Some(i) = starts.iter().position(|s| s.0 == name) else {
+            return "";
+        };
+        let end = starts.get(i + 1).map_or(text.len(), |s| s.1);
+        &text[starts[i].2..end]
+    };
+    let mut local: Vec<String> = Vec::new();
+    for tag in section("#local").lines().map(str::trim) {
+        if !tag.is_empty() && tag != "<none>" && !local.iter().any(|t| t == tag) {
+            local.push(tag.to_string());
+        }
+    }
+    TagsOutput {
+        local,
+        registry: section("#registry"),
+        config: section("#config"),
+    }
+}
+
+fn helper_script(sudo: bool, helper: &str, key: &str) -> String {
+    let s = if sudo { "sudo -n " } else { "" };
+    let key = docker_run::quote(key);
+    format!(
+        "LC_ALL=C; export LC_ALL\nout=$(printf '%s' {key} | {s}docker-credential-{helper} get 2>&1); echo \"#exit $?\"; printf '%s\\n' \"$out\"\n"
+    )
+}
+
+/// 用凭据助手取凭据：取不到时返回 None，助手出错时返回原因。
+async fn read_helper(
+    client: &Client,
+    sudo: bool,
+    helper: &str,
+    key: &str,
+) -> Result<Option<Credential>, Msg> {
+    let fail = |reason: &str| {
+        msg!(
+            "err.registry.credHelper",
+            "读取登录凭据失败（docker-credential-{helper}）: {reason}",
+            helper,
+            reason
+        )
+    };
+    let out = exec(client, &helper_script(sudo, helper, key), HELPER_TIMEOUT)
+        .await
+        .map_err(|e| fail(e.msg.text()))?;
+    let (first, rest) = out.split_once('\n').unwrap_or((&out, ""));
+    match first.trim().strip_prefix("#exit ") {
+        Some("0") => Ok(registry::parse_helper_output(rest)),
+        _ if rest.contains("credentials not found") => Ok(None),
+        _ => {
+            let reason = rest.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+            Err(fail(&reason.chars().take(200).collect::<String>()))
+        }
+    }
+}
+
+/// 经这个连接从服务器访问镜像仓库，请求和域名解析都在服务器上进行。
+async fn remote_tags(
+    client: &Client,
+    conn_name: &str,
+    name: &ImageName,
+    daemon: &DaemonRegistry,
+    cred: Option<&Credential>,
+) -> Result<Vec<String>, (FetchError, Msg)> {
+    let registry = name.registry.as_str();
+    let unreachable = |reason: String| {
+        let m = FetchError::Network(reason.clone()).msg(registry);
+        (FetchError::Network(reason), m)
+    };
+    let endpoint = name
+        .endpoint()
+        .ok_or_else(|| unreachable(registry.to_string()))?;
+    let proxy = client
+        .ssh
+        .socks5_proxy(conn_name)
+        .await
+        .map_err(|e| unreachable(e.to_string()))?;
+    let insecure = daemon.insecure(registry);
+    let http = reqwest::Client::builder()
+        .user_agent(concat!("rain-term/", env!("CARGO_PKG_VERSION")))
+        .timeout(REGISTRY_REQUEST_TIMEOUT)
+        .tls_danger_accept_invalid_certs(insecure)
+        .proxy(reqwest::Proxy::all(proxy.url()).map_err(|e| unreachable(e.to_string()))?)
+        .build()
+        .map_err(|e| unreachable(e.to_string()))?;
+    let mirrors = if name.is_hub() {
+        daemon.mirrors.clone()
+    } else {
+        Vec::new()
+    };
+    let q = Query {
+        http: &http,
+        path: &name.path,
+        endpoint,
+        plain_fallback: insecure,
+        mirrors: &mirrors,
+        cred,
+    };
+    let r = tokio::select! {
+        r = tokio::time::timeout(REGISTRY_TIMEOUT, registry::list_tags(&q)) => r,
+        _ = client.dead.cancelled() => {
+            let reason = client.reason().unwrap_or_else(|| msg!("err.ssh.connectionLost", "连接断开"));
+            return Err((FetchError::Network(reason.text().to_string()), reason));
+        }
+    };
+    match r {
+        Err(_) => {
+            let m = msg!("err.registry.timeout", "访问镜像仓库 {registry} 超时", registry);
+            Err((FetchError::Network(String::new()), m))
+        }
+        Ok(Ok(tags)) => Ok(tags),
+        // 服务器连不上目标地址时，代理记下的原因比 reqwest 的报错具体。
+        Ok(Err(FetchError::Network(reason))) => match proxy.last_error() {
+            Some(m) => {
+                let m = msg!(
+                    "err.registry.unreachable",
+                    "无法从服务器访问镜像仓库 {registry}: {reason}",
+                    registry,
+                    reason = m
+                );
+                Err((FetchError::Network(reason), m))
+            }
+            None => Err(unreachable(reason)),
+        },
+        Ok(Err(e)) => {
+            let m = e.msg(registry);
+            Err((e, m))
+        }
+    }
 }
 
 /// 不支持更换镜像的原因。
@@ -844,6 +1088,29 @@ mod tests {
         let script = plan_script(true, "web");
         assert!(script.contains("sudo -n docker inspect --type container -- 'web'"));
         assert!(script.contains("--format '{{.Image}}'"));
+    }
+
+    #[test]
+    fn image_tags_scripts() {
+        let s = tags_script(true, "harbor.local:5000/team/app");
+        assert!(s.contains("sudo -n docker image ls --format '{{.Tag}}' -- 'harbor.local:5000/team/app'"));
+        assert!(s.contains("sudo -n docker info --format '{{json .RegistryConfig}}'"));
+        assert!(s.contains(r#"sudo -n sh -c 'cat "${DOCKER_CONFIG:-$HOME/.docker}/config.json" 2>/dev/null'"#));
+        assert!(tags_script(false, "redis").contains("\ncat \"${DOCKER_CONFIG"));
+
+        let h = helper_script(true, "pass", "https://index.docker.io/v1/");
+        assert!(h.contains("printf '%s' 'https://index.docker.io/v1/' | sudo -n docker-credential-pass get 2>&1"));
+
+        let out = parse_tags_output(concat!(
+            "#local\n7.4\n<none>\n7.2\n7.4\n",
+            "#registry\n{\"Mirrors\":[]}\n",
+            "#config\n{\n  \"auths\": {}\n}\n",
+        ));
+        assert_eq!(out.local, vec!["7.4", "7.2"]);
+        assert_eq!(out.registry.trim(), "{\"Mirrors\":[]}");
+        assert_eq!(out.config, "{\n  \"auths\": {}\n}\n");
+        let empty = parse_tags_output("#local\n#registry\n#config\n");
+        assert!(empty.local.is_empty() && empty.registry.is_empty() && empty.config.is_empty());
     }
 
     #[test]

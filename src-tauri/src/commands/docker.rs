@@ -4,7 +4,9 @@ use tauri::ipc::Channel;
 use crate::app::AppState;
 use crate::core::docker_run::{Input, Plan, RunEvent};
 use crate::error::ApiResult;
-use crate::service::docker::{Container, DockerStatus, LogEvent, LogSink, RecreateSink};
+use crate::service::docker::{
+    Container, DockerStatus, ImageTags, LogEvent, LogSink, RecreateSink,
+};
 
 type S<'a> = State<'a, AppState>;
 
@@ -71,6 +73,17 @@ pub async fn docker_recreate_run(
         let _ = on_event.send(ev);
     });
     s.docker.recreate_run(&conn_id, sudo, input, sink).await
+}
+
+/// 列出镜像的可用版本：服务器上已有的和镜像仓库里的；image 是不带版本号的镜像路径。
+#[tauri::command]
+pub async fn docker_image_tags(
+    s: S<'_>,
+    conn_id: String,
+    image: String,
+    sudo: bool,
+) -> ApiResult<ImageTags> {
+    s.docker.image_tags(&conn_id, &image, sudo).await
 }
 
 /// 取消更换，只在拉取新镜像时有效；返回是否已取消。

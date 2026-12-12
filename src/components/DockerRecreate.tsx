@@ -1,6 +1,6 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Check, Circle, Copy, LoaderCircle, Plus, RotateCcw, Trash2, TriangleAlert, X } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { dockerApi, errorMessage } from "../lib/api";
 import {
   cancelable,
@@ -27,10 +27,11 @@ import {
   type StepStatus,
 } from "../lib/dockerRecreate";
 import { t, useI18n } from "../lib/i18n";
+import { recommend, searchTags } from "../lib/imageTags";
 import { useToast } from "../lib/store";
 import type { RecreateCheckState, RecreatePlan, RecreateState, RecreateStep } from "../lib/types";
 import type { MessageKey } from "../locales/zh-CN";
-import { Button, cx, Dialog, Field, IconButton, Input } from "./ui";
+import { Button, cx, Dialog, Field, IconButton, Input, SuggestInput, type Suggestion } from "./ui";
 
 const ROW_ERROR: Record<RowError, MessageKey> = {
   quote: "recreate.errQuote",
@@ -122,6 +123,15 @@ export default function DockerRecreate(props: Props) {
 let rowSeq = 0;
 const toRows = (options: string[][]) => options.map((o) => ({ key: ++rowSeq, text: joinWords(o) }));
 
+/** 镜像的可用版本；error 是查询镜像仓库失败的原因，服务器已有的版本照常列出。 */
+type TagList = { local: string[]; remote: string[]; error?: unknown };
+
+/** 查到的版本按连接和镜像路径缓存一段时间，重新打开弹窗时不用再等。 */
+const TAGS_TTL = 5 * 60 * 1000;
+const tagsCache = new Map<string, { at: number; data: TagList }>();
+/** 修改镜像路径后停顿这么久再查询。 */
+const TAGS_DEBOUNCE = 500;
+
 function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClose }: Props & { target: NonNullable<Props["target"]> }) {
   const { t, tm } = useI18n();
   const toast = useToast();
@@ -134,6 +144,10 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
   const [networks, setNetworks] = useState<NetworkRow[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string>();
+  const [tags, setTags] = useState<TagList | "loading" | null>(null);
+  // 改过版本号后按输入搜索全部版本，没改过或清空时列出推荐的版本。
+  const [tagEdited, setTagEdited] = useState(false);
+  const tagsQueried = useRef(false);
 
   const reset = (p: RecreatePlan) => {
     setRows(toRows(p.options));
@@ -159,6 +173,39 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
       stale = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (!plan || sudo === undefined || repo.includes("@") || !validImageRef(repo)) {
+      setTags(null);
+      return;
+    }
+    const key = `${connId}\n${repo}`;
+    const hit = tagsCache.get(key);
+    if (hit && Date.now() - hit.at < TAGS_TTL) {
+      setTags(hit.data);
+      tagsQueried.current = true;
+      return;
+    }
+    setTags("loading");
+    let stale = false;
+    const timer = setTimeout(
+      () => {
+        dockerApi.imageTags(connId, repo, sudo).then(
+          (data) => {
+            if (!data.error) tagsCache.set(key, { at: Date.now(), data });
+            if (!stale) setTags(data);
+          },
+          (e) => !stale && setTags({ local: [], remote: [], error: e }),
+        );
+      },
+      tagsQueried.current ? TAGS_DEBOUNCE : 0,
+    );
+    tagsQueried.current = true;
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [plan, repo]);
 
   const title = t("recreate.title", { name: target.name });
   if (!plan) {
@@ -188,6 +235,7 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
   const nets = networks.map(fromNetworkRow);
   const ok = !blocked && imageOk && rowErrors.every((e) => !e) && !!commandWords && netOk.every(Boolean) && sudo !== undefined;
   const preview = previewCommand({ sudo: !!sudo, name: plan.name, image, options, command: commandWords ?? [], networks: nets });
+  const tagMenu = tagSuggestions(tags, tag, tagEdited, splitImage(plan.image), repo);
 
   const submit = () => {
     if (!ok || submitting || sudo === undefined) return;
@@ -244,14 +292,20 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
           <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,12rem)] items-center gap-2">
             <Input mono invalid={!imageOk} aria-label={t("recreate.imageRepo")} value={repo} onChange={(e) => setRepo(e.target.value.trim())} />
             <span className="font-mono text-muted">:</span>
-            <Input
+            <SuggestInput
               mono
               autoFocus
               invalid={!imageOk}
               aria-label={t("recreate.imageTag")}
+              menuLabel={t("recreate.tagsOpen")}
               placeholder="latest"
               value={tag}
-              onChange={(e) => setTag(e.target.value.trim())}
+              items={tagMenu.items}
+              status={tagMenu.status}
+              onChange={(v, picked) => {
+                setTag(v.trim());
+                setTagEdited(!picked);
+              }}
             />
           </div>
         </Field>
@@ -350,6 +404,52 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
       </div>
     </Dialog>
   );
+}
+
+/**
+ * 版本号的下拉内容。没改过版本号时列出和输入框里的版本同一类的最新版本，改过之后在全部版本里搜索；
+ * 服务器上已有的版本标出来。original 是原容器的镜像，镜像路径没变时标出正在用的版本。
+ */
+function tagSuggestions(
+  tags: TagList | "loading" | null,
+  tag: string,
+  edited: boolean,
+  original: { repo: string; tag: string },
+  repo: string,
+): { items: Suggestion[]; status?: ReactNode } {
+  if (!tags) return { items: [] };
+  const loading = tags === "loading";
+  const list = loading ? null : tags;
+  const current = repo === original.repo ? original.tag || "latest" : undefined;
+  const local = new Set(list?.local);
+  const sub = (v: string) => (v === current ? t("recreate.tagCurrent") : local.has(v) ? t("recreate.tagsLocal") : undefined);
+  const loadingRow = (
+    <span className="flex items-center gap-1.5">
+      <LoaderCircle size={12} className="animate-spin" />
+      {t("recreate.tagsLoading")}
+    </span>
+  );
+  const errorRow = list?.error ? <span className="text-red-600 dark:text-red-400">{errorMessage(list.error)}</span> : undefined;
+
+  if (edited && tag) {
+    const all = list ? [...new Set([...list.remote, ...list.local])] : [];
+    const found = searchTags(all, tag);
+    const items = found.items.map((v) => ({ value: v, sub: sub(v) }));
+    const status = loading
+      ? loadingRow
+      : found.more > 0
+        ? t("recreate.tagsMore", { count: found.more })
+        : items.length
+          ? undefined
+          : (errorRow ?? t("recreate.tagsNoMatch"));
+    return { items, status };
+  }
+
+  if (!list) return { items: [], status: loadingRow };
+  const group = t("recreate.tagsLatest");
+  const items: Suggestion[] = recommend(list.remote, tag).map((v) => ({ value: v, group, sub: sub(v) }));
+  const status = errorRow ?? (list.remote.length && !items.length ? t("recreate.tagsNone") : undefined);
+  return { items, status };
 }
 
 function Banner({ tone, title, children }: { tone: "ok" | "warn" | "error"; title?: string; children: ReactNode }) {

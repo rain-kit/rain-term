@@ -531,6 +531,16 @@ export interface RecreatePlan {
   unsupported: I18nMsg[];
 }
 
+/** 镜像的可用版本，见 src-tauri/src/service/docker.rs。 */
+export interface ImageTags {
+  /** 服务器上已有的版本。 */
+  local: string[];
+  /** 镜像仓库里的全部版本；查询失败时为空。 */
+  remote: string[];
+  /** 查询镜像仓库失败的原因。 */
+  error?: I18nMsg;
+}
+
 /** 交给后端的参数：结构化的数据，不是命令文本。id、imageId、state 是打开弹窗时读到的，后端用来确认期间没被改过。 */
 export interface RecreateInput {
   container: string;
