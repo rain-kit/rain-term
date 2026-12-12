@@ -19,6 +19,7 @@ import {
   LoaderCircle,
   PackageOpen,
   Pencil,
+  Play,
   RotateCw,
   ScrollText,
   Shield,
@@ -35,9 +36,11 @@ import { isDockerfile } from "../lib/dockerfile";
 import { useI18n } from "../lib/i18n";
 import { isLogFile } from "../lib/logfile";
 import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
+import { isShellScript } from "../lib/script";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { AutoSizeEnd, DirSize, FileEntry, I18nMsg, SftpEvent, SftpOpenOptions, Transfer } from "../lib/types";
 import DockerBuild from "./DockerBuild";
+import ScriptRun from "./ScriptRun";
 import { CompressDialog, ExtractDialog } from "./SftpArchive";
 import SftpPreview, { previewable } from "./SftpPreview";
 import type { TabStatus } from "./TabBar";
@@ -203,6 +206,7 @@ function SftpPanel({
   /** 正在预览的文件；edit 是打开时“编辑文本文件”开关的状态，之后改开关不影响已经打开的窗口。 */
   const [previewing, setPreviewing] = useState<{ entry: FileEntry; edit: boolean } | null>(null);
   const [building, setBuilding] = useState<FileEntry | null>(null);
+  const [scripting, setScripting] = useState<FileEntry | null>(null);
   const [compressing, setCompressing] = useState<FileEntry[] | null>(null);
   const [extracting, setExtracting] = useState<FileEntry | null>(null);
   const [overwriting, setOverwriting] = useState<{ paths: string[]; dir: string; names: string[] } | null>(null);
@@ -658,6 +662,9 @@ function SftpPanel({
       ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && isDockerfile(list[0].name)
         ? [{ label: t("sftp.dockerBuild"), icon: <Container size={14} />, onClick: () => setBuilding(list[0]) }]
         : []),
+      ...(list.length === 1 && !isDir(list[0]) && list[0].kind !== "other" && isShellScript(list[0].name)
+        ? [{ label: t("sftp.runScript"), icon: <Play size={14} />, onClick: () => setScripting(list[0]) }]
+        : []),
       archive
         ? { label: t("sftp.extract"), icon: <PackageOpen size={14} />, onClick: () => setExtracting(list[0]) }
         : { label: t("sftp.compress"), icon: <Archive size={14} />, onClick: () => setCompressing(list) },
@@ -953,6 +960,16 @@ function SftpPanel({
         read={(path) => sftpApi.preview(panel.current ?? "", path)}
         onRun={onRunCommand}
         onClose={() => setBuilding(null)}
+      />
+
+      <ScriptRun
+        entry={scripting}
+        name={name}
+        production={!!conn?.production}
+        sudo={connected && !!sudo}
+        read={(path) => sftpApi.preview(panel.current ?? "", path)}
+        onRun={onRunCommand}
+        onClose={() => setScripting(null)}
       />
 
       <Dialog

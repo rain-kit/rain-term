@@ -100,7 +100,7 @@ pub struct SftpToolsConfig {
     pub follow_terminal: bool,
     /// 服务器有 GNU du 时，进入目录自动统计子目录大小；默认关闭
     pub auto_dir_size: bool,
-    /// 预览窗口里可以修改完整读入的文本文件并保存回服务器
+    /// 预览窗口里可以修改完整读入的文本文件并保存回服务器；默认打开
     pub edit_files: bool,
     /// 右键“查看日志”适用的文件后缀，小写、带前导点；为空时不显示这一项
     pub log_suffixes: Vec<String>,
@@ -112,7 +112,7 @@ impl Default for SftpToolsConfig {
             sudo: false,
             follow_terminal: false,
             auto_dir_size: false,
-            edit_files: false,
+            edit_files: true,
             log_suffixes: vec![".log".into(), ".out".into()],
         }
     }
@@ -533,8 +533,8 @@ mod tests {
             serde_yaml::from_str("tools:\n    sftp:\n        sudo: true\n").unwrap();
         assert!(!cfg.tools.sftp.auto_dir_size, "旧配置没有这一项时也默认关闭");
         assert!(
-            !cfg.tools.sftp.edit_files,
-            "旧配置没有 editFiles 时不能编辑"
+            cfg.tools.sftp.edit_files,
+            "旧配置没有 editFiles 时默认可以编辑"
         );
         assert!(!cfg.app.close_to_tray, "关闭窗口默认退出程序");
         assert_eq!(cfg.app.minimize_action, "minimize");
