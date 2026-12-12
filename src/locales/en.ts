@@ -267,7 +267,6 @@ const en: Messages = {
   "docker.hide": "Hide containers",
   "docker.version": "Docker {version}",
   "docker.viaSudo": "via sudo",
-  "docker.refresh": "Refresh",
   "docker.runningOnly": "Running only",
   "docker.showStats": "Show CPU and memory usage",
   "docker.loading": "Reading containers…",

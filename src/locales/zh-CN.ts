@@ -263,7 +263,6 @@ const zhCN = {
   "docker.hide": "隐藏容器",
   "docker.version": "Docker {version}",
   "docker.viaSudo": "通过 sudo 使用",
-  "docker.refresh": "刷新",
   "docker.runningOnly": "只看运行中",
   "docker.showStats": "显示 CPU 和内存占用",
   "docker.loading": "正在读取容器…",

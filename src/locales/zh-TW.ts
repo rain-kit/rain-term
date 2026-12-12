@@ -265,7 +265,6 @@ const zhTW: Messages = {
   "docker.hide": "隱藏容器",
   "docker.version": "Docker {version}",
   "docker.viaSudo": "透過 sudo 使用",
-  "docker.refresh": "重新整理",
   "docker.runningOnly": "只看執行中",
   "docker.showStats": "顯示 CPU 和記憶體用量",
   "docker.loading": "正在讀取容器…",

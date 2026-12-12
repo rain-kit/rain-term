@@ -1,6 +1,6 @@
 [package]
 name = "rain-term"
-version = "1.5.8"
+version = "1.5.9"
 description = "SSH 客户端"
 license = "MIT"
 edition = "2024"

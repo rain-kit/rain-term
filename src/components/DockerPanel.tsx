@@ -1,4 +1,4 @@
-import { Gauge, ListFilter, ListChecks, LoaderCircle, Replace, RotateCw } from "lucide-react";
+import { Gauge, ListFilter, ListChecks, LoaderCircle, Replace } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { dockerApi, errorMessage } from "../lib/api";
 import { useRecreateTasks } from "../lib/dockerRecreate";
@@ -113,7 +113,6 @@ export default function DockerPanel({
   const visible = usePageVisible();
   const [list, setList] = useState<ContainerInfo[] | null>(null);
   const [error, setError] = useState<unknown>(null);
-  const [loading, setLoading] = useState(false);
   const [reload, setReload] = useState(0);
   const [runningOnly, setRunningOnly] = useState(() => loadFlag(RUNNING_KEY));
   const [stats, setStats] = useState(() => loadFlag(STATS_KEY));
@@ -153,7 +152,6 @@ export default function DockerPanel({
     let stop = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = () => {
-      setLoading(true);
       dockerApi
         .list(connId, docker.sudo, stats)
         .then((l) => {
@@ -163,16 +161,13 @@ export default function DockerPanel({
         })
         .catch((e) => !stop && setError(e))
         .finally(() => {
-          if (stop) return;
-          setLoading(false);
-          timer = setTimeout(load, REFRESH_MS);
+          if (!stop) timer = setTimeout(load, REFRESH_MS);
         });
     };
     load();
     return () => {
       stop = true;
       clearTimeout(timer);
-      setLoading(false);
     };
   }, [connId, docker.sudo, stats, visible, reload]);
 
@@ -237,9 +232,6 @@ export default function DockerPanel({
         </IconButton>
         <IconButton label={t("docker.showStats")} size="sm" className={cx(stats && "bg-accent/12 text-accent")} onClick={toggleStats}>
           <Gauge size={15} />
-        </IconButton>
-        <IconButton label={t("docker.refresh")} size="sm" onClick={() => setReload((n) => n + 1)}>
-          <RotateCw size={15} className={cx(loading && "animate-spin")} />
         </IconButton>
       </div>
       <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-1.5 select-none">{body}</div>
