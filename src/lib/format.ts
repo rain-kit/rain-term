@@ -103,6 +103,13 @@ export function formatLogTime(ts: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+/** docker 给出的时间（2024-01-02 10:00:00 +0800 CST）→ 本地时间 2024-01-02 10:00；无法解析时原样返回。 */
+export function formatDockerTime(s: string): string {
+  const m = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:\.\d+)? ([+-]\d{2})(\d{2})/.exec(s.trim());
+  if (!m) return s;
+  return formatTime(new Date(`${m[1]}T${m[2]}${m[3]}:${m[4]}`).getTime() / 1000);
+}
+
 /** 密钥类型：ssh-ed25519 → ED25519，ssh-rsa → RSA 4096，ecdsa-sha2-nistp256 → ECDSA P-256。 */
 export function keyTypeLabel(k: { algorithm: string; bits?: number }): string {
   const a = k.algorithm;

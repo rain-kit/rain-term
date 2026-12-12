@@ -1,22 +1,22 @@
-import { Gauge, ListFilter, ListChecks, LoaderCircle, Replace } from "lucide-react";
+import { Gauge, ListFilter, ListChecks, LoaderCircle, Maximize2, Replace } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { dockerApi, errorMessage } from "../lib/api";
-import { useRecreateTasks } from "../lib/dockerRecreate";
+import { useRecreateTasks, type RecreateTask } from "../lib/dockerRecreate";
 import { formatBytes, formatPercent } from "../lib/format";
-import { useI18n } from "../lib/i18n";
+import { t as translate, useI18n } from "../lib/i18n";
 import type { ContainerInfo, DockerInfo } from "../lib/types";
 import { usePageVisible } from "../lib/visible";
 import { ContextMenu, cx, IconButton, type MenuItem } from "./ui";
 
-/** 侧栏可见时刷新容器列表的间隔。 */
+/** 容器列表可见时刷新的间隔。 */
 const REFRESH_MS = 5000;
-const RUNNING_KEY = "docker.runningOnly";
+export const RUNNING_KEY = "docker.runningOnly";
 const STATS_KEY = "docker.stats";
 
-const loadFlag = (key: string) => localStorage.getItem(key) === "1";
-const saveFlag = (key: string, v: boolean) => localStorage.setItem(key, v ? "1" : "0");
+export const loadFlag = (key: string) => localStorage.getItem(key) === "1";
+export const saveFlag = (key: string, v: boolean) => localStorage.setItem(key, v ? "1" : "0");
 
-const DOT: Record<string, string> = {
+export const DOT: Record<string, string> = {
   running: "bg-emerald-500",
   paused: "bg-amber-500",
   restarting: "animate-pulse bg-amber-500",
@@ -26,11 +26,73 @@ const DOT: Record<string, string> = {
 };
 
 /** 运行中的排在前面，其余保持 docker ps 的顺序（新创建的在前）。 */
-const runningFirst = (list: ContainerInfo[]) =>
+export const runningFirst = (list: ContainerInfo[]) =>
   [...list].sort((a, b) => Number(b.state === "running") - Number(a.state === "running"));
 
-function Note({ children, error }: { children: ReactNode; error?: boolean }) {
+export function Note({ children, error }: { children: ReactNode; error?: boolean }) {
   return <div className={cx("px-1 py-6 text-center leading-relaxed", error ? "text-red-600 dark:text-red-400" : "text-muted")}>{children}</div>;
+}
+
+/** 窗口可见时定时读取，上一次没读完不会再发下一次；deps 变化时立即重新读取，窗口最小化时停止。 */
+export function usePolling<T>(load: () => Promise<T>, deps: unknown[]) {
+  const visible = usePageVisible();
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  useEffect(() => {
+    if (!visible) return;
+    let stop = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const run = () => {
+      load()
+        .then((d) => {
+          if (stop) return;
+          setData(d);
+          setError(null);
+        })
+        .catch((e) => !stop && setError(e))
+        .finally(() => {
+          if (!stop) timer = setTimeout(run, REFRESH_MS);
+        });
+    };
+    run();
+    return () => {
+      stop = true;
+      clearTimeout(timer);
+    };
+  }, [visible, ...deps]);
+  return { data, error };
+}
+
+/** 这个标签的更换镜像任务；每走一步（备份、创建、删除旧容器）都让 reload 加一，用来立即刷新列表。 */
+export function useTabRecreates(tabKey: string) {
+  const tasks = useRecreateTasks().filter((x) => x.tabKey === tabKey);
+  const [reload, setReload] = useState(0);
+  const progress = tasks.map((x) => `${x.container}:${x.steps.filter((s) => s.status !== "wait").length}:${x.end?.type ?? ""}`).join(",");
+  const lastProgress = useRef(progress);
+  useEffect(() => {
+    if (progress === lastProgress.current) return;
+    lastProgress.current = progress;
+    setReload((n) => n + 1);
+  }, [progress]);
+  return { taskOf: (id: string) => tasks.find((x) => x.container === id), reload };
+}
+
+/** 不能更换镜像的原因；可以更换时为空。 */
+export function recreateBlocked(c: ContainerInfo, task?: RecreateTask) {
+  if (c.compose) return translate("docker.recreateCompose", { project: c.compose });
+  if (c.autoRemove) return translate("docker.recreateAutoRemove");
+  if (task && !task.end) return translate("docker.recreating");
+  return undefined;
+}
+
+/** 容器的右键菜单：更换镜像；有任务时可以查看进度和结果。 */
+export function recreateMenu(c: ContainerInfo, task: RecreateTask | undefined, onRecreate: (c: ContainerInfo, view: boolean) => void): MenuItem[] {
+  const reason = recreateBlocked(c, task);
+  const items: MenuItem[] = [
+    { label: translate("docker.recreate"), icon: <Replace size={14} />, disabled: !!reason, title: reason, onClick: () => onRecreate(c, false) },
+  ];
+  if (task) items.push({ label: translate("docker.recreateView"), icon: <ListChecks size={14} />, onClick: () => onRecreate(c, true) });
+  return items;
 }
 
 function ContainerRow({
@@ -98,6 +160,7 @@ export default function DockerPanel({
   selected,
   onSelect,
   onRecreate,
+  onManage,
 }: {
   /** 所在的终端标签，更换镜像的任务按标签保存。 */
   tabKey: string;
@@ -108,68 +171,15 @@ export default function DockerPanel({
   onSelect: (c: ContainerInfo | null) => void;
   /** 打开更换镜像的弹窗；view 为 true 时查看已有任务的进度和结果。 */
   onRecreate: (c: ContainerInfo, view: boolean) => void;
+  /** 打开容器和镜像的管理窗口。 */
+  onManage: () => void;
 }) {
   const { t } = useI18n();
-  const visible = usePageVisible();
-  const [list, setList] = useState<ContainerInfo[] | null>(null);
-  const [error, setError] = useState<unknown>(null);
-  const [reload, setReload] = useState(0);
   const [runningOnly, setRunningOnly] = useState(() => loadFlag(RUNNING_KEY));
   const [stats, setStats] = useState(() => loadFlag(STATS_KEY));
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
-  const tasks = useRecreateTasks().filter((x) => x.tabKey === tabKey);
-  const taskOf = (id: string) => tasks.find((x) => x.container === id);
-
-  // 更换镜像每走一步（备份、创建、删除旧容器）都立即刷新列表。
-  const progress = tasks.map((x) => `${x.container}:${x.steps.filter((s) => s.status !== "wait").length}:${x.end?.type ?? ""}`).join(",");
-  const lastProgress = useRef(progress);
-  useEffect(() => {
-    if (progress === lastProgress.current) return;
-    lastProgress.current = progress;
-    setReload((n) => n + 1);
-  }, [progress]);
-
-  const containerMenu = (c: ContainerInfo): MenuItem[] => {
-    const task = taskOf(c.id);
-    const busy = !!task && !task.end;
-    const reason = c.compose
-      ? t("docker.recreateCompose", { project: c.compose })
-      : c.autoRemove
-        ? t("docker.recreateAutoRemove")
-        : busy
-          ? t("docker.recreating")
-          : undefined;
-    const items: MenuItem[] = [
-      { label: t("docker.recreate"), icon: <Replace size={14} />, disabled: !!reason, title: reason, onClick: () => onRecreate(c, false) },
-    ];
-    if (task) items.push({ label: t("docker.recreateView"), icon: <ListChecks size={14} />, onClick: () => onRecreate(c, true) });
-    return items;
-  };
-
-  // 窗口最小化时停止刷新；上一次没读完不会再发下一次。
-  useEffect(() => {
-    if (!visible) return;
-    let stop = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const load = () => {
-      dockerApi
-        .list(connId, docker.sudo, stats)
-        .then((l) => {
-          if (stop) return;
-          setList(l);
-          setError(null);
-        })
-        .catch((e) => !stop && setError(e))
-        .finally(() => {
-          if (!stop) timer = setTimeout(load, REFRESH_MS);
-        });
-    };
-    load();
-    return () => {
-      stop = true;
-      clearTimeout(timer);
-    };
-  }, [connId, docker.sudo, stats, visible, reload]);
+  const { taskOf, reload } = useTabRecreates(tabKey);
+  const { data: list, error } = usePolling(() => dockerApi.list(connId, docker.sudo, stats), [connId, docker.sudo, stats, reload]);
 
   const toggleRunning = () => {
     setRunningOnly(!runningOnly);
@@ -210,7 +220,7 @@ export default function DockerPanel({
                 active={c.id === selected}
                 recreating={!!task && !task.end}
                 onClick={() => onSelect(c.id === selected ? null : c)}
-                onMenu={(at) => setMenu({ at, items: containerMenu(c) })}
+                onMenu={(at) => setMenu({ at, items: recreateMenu(c, task, onRecreate) })}
               />
             );
           })
@@ -232,6 +242,9 @@ export default function DockerPanel({
         </IconButton>
         <IconButton label={t("docker.showStats")} size="sm" className={cx(stats && "bg-accent/12 text-accent")} onClick={toggleStats}>
           <Gauge size={15} />
+        </IconButton>
+        <IconButton label={t("docker.manage")} size="sm" onClick={onManage}>
+          <Maximize2 size={14} />
         </IconButton>
       </div>
       <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-1.5 select-none">{body}</div>

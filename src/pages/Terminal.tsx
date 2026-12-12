@@ -2,6 +2,7 @@ import { Activity, Container, CopyPlus, FolderOpen, Monitor, PlugZap, SquareTerm
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ConnList from "../components/ConnList";
 import DockerLogs from "../components/DockerLogs";
+import DockerManager from "../components/DockerManager";
 import DockerPanel from "../components/DockerPanel";
 import DockerRecreate, { resultOf } from "../components/DockerRecreate";
 import FileLogs from "../components/FileLogs";
@@ -103,6 +104,8 @@ export default function Terminal({
   const [recreate, setRecreate] = useState<{ tabKey: string; id: string; name: string } | null>(null);
   const recreateRef = useRef(recreate);
   recreateRef.current = recreate;
+  /** 打开着容器管理窗口的标签。 */
+  const [manage, setManage] = useState<string | null>(null);
 
   const [position, setPosition] = useState<PanelPosition>(() =>
     localStorage.getItem(POSITION_KEY) === "bottom" ? "bottom" : "right",
@@ -217,6 +220,7 @@ export default function Terminal({
       removeTabTasks(k);
     });
     if (recreate && gone.has(recreate.tabKey)) setRecreate(null);
+    if (manage && gone.has(manage)) setManage(null);
     setTabs((list) => list.filter((x) => !gone.has(x.key)));
     if (active && gone.has(active)) {
       // 优先切到右边最近的剩余标签，没有时切到左边的。
@@ -358,6 +362,11 @@ export default function Terminal({
   };
 
   const recreateTab = recreate ? tabs.find((x) => x.key === recreate.tabKey) : undefined;
+  const manageTab = manage ? tabs.find((x) => x.key === manage) : undefined;
+  // 断开或 Docker 不可用时关掉管理窗口，重连后不会自己再弹出来。
+  useEffect(() => {
+    if (manage && !manageTab?.docker) setManage(null);
+  }, [manage, manageTab?.docker]);
   const closeOne = closing.length === 1 ? closing[0] : null;
   const closeName = <span className="font-medium text-ink">{closeOne && title(closeOne)}</span>;
 
@@ -515,6 +524,7 @@ export default function Terminal({
                     selected={panelTab.logs?.kind === "docker" ? panelTab.logs.id : undefined}
                     onSelect={(c) => update(panelTab.key, { logs: c ? { kind: "docker", id: c.id, name: c.name } : undefined })}
                     onRecreate={(c, view) => openRecreate(panelTab.key, c, view)}
+                    onManage={() => setManage(panelTab.key)}
                   />
                 )}
                 {panel === "sftp" && panelTab && !panelTab.sftp && (
@@ -553,6 +563,15 @@ export default function Terminal({
               danger
               onConfirm={() => remove(closing.map((x) => x.key))}
               onClose={() => setClosing([])}
+            />
+            <DockerManager
+              open={!!manageTab}
+              tabKey={manageTab?.key ?? ""}
+              connId={manageTab?.connId ?? ""}
+              connName={manageTab ? title(manageTab) : ""}
+              docker={manageTab?.docker}
+              onRecreate={(c, view) => manageTab && openRecreate(manageTab.key, c, view)}
+              onClose={() => setManage(null)}
             />
             <DockerRecreate
               target={recreateTab ? recreate : null}

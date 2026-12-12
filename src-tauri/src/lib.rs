@@ -111,6 +111,7 @@ pub fn run() {
             commands::monitor::monitor_close,
             commands::docker::docker_detect,
             commands::docker::docker_list,
+            commands::docker::docker_images,
             commands::docker::docker_logs_open,
             commands::docker::docker_logs_close,
             commands::docker::docker_recreate_plan,

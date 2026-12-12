@@ -498,10 +498,33 @@ export interface ContainerInfo {
   cpu?: number;
   /** 字节。 */
   mem?: number;
+  /** 内存上限，字节；没有限制时是服务器的内存总量。 */
+  memLimit?: number;
   /** docker compose 的项目名，compose 管理的容器不能更换镜像。 */
   compose?: string;
+  /** docker compose 的服务名。 */
+  composeService?: string;
+  /** 执行 docker compose 时的工作目录。 */
+  composeDir?: string;
+  /** docker compose 用的配置文件。 */
+  composeFiles?: string[];
   /** 用 --rm 创建，不能更换镜像。 */
   autoRemove?: boolean;
+}
+
+/** 服务器上的镜像；同一个镜像有多个名称时每个名称一项。 */
+export interface ImageInfo {
+  /** 完整的镜像 ID，如 sha256:...。 */
+  id: string;
+  /** 没有名称的镜像是 <none>。 */
+  repository: string;
+  tag: string;
+  /** 字节。 */
+  size?: number;
+  /** docker 给出的创建时间原文。 */
+  created: string;
+  /** 用这个镜像创建的容器名，包括已停止的。 */
+  containers: string[];
 }
 
 /** 容器原来的运行状态，暂停的按运行中处理。 */

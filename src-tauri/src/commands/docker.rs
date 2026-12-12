@@ -5,7 +5,7 @@ use crate::app::AppState;
 use crate::core::docker_run::{Input, Plan, RunEvent};
 use crate::error::ApiResult;
 use crate::service::docker::{
-    Container, DockerStatus, ImageTags, LogEvent, LogSink, RecreateSink,
+    Container, DockerStatus, Image, ImageTags, LogEvent, LogSink, RecreateSink,
 };
 
 type S<'a> = State<'a, AppState>;
@@ -25,6 +25,12 @@ pub async fn docker_list(
     stats: bool,
 ) -> ApiResult<Vec<Container>> {
     s.docker.list(&conn_id, sudo, stats).await
+}
+
+/// 列出服务器上的全部镜像，以及各自被哪些容器使用。
+#[tauri::command]
+pub async fn docker_images(s: S<'_>, conn_id: String, sudo: bool) -> ApiResult<Vec<Image>> {
+    s.docker.images(&conn_id, sudo).await
 }
 
 /// 显示容器最近 tail 行日志并跟随新输出，返回日志会话 ID；日志推到 on_event。

@@ -19,6 +19,7 @@ import type {
   FontFamily,
   HostKeyPrompt,
   I18nMsg,
+  ImageInfo,
   ImageTags,
   ImportResult,
   KeyImportReq,
@@ -270,6 +271,7 @@ export const monitorApi = {
 export const dockerApi = {
   detect: (connId: string) => invoke<DockerStatus>("docker_detect", { connId }),
   list: (connId: string, sudo: boolean, stats: boolean) => invoke<ContainerInfo[]>("docker_list", { connId, sudo, stats }),
+  images: (connId: string, sudo: boolean) => invoke<ImageInfo[]>("docker_images", { connId, sudo }),
   /** 显示最近 tail 行并跟随新输出，返回日志会话 ID。 */
   logsOpen: (connId: string, container: string, tail: number, sudo: boolean, onEvent: (e: DockerLogEvent) => void) => {
     const ch = new Channel<DockerLogEvent>();

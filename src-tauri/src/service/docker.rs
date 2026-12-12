@@ -38,6 +38,9 @@ const MAX_TAIL: u32 = 10000;
 const REGISTRY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(30);
 const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+const COMPOSE_SERVICE_LABEL: &str = "com.docker.compose.service";
+const COMPOSE_DIR_LABEL: &str = "com.docker.compose.project.working_dir";
+const COMPOSE_FILES_LABEL: &str = "com.docker.compose.project.config_files";
 
 /// 检测脚本，从标准输入交给 sh 执行，不受用户登录 shell（如 fish）语法的影响。
 const DETECT: &str = r##"LC_ALL=C; export LC_ALL
@@ -88,12 +91,42 @@ pub struct Container {
     /// 内存占用，字节。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mem: Option<u64>,
+    /// 内存上限，字节；没有限制时是服务器的内存总量。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_limit: Option<u64>,
     /// docker compose 的项目名，compose 管理的容器不能更换镜像。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compose: Option<String>,
+    /// docker compose 的服务名。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose_service: Option<String>,
+    /// 执行 docker compose 时的工作目录。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose_dir: Option<String>,
+    /// docker compose 用的配置文件。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub compose_files: Vec<String>,
     /// 用 --rm 创建，停止时会被自动删除，不能更换镜像。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_remove: bool,
+}
+
+/// 服务器上的镜像；同一个镜像有多个名称时每个名称一项。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Image {
+    /// 完整的镜像 ID，如 sha256:...。
+    pub id: String,
+    /// 没有名称的镜像是 <none>。
+    pub repository: String,
+    pub tag: String,
+    /// 字节；读不出时为空。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// 创建时间，docker 给出的原文。
+    pub created: String,
+    /// 用这个镜像创建的容器名，包括已停止的。
+    pub containers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -202,6 +235,16 @@ impl DockerService {
         let (lease, _) = self.lease(conn_id)?;
         let out = exec(&lease.client, &list_script(sudo, stats), LIST_TIMEOUT).await?;
         parse_list(&out).map_err(|e| match e {
+            Bad::Docker(cause) if !cause.is_empty() => error::DOCKER_FAILED.cause(cause),
+            _ => error::DOCKER_FAILED.err(),
+        })
+    }
+
+    /// 列出服务器上的全部镜像，以及各自被哪些容器使用。
+    pub async fn images(&self, conn_id: &str, sudo: bool) -> ApiResult<Vec<Image>> {
+        let (lease, _) = self.lease(conn_id)?;
+        let out = exec(&lease.client, &images_script(sudo), LIST_TIMEOUT).await?;
+        parse_images(&out).map_err(|e| match e {
             Bad::Docker(cause) if !cause.is_empty() => error::DOCKER_FAILED.cause(cause),
             _ => error::DOCKER_FAILED.err(),
         })
@@ -741,9 +784,9 @@ if ! out=$({d} ps -a --no-trunc --format '{{{{json .}}}}' 2>&1); then echo '#err
 echo '#ps'; printf '%s\n' "$out"
 "##
     );
-    // docker ps 没有 --rm 的信息，另外读一次。
+    // docker ps 没有 --rm 的信息，标签又用逗号拼在一起（compose 的配置文件之间也用逗号分隔），另外读一次。
     s.push_str(&format!(
-        "echo '#rm'; ids=$({d} ps -aq --no-trunc 2>/dev/null); [ -z \"$ids\" ] || {d} inspect --type container --format '{{{{.Id}}}} {{{{.HostConfig.AutoRemove}}}}' $ids 2>/dev/null\n"
+        "echo '#inspect'; ids=$({d} ps -aq --no-trunc 2>/dev/null); [ -z \"$ids\" ] || {d} inspect --type container --format '{{{{.Id}}}} {{{{.HostConfig.AutoRemove}}}} {{{{json .Config.Labels}}}}' $ids 2>/dev/null\n"
     ));
     if stats {
         s.push_str(&format!(
@@ -794,16 +837,24 @@ fn parse_list(text: &str) -> Result<Vec<Container>, Bad> {
     let mut stats: Vec<StatsLine> = Vec::new();
     let mut error: Vec<&str> = Vec::new();
     let mut auto_remove: HashSet<&str> = HashSet::new();
+    let mut labels: HashMap<&str, HashMap<String, String>> = HashMap::new();
     for line in text.lines() {
-        if let m @ ("#ps" | "#stats" | "#rm" | "#error") = line.trim_end() {
+        if let m @ ("#ps" | "#stats" | "#inspect" | "#error") = line.trim_end() {
             section = m;
             continue;
         }
         match section {
             "#error" if !line.trim().is_empty() => error.push(line.trim()),
-            "#rm" => {
-                if let Some((id, "true")) = line.trim().split_once(' ') {
+            "#inspect" => {
+                let mut parts = line.trim().splitn(3, ' ');
+                let (Some(id), Some(rm)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                if rm == "true" {
                     auto_remove.insert(id);
+                }
+                if let Some(Ok(Some(map))) = parts.next().map(serde_json::from_str) {
+                    labels.insert(id, map);
                 }
             }
             "#ps" => {
@@ -829,12 +880,25 @@ fn parse_list(text: &str) -> Result<Vec<Container>, Bad> {
     }
     for c in &mut list {
         c.auto_remove = auto_remove.contains(c.id.as_str());
+        if let Some(l) = labels.get(c.id.as_str()) {
+            let get = |k: &str| l.get(k).filter(|v| !v.is_empty()).cloned();
+            c.compose = get(COMPOSE_LABEL);
+            if c.compose.is_some() {
+                c.compose_service = get(COMPOSE_SERVICE_LABEL);
+                c.compose_dir = get(COMPOSE_DIR_LABEL);
+                c.compose_files = get(COMPOSE_FILES_LABEL)
+                    .map(|v| v.split(',').map(String::from).collect())
+                    .unwrap_or_default();
+            }
+        }
         if let Some(s) = stats
             .iter()
             .find(|s| s.name == c.name || (!s.id.is_empty() && c.id.starts_with(&s.id)))
         {
             c.cpu = s.cpu.trim().trim_end_matches('%').parse().ok();
-            c.mem = s.mem.split('/').next().and_then(parse_size);
+            let mut mem = s.mem.split('/');
+            c.mem = mem.next().and_then(parse_size);
+            c.mem_limit = mem.next().and_then(parse_size).filter(|&n| n > 0);
         }
     }
     Ok(list)
@@ -846,12 +910,17 @@ fn container(p: PsLine) -> Container {
     } else {
         p.state.to_ascii_lowercase()
     };
-    let compose = p.labels.split(',').find_map(|kv| {
-        kv.strip_prefix(COMPOSE_LABEL)
-            .and_then(|v| v.strip_prefix('='))
-            .filter(|v| !v.is_empty())
-            .map(String::from)
-    });
+    // 读不到 docker inspect 时的后备，值里含逗号的标签（如配置文件）在这里拆不对。
+    let label = |key: &str| {
+        p.labels.split(',').find_map(|kv| {
+            kv.strip_prefix(key)
+                .and_then(|v| v.strip_prefix('='))
+                .filter(|v| !v.is_empty())
+                .map(String::from)
+        })
+    };
+    let compose = label(COMPOSE_LABEL);
+    let compose_service = compose.as_ref().and_then(|_| label(COMPOSE_SERVICE_LABEL));
     Container {
         // 用过旧版 --link 时 Names 里会有多个名字，第一个是容器自己的。
         name: p.names.split(',').next().unwrap_or_default().to_string(),
@@ -863,9 +932,86 @@ fn container(p: PsLine) -> Container {
         created: p.created_at,
         cpu: None,
         mem: None,
+        mem_limit: None,
         compose,
+        compose_service,
+        compose_dir: None,
+        compose_files: Vec::new(),
         auto_remove: false,
     }
+}
+
+/// 列镜像的脚本，另外读出每个容器用的镜像 ID；docker image ls 失败时输出 #error 和报错原文。
+fn images_script(sudo: bool) -> String {
+    let d = docker(sudo);
+    format!(
+        r##"LC_ALL=C; export LC_ALL
+if ! out=$({d} image ls --no-trunc --format '{{{{json .}}}}' 2>&1); then echo '#error'; printf '%s\n' "$out" | head -n 5; exit 0; fi
+echo '#images'; printf '%s\n' "$out"
+echo '#used'; ids=$({d} ps -aq --no-trunc 2>/dev/null); [ -z "$ids" ] || {d} inspect --type container --format '{{{{.Image}}}} {{{{.Name}}}}' $ids 2>/dev/null
+"##
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct ImageLine {
+    #[serde(rename = "ID")]
+    id: String,
+    repository: String,
+    tag: String,
+    size: String,
+    created_at: String,
+}
+
+fn parse_images(text: &str) -> Result<Vec<Image>, Bad> {
+    let mut section = "";
+    let mut list = Vec::new();
+    let mut error: Vec<&str> = Vec::new();
+    let mut used: HashMap<&str, Vec<String>> = HashMap::new();
+    for line in text.lines() {
+        if let m @ ("#images" | "#used" | "#error") = line.trim_end() {
+            section = m;
+            continue;
+        }
+        match section {
+            "#error" if !line.trim().is_empty() => error.push(line.trim()),
+            "#images" => {
+                if let Ok(i) = serde_json::from_str::<ImageLine>(line)
+                    && !i.id.is_empty()
+                {
+                    list.push(Image {
+                        id: i.id,
+                        repository: i.repository,
+                        tag: i.tag,
+                        size: parse_size(&i.size),
+                        created: i.created_at,
+                        containers: Vec::new(),
+                    });
+                }
+            }
+            "#used" => {
+                if let Some((id, name)) = line.trim().split_once(' ') {
+                    used.entry(id)
+                        .or_default()
+                        .push(name.trim_start_matches('/').to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !error.is_empty() || section == "#error" {
+        return Err(Bad::Docker(error.join("\n")));
+    }
+    if section.is_empty() {
+        return Err(Bad::Invalid);
+    }
+    for i in &mut list {
+        if let Some(names) = used.get(i.id.as_str()) {
+            i.containers = names.clone();
+        }
+    }
+    Ok(list)
 }
 
 /// 旧版 docker ps 没有 State，从 Status 推断。
@@ -1036,6 +1182,7 @@ mod tests {
         assert_eq!(list[0].ports, "0.0.0.0:80->80/tcp");
         assert_eq!(list[0].cpu, Some(12.5));
         assert_eq!(list[0].mem, Some((12.5 * 1024.0 * 1024.0) as u64));
+        assert_eq!(list[0].mem_limit, Some((7.6 * 1024.0 * 1024.0 * 1024.0) as u64));
         assert_eq!(list[1].name, "cache", "只取第一个名字");
         assert_eq!(list[1].state, "exited", "没有 State 时从 Status 推断");
         assert_eq!(list[1].cpu, None);
@@ -1049,19 +1196,67 @@ mod tests {
     }
 
     #[test]
+    fn parses_images() {
+        let text = concat!(
+            "#images\n",
+            r#"{"Containers":"N/A","CreatedAt":"2024-01-02 10:00:00 +0800 CST","ID":"sha256:aaa","Repository":"nginx","Size":"187MB","Tag":"1.25"}"#,
+            "\n",
+            r#"{"CreatedAt":"2024-01-01 09:00:00 +0800 CST","ID":"sha256:aaa","Repository":"nginx","Size":"187MB","Tag":"latest"}"#,
+            "\n",
+            r#"{"ID":"sha256:bbb","Repository":"<none>","Size":"1.5GB","Tag":"<none>"}"#,
+            "\nnot json\n#used\nsha256:aaa /web\nsha256:aaa /web2\nsha256:ccc /gone\n",
+        );
+        let list = parse_images(text).unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].repository, "nginx");
+        assert_eq!(list[0].tag, "1.25");
+        assert_eq!(list[0].size, Some(187_000_000));
+        assert_eq!(list[0].containers, vec!["web", "web2"]);
+        assert_eq!(list[1].containers, vec!["web", "web2"], "同一个镜像的每个名称都算");
+        assert_eq!(list[2].repository, "<none>");
+        assert!(list[2].containers.is_empty());
+
+        assert_eq!(parse_images("#images\n#used\n").unwrap(), vec![], "没有镜像");
+        assert_eq!(parse_images("").unwrap_err(), Bad::Invalid);
+        assert_eq!(
+            parse_images("#error\npermission denied\n").unwrap_err(),
+            Bad::Docker("permission denied".into())
+        );
+        let s = images_script(true);
+        assert!(s.contains("sudo -n docker image ls --no-trunc --format '{{json .}}'"));
+        assert!(s.contains("--format '{{.Image}} {{.Name}}' $ids"));
+    }
+
+    #[test]
     fn parses_compose_and_auto_remove() {
         let text = concat!(
             "#ps\n",
             r#"{"ID":"aaa111","Names":"web","Labels":"com.docker.compose.service=web,com.docker.compose.project=site"}"#,
             "\n",
             r#"{"ID":"bbb222","Names":"tmp","Labels":"a=b"}"#,
-            "\n#rm\naaa111 false\nbbb222 true\n",
+            "\n#inspect\naaa111 false null\nbbb222 true {\"a\":\"b\"}\n",
         );
         let list = parse_list(text).unwrap();
         assert_eq!(list[0].compose.as_deref(), Some("site"));
+        assert_eq!(list[0].compose_service.as_deref(), Some("web"), "读不到 inspect 的标签时用 docker ps 的");
+        assert!(list[0].compose_files.is_empty());
         assert!(!list[0].auto_remove);
         assert_eq!(list[1].compose, None);
         assert!(list[1].auto_remove);
+
+        let text = concat!(
+            "#ps\n",
+            r#"{"ID":"aaa111","Names":"app-web-1","Labels":"com.docker.compose.project=app"}"#,
+            "\n#inspect\n",
+            r#"aaa111 false {"com.docker.compose.project":"app","com.docker.compose.service":"web","com.docker.compose.project.working_dir":"/srv/app","com.docker.compose.project.config_files":"/srv/app/compose.yaml,/srv/app/compose.prod.yaml"}"#,
+            "\n",
+        );
+        let c = &parse_list(text).unwrap()[0];
+        assert_eq!(c.compose.as_deref(), Some("app"));
+        assert_eq!(c.compose_service.as_deref(), Some("web"));
+        assert_eq!(c.compose_dir.as_deref(), Some("/srv/app"));
+        assert_eq!(c.compose_files, vec!["/srv/app/compose.yaml", "/srv/app/compose.prod.yaml"]);
+        assert!(list_script(false, false).contains("{{.HostConfig.AutoRemove}} {{json .Config.Labels}}' $ids"));
     }
 
     #[test]
