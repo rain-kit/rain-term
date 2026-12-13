@@ -135,6 +135,41 @@ pub fn find_credential(config: &str, registry: &str) -> Lookup {
     Lookup { helper, stored }
 }
 
+/// config.json 里记着登录过的仓库地址，按名称排序；Docker Hub 写作 docker.io。
+/// 用 credsStore 保存密码时 auths 里只留一项空的，也算登录过。
+pub fn logged_in(config: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<Value>(config) else {
+        return Vec::new();
+    };
+    let store = v["credsStore"].as_str().is_some_and(valid_helper);
+    let auths = v["auths"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, e)| store || entry_credential(e).is_some())
+        .map(|(k, _)| k);
+    let helpers = v["credHelpers"].as_object().into_iter().flat_map(|m| m.keys());
+    let mut out: Vec<String> = auths
+        .chain(helpers)
+        .map(|k| host_of(k))
+        .filter(|h| !h.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 去掉协议和路径后的仓库地址；Docker Hub 的几种写法都算 docker.io。
+fn host_of(key: &str) -> String {
+    let k = key.trim();
+    let k = k
+        .strip_prefix("https://")
+        .or_else(|| k.strip_prefix("http://"))
+        .unwrap_or(k);
+    let k = k.split('/').next().unwrap_or_default().to_ascii_lowercase();
+    if is_hub_alias(&k) { DOCKER_HUB.to_string() } else { k }
+}
+
 /// 凭据助手的名字会拼进命令 docker-credential-<helper>，只允许这些字符。
 pub fn valid_helper(h: &str) -> bool {
     !h.is_empty()
@@ -177,17 +212,7 @@ pub fn parse_helper_output(out: &str) -> Option<Credential> {
 
 /// config.json 里的地址写法不统一，去掉协议和路径后比较；Docker Hub 的几种写法都算同一个。
 fn same_registry(key: &str, registry: &str) -> bool {
-    let k = key.trim();
-    let k = k
-        .strip_prefix("https://")
-        .or_else(|| k.strip_prefix("http://"))
-        .unwrap_or(k);
-    let k = k.split('/').next().unwrap_or_default().to_ascii_lowercase();
-    if is_hub_alias(&k) {
-        registry == DOCKER_HUB
-    } else {
-        k == registry
-    }
+    host_of(key) == registry
 }
 
 fn entry_credential(e: &Value) -> Option<Credential> {
@@ -748,6 +773,14 @@ mod tests {
         assert_eq!(find_credential(&with_store, "ghcr.io").helper.as_deref(), Some("gh"), "credHelpers 优先");
         assert_eq!(find_credential(&with_store, "docker.io").helper.as_deref(), Some("pass"));
         assert_eq!(find_credential("not json", "docker.io"), Lookup::default());
+
+        assert_eq!(
+            logged_in(&config),
+            vec!["acr.example.com", "bad.example.com", "docker.io", "harbor.local:5000", "tok.example.com", "xxx.ecr.aws"],
+            "没有凭据的空项不算"
+        );
+        assert_eq!(logged_in(&with_store), vec!["ghcr.io"]);
+        assert!(logged_in("").is_empty());
 
         assert_eq!(helper_key("docker.io"), "https://index.docker.io/v1/");
         assert_eq!(helper_key("ghcr.io"), "ghcr.io");

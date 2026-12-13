@@ -115,6 +115,7 @@ pub fn run() {
             commands::docker::docker_pull,
             commands::docker::docker_push,
             commands::docker::docker_transfer_cancel,
+            commands::docker::docker_registry_logins,
             commands::docker::docker_logs_open,
             commands::docker::docker_logs_close,
             commands::docker::docker_recreate_plan,

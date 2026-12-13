@@ -65,6 +65,12 @@ pub async fn docker_push(
     s.docker.push(&conn_id, source.trim(), target.trim(), sudo, transfer_sink(on_event))
 }
 
+/// 服务器上用 docker login 登录过的仓库地址，Docker Hub 写作 docker.io。
+#[tauri::command]
+pub async fn docker_registry_logins(s: S<'_>, conn_id: String, sudo: bool) -> ApiResult<Vec<String>> {
+    s.docker.logins(&conn_id, sudo).await
+}
+
 /// 取消拉取或推送；返回任务是否还在进行。
 #[tauri::command]
 pub async fn docker_transfer_cancel(s: S<'_>, id: String) -> ApiResult<bool> {

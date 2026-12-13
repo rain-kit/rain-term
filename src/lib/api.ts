@@ -287,6 +287,8 @@ export const dockerApi = {
     ch.onmessage = onEvent;
     return invoke<string>("docker_push", { connId, source, target, sudo, onEvent: ch });
   },
+  /** 服务器上用 docker login 登录过的仓库地址，Docker Hub 写作 docker.io。 */
+  registryLogins: (connId: string, sudo: boolean) => invoke<string[]>("docker_registry_logins", { connId, sudo }),
   /** 取消拉取或推送，返回任务是否还在进行。 */
   transferCancel: (id: string) => invoke<boolean>("docker_transfer_cancel", { id }),
   /** 显示最近 tail 行并跟随新输出，返回日志会话 ID。 */

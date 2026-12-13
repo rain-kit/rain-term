@@ -707,6 +707,14 @@ impl DockerService {
         })
     }
 
+    /// 服务器上用 docker login 登录过的仓库地址，Docker Hub 写作 docker.io；只读地址，不读凭据。
+    pub async fn logins(&self, conn_id: &str, sudo: bool) -> ApiResult<Vec<String>> {
+        let (lease, _) = self.lease(conn_id)?;
+        let script = format!("LC_ALL=C; export LC_ALL\n{}\n", config_script(sudo));
+        let out = exec(&lease.client, &script, HELPER_TIMEOUT).await?;
+        Ok(registry::logged_in(&out))
+    }
+
     /// 在后台拉取镜像，返回任务 ID；进度和结果推到 sink。
     pub fn pull(self: &Arc<Self>, conn_id: &str, image: &str, sudo: bool, sink: TransferSink) -> ApiResult<String> {
         check_image(image)?;
@@ -1212,12 +1220,7 @@ fn parse_plan(text: &str) -> Result<Plan, Bad> {
 fn tags_script(sudo: bool, repo: &str) -> String {
     let d = docker(sudo);
     let r = docker_run::quote(repo);
-    let cat = r#"cat "${DOCKER_CONFIG:-$HOME/.docker}/config.json" 2>/dev/null"#;
-    let config = if sudo {
-        format!("sudo -n sh -c '{cat}'")
-    } else {
-        cat.to_string()
-    };
+    let config = config_script(sudo);
     format!(
         r##"LC_ALL=C; export LC_ALL
 echo '#local'
@@ -1228,6 +1231,16 @@ echo '#config'
 {config}
 "##
     )
+}
+
+/// 输出 docker login 保存凭据的 config.json；用 sudo 时以 root 身份读，和 sudo docker 用的是同一份。
+fn config_script(sudo: bool) -> String {
+    let cat = r#"cat "${DOCKER_CONFIG:-$HOME/.docker}/config.json" 2>/dev/null"#;
+    if sudo {
+        format!("sudo -n sh -c '{cat}'")
+    } else {
+        cat.to_string()
+    }
 }
 
 struct TagsOutput<'a> {
