@@ -364,7 +364,7 @@ let rowSeq = 0;
 const toRows = (options: string[][]) => options.map((o) => ({ key: ++rowSeq, text: joinWords(o) }));
 
 /** 镜像的可用版本；error 是查询镜像仓库失败的原因，服务器已有的版本照常列出。 */
-type TagList = { local: string[]; remote: string[]; error?: unknown };
+export type TagList = { local: string[]; remote: string[]; error?: unknown };
 
 /** 查到的版本按连接和镜像路径缓存一段时间，重新打开弹窗时不用再等。 */
 const TAGS_TTL = 5 * 60 * 1000;
@@ -373,7 +373,7 @@ const tagsCache = new Map<string, { at: number; data: TagList }>();
 const TAGS_DEBOUNCE = 500;
 
 /** 镜像路径的可用版本；ready 之前不查询。 */
-function useImageTags(connId: string, sudo: boolean | undefined, repo: string, ready: boolean) {
+export function useImageTags(connId: string, sudo: boolean | undefined, repo: string, ready: boolean) {
   const [tags, setTags] = useState<TagList | "loading" | null>(null);
   const queried = useRef(false);
   useEffect(() => {
@@ -466,7 +466,7 @@ function ImageField(o: {
 }
 
 /** 只读的命令预览，带复制按钮。 */
-function Preview({ text }: { text: string }) {
+export function Preview({ text }: { text: string }) {
   const { t } = useI18n();
   const toast = useToast();
   return (
@@ -701,7 +701,7 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
  * 版本号的下拉内容。没改过版本号时列出和输入框里的版本同一类的最新版本，改过之后在全部版本里搜索；
  * 服务器上已有的版本标出来。original 是原容器的镜像，镜像路径没变时标出正在用的版本。
  */
-function tagSuggestions(
+export function tagSuggestions(
   tags: TagList | "loading" | null,
   tag: string,
   edited: boolean,

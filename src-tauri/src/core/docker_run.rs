@@ -8,6 +8,7 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::docker_pull::{Layers, PullUpdate};
 use crate::i18n::Msg;
 
 /// 容器原来的运行状态；暂停的按运行中处理，换完是运行状态。
@@ -1193,8 +1194,7 @@ pub struct Parser {
     out: Vec<u8>,
     err: Vec<u8>,
     step: Option<Step>,
-    layers: BTreeMap<String, bool>,
-    progress: (u32, u32),
+    layers: Layers,
     nets: (u32, u32),
     reason: VecDeque<String>,
     in_logs: bool,
@@ -1206,7 +1206,7 @@ pub struct Parser {
     done: bool,
 }
 
-fn clip(s: &str) -> String {
+pub(crate) fn clip(s: &str) -> String {
     let s = s.trim_end();
     match s.char_indices().nth(MAX_TEXT) {
         Some((i, _)) => format!("{}…", &s[..i]),
@@ -1214,7 +1214,7 @@ fn clip(s: &str) -> String {
     }
 }
 
-fn push_limited(q: &mut VecDeque<String>, line: String, max: usize) {
+pub(crate) fn push_limited(q: &mut VecDeque<String>, line: String, max: usize) {
     if q.len() == max {
         q.pop_front();
     }
@@ -1229,8 +1229,7 @@ impl Parser {
             out: Vec::new(),
             err: Vec::new(),
             step: None,
-            layers: BTreeMap::new(),
-            progress: (0, 0),
+            layers: Layers::default(),
             nets: (0, networks),
             reason: VecDeque::new(),
             in_logs: false,
@@ -1282,7 +1281,13 @@ impl Parser {
             if self.in_logs {
                 push_limited(&mut self.logs, clip(line), MAX_LOGS);
             } else if self.step == Some(Step::Pull) {
-                self.pull_line(line, out);
+                match self.layers.line(line) {
+                    Some(PullUpdate::Progress { done, total }) => {
+                        out.push(Signal::Event(RunEvent::Progress { done, total }))
+                    }
+                    Some(PullUpdate::UpToDate) => out.push(Signal::Event(RunEvent::UpToDate)),
+                    None => {}
+                }
             }
             return;
         };
@@ -1330,35 +1335,6 @@ impl Parser {
             "leftover" => self.leftover = true,
             "done" => self.done = true,
             _ => {}
-        }
-    }
-
-    /// docker pull 的输出：`<层ID>: Pulling fs layer` 和 `Already exists` 计入总层数，
-    /// `Pull complete` 和 `Already exists` 计入已完成的层数。
-    fn pull_line(&mut self, line: &str, out: &mut Vec<Signal>) {
-        if line.starts_with("Status: Image is up to date") {
-            out.push(Signal::Event(RunEvent::UpToDate));
-            return;
-        }
-        let Some((id, status)) = line.split_once(": ") else {
-            return;
-        };
-        if !(12..=64).contains(&id.len()) || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return;
-        }
-        if status.starts_with("Pull complete") || status.starts_with("Already exists") {
-            self.layers.insert(id.to_string(), true);
-        } else {
-            self.layers.entry(id.to_string()).or_insert(false);
-        }
-        let done = self.layers.values().filter(|&&d| d).count() as u32;
-        let p = (done, self.layers.len() as u32);
-        if p != self.progress {
-            self.progress = p;
-            out.push(Signal::Event(RunEvent::Progress {
-                done: p.0,
-                total: p.1,
-            }));
         }
     }
 

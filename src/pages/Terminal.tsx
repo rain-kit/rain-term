@@ -18,6 +18,7 @@ import TabBar, { type TabStatus } from "../components/TabBar";
 import TerminalView from "../components/TerminalView";
 import { Button, Confirm, cx, Empty, IconButton, type MenuItem } from "../components/ui";
 import { dockerApi, events, workspaceApi } from "../lib/api";
+import { removeTabPulls } from "../lib/dockerPull";
 import { findTask, recreateTarget, removeTabTasks, removeTask, type RecreateTarget, type RecreateTask } from "../lib/dockerRecreate";
 import { defaultTab, isIncognito } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -218,6 +219,7 @@ export default function Terminal({
       handlerCache.current.delete(k);
       dockerGen.current.delete(k);
       removeTabTasks(k);
+      removeTabPulls(k);
     });
     if (recreate && gone.has(recreate.tabKey)) setRecreate(null);
     if (manage && gone.has(manage)) setManage(null);

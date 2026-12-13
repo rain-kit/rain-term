@@ -1,12 +1,14 @@
-import { Boxes, ChevronRight, Container, Layers, ListChecks, ListFilter, LoaderCircle, Replace, Search } from "lucide-react";
+import { Boxes, ChevronRight, Container, Download, Layers, ListChecks, ListFilter, LoaderCircle, Replace, Search } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { dockerApi, errorMessage } from "../lib/api";
 import { formatBytes, formatDockerTime, formatPercent } from "../lib/format";
+import { usePulls } from "../lib/dockerPull";
 import type { RecreateTask } from "../lib/dockerRecreate";
 import { useI18n } from "../lib/i18n";
 import type { ContainerInfo, DockerInfo } from "../lib/types";
 import { DOT, loadFlag, Note, recreateBlocked, recreateMenu, RUNNING_KEY, runningFirst, saveFlag, usePolling, useTabRecreates } from "./DockerPanel";
-import { ContextMenu, cx, Dialog, IconButton, Input, Tag, type MenuItem } from "./ui";
+import { PullDialog, PullList } from "./DockerPull";
+import { Button, ContextMenu, cx, Dialog, IconButton, Input, Tag, type MenuItem } from "./ui";
 
 type Page = "containers" | "compose" | "images";
 
@@ -199,10 +201,13 @@ function ContainersPage({
   );
 }
 
-function ImagesPage({ connId, docker }: { connId: string; docker: DockerInfo }) {
+function ImagesPage({ tabKey, connId, docker }: { tabKey: string; connId: string; docker: DockerInfo }) {
   const { t } = useI18n();
   const [q, setQ] = useState("");
-  const { data: list, error } = usePolling(() => dockerApi.images(connId, docker.sudo), [connId, docker.sudo]);
+  const [pulling, setPulling] = useState(false);
+  // 拉取结束后立即刷新列表。
+  const { finished } = usePulls();
+  const { data: list, error } = usePolling(() => dockerApi.images(connId, docker.sudo), [connId, docker.sudo, finished]);
 
   const kw = q.trim().toLowerCase();
   const shown = (list ?? []).filter((i) => !kw || `${i.repository}:${i.tag}`.toLowerCase().includes(kw) || shortId(i.id).startsWith(kw));
@@ -218,7 +223,12 @@ function ImagesPage({ connId, docker }: { connId: string; docker: DockerInfo }) 
   const empty = status(list, error, t("dockerManager.loadingImages"));
   return (
     <>
-      <Toolbar q={q} onQ={setQ} placeholder={t("dockerManager.searchImages")} summary={summary} />
+      <Toolbar q={q} onQ={setQ} placeholder={t("dockerManager.searchImages")} summary={summary}>
+        <Button size="sm" icon={<Download size={14} />} onClick={() => setPulling(true)}>
+          {t("pull.button")}
+        </Button>
+      </Toolbar>
+      <PullList tabKey={tabKey} />
       <StaleError error={list && error} />
       <div className="min-h-0 flex-1 overflow-auto">
         {empty ??
@@ -272,6 +282,7 @@ function ImagesPage({ connId, docker }: { connId: string; docker: DockerInfo }) 
             <Note>{t(kw ? "dockerManager.noMatch" : "dockerManager.noImages")}</Note>
           ))}
       </div>
+      <PullDialog open={pulling} tabKey={tabKey} connId={connId} sudo={docker.sudo} onClose={() => setPulling(false)} />
     </>
   );
 }
@@ -603,7 +614,7 @@ export default function DockerManager({
           <div className="flex min-w-0 flex-1 flex-col">
             {page === "containers" && <ContainersPage tabKey={tabKey} connId={connId} docker={docker} onRecreate={onRecreate} />}
             {page === "compose" && <ComposePage tabKey={tabKey} connId={connId} docker={docker} onRecreate={onRecreate} />}
-            {page === "images" && <ImagesPage connId={connId} docker={docker} />}
+            {page === "images" && <ImagesPage tabKey={tabKey} connId={connId} docker={docker} />}
           </div>
         </div>
       )}

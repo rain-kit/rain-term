@@ -6,7 +6,7 @@ use crate::core::docker_run::{Input, Plan, RunEvent};
 use crate::error::ApiResult;
 use crate::service::docker::{
     ComposeInput, ComposePlan, Container, DockerStatus, Image, ImageTags, LogEvent, LogSink,
-    RecreateSink,
+    PullEvent, PullSink, RecreateSink,
 };
 
 type S<'a> = State<'a, AppState>;
@@ -32,6 +32,27 @@ pub async fn docker_list(
 #[tauri::command]
 pub async fn docker_images(s: S<'_>, conn_id: String, sudo: bool) -> ApiResult<Vec<Image>> {
     s.docker.images(&conn_id, sudo).await
+}
+
+/// 在后台拉取镜像，返回任务 ID；进度和结果推到 on_event。
+#[tauri::command]
+pub async fn docker_pull(
+    s: S<'_>,
+    conn_id: String,
+    image: String,
+    sudo: bool,
+    on_event: Channel<PullEvent>,
+) -> ApiResult<String> {
+    let sink: PullSink = Box::new(move |ev| {
+        let _ = on_event.send(ev);
+    });
+    s.docker.pull(&conn_id, image.trim(), sudo, sink)
+}
+
+/// 取消拉取镜像；返回任务是否还在进行。
+#[tauri::command]
+pub async fn docker_pull_cancel(s: S<'_>, id: String) -> ApiResult<bool> {
+    Ok(s.docker.pull_cancel(&id))
 }
 
 /// 显示容器最近 tail 行日志并跟随新输出，返回日志会话 ID；日志推到 on_event。

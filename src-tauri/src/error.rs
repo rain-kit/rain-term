@@ -171,3 +171,5 @@ pub const DOCKER_RECREATE_BUSY: Code =
     Code(1000006, "err.dockerRecreateBusy", "这个容器正在更换镜像");
 pub const DOCKER_RECREATE_UNSUPPORTED: Code =
     Code(1000007, "err.dockerRecreateUnsupported", "这个容器不支持更换镜像");
+pub const DOCKER_PULL_INVALID: Code = Code(1000008, "err.dockerPullInvalid", "镜像名称无效");
+pub const DOCKER_PULL_BUSY: Code = Code(1000009, "err.dockerPullBusy", "这个镜像正在拉取");

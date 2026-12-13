@@ -1,4 +1,4 @@
-//! Docker 容器：在终端已建立的 SSH 连接上执行 docker 命令，检测能不能用、列出容器、跟随容器日志、更换镜像，
+//! Docker 容器：在终端已建立的 SSH 连接上执行 docker 命令，检测能不能用、列出容器、跟随容器日志、拉取和更换镜像，
 //! 以及经这个连接访问镜像仓库列出可用版本。
 //! 只支持 Linux 服务器；当前用户没有权限但可以免密 sudo 时，命令都加 sudo -n。
 
@@ -18,6 +18,7 @@ use super::conn::ConnService;
 use super::logbuf::{Batch, LogLine};
 use super::pool::{Client, ClientPool};
 use crate::core::compose::{self, Found, Project, Tool};
+use crate::core::docker_pull::{self, PullParser, PullUpdate};
 use crate::core::docker_run::{
     self, COMPOSE_LABEL, Daemon, Input, Parser, Plan, Rollback, RunEvent, RunState, Script, Signal,
     Step,
@@ -226,8 +227,42 @@ pub struct ComposeInput {
     pub changes: Vec<ComposeChange>,
 }
 
+/// 拉取镜像的进度和结果；done、failed、cancelled、disconnected 一定是最后一条。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum PullEvent {
+    /// 已完成的层数和总层数。
+    Progress { done: u32, total: u32 },
+    /// 本机已有最新的镜像。
+    UpToDate,
+    Done,
+    /// docker pull 失败，reason 是它报错的最后几行。
+    Failed { reason: Vec<String> },
+    Cancelled,
+    /// SSH 连接断开或命令无法执行。
+    Disconnected { error: Msg },
+}
+
+impl From<PullUpdate> for PullEvent {
+    fn from(u: PullUpdate) -> Self {
+        match u {
+            PullUpdate::Progress { done, total } => PullEvent::Progress { done, total },
+            PullUpdate::UpToDate => PullEvent::UpToDate,
+        }
+    }
+}
+
 /// 日志的去处，commands 层把它接到 tauri::ipc::Channel。
 pub type LogSink = Box<dyn Fn(LogEvent) + Send + Sync>;
+
+/// 拉取镜像的进度和结果的去处。
+pub type PullSink = Box<dyn Fn(PullEvent) + Send + Sync>;
+
+struct PullTask {
+    /// 连接 ID 和镜像，同一个镜像同时只允许一个拉取任务。
+    key: String,
+    cancel: CancellationToken,
+}
 
 /// 更换镜像的步骤和结果的去处。
 pub type RecreateSink = Box<dyn Fn(RunEvent) + Send + Sync>;
@@ -261,6 +296,7 @@ pub struct DockerService {
     pool: Arc<ClientPool>,
     logs: Mutex<HashMap<String, CancellationToken>>,
     recreates: Mutex<HashMap<String, RecreateTask>>,
+    pulls: Mutex<HashMap<String, PullTask>>,
 }
 
 impl DockerService {
@@ -270,6 +306,7 @@ impl DockerService {
             pool,
             logs: Mutex::default(),
             recreates: Mutex::default(),
+            pulls: Mutex::default(),
         })
     }
 
@@ -670,10 +707,93 @@ impl DockerService {
         })
     }
 
-    /// 停止全部日志：程序退出、前端页面重新加载时调用，之后应再关闭连接池。
+    /// 在后台拉取镜像，返回任务 ID；进度和结果推到 sink。
+    pub fn pull(self: &Arc<Self>, conn_id: &str, image: &str, sudo: bool, sink: PullSink) -> ApiResult<String> {
+        if !docker_run::valid_image(image) {
+            return Err(error::DOCKER_PULL_INVALID.msg(msg!(
+                "err.dockerRecreate.image",
+                "镜像名称格式不对：{image}",
+                image
+            )));
+        }
+        let (lease, conn_name) = self.lease(conn_id)?;
+        let id = new_id();
+        let cancel = CancellationToken::new();
+        {
+            let key = format!("{conn_id}/{image}");
+            let mut pulls = self.pulls.lock().unwrap();
+            if pulls.values().any(|t| t.key == key) {
+                return Err(error::DOCKER_PULL_BUSY.err());
+            }
+            pulls.insert(
+                id.clone(),
+                PullTask {
+                    key,
+                    cancel: cancel.clone(),
+                },
+            );
+        }
+        let command = docker_pull::pull_command(sudo, image);
+        info!(conn = %conn_name, image, task = %id, "开始拉取镜像");
+
+        let (svc, tid, image) = (self.clone(), id.clone(), image.to_string());
+        tokio::spawn(async move {
+            let client = &lease.client;
+            let mut parser = PullParser::default();
+            let result = {
+                let run = client.ssh.exec_stream(&command, &cancel, |out, data| {
+                    for u in parser.feed(out == Output::Stderr, data) {
+                        sink(u.into());
+                    }
+                });
+                tokio::select! {
+                    r = run => Some(r),
+                    _ = client.dead.cancelled() => None,
+                }
+            };
+            for u in parser.finish() {
+                sink(u.into());
+            }
+            let lost = || {
+                client
+                    .reason()
+                    .unwrap_or_else(|| msg!("err.ssh.connectionLost", "连接断开"))
+            };
+            let ev = match result {
+                Some(Err(SshError::Cancelled)) => PullEvent::Cancelled,
+                None => PullEvent::Disconnected { error: lost() },
+                Some(Err(e)) => PullEvent::Disconnected { error: e.msg() },
+                Some(Ok(_)) if client.dead.is_cancelled() => PullEvent::Disconnected { error: lost() },
+                Some(Ok(Some(0))) => PullEvent::Done,
+                Some(Ok(_)) => PullEvent::Failed {
+                    reason: parser.reason(),
+                },
+            };
+            info!(conn = %conn_name, image, task = %tid, result = ?ev, "拉取镜像结束");
+            sink(ev);
+            svc.pulls.lock().unwrap().remove(&tid);
+        });
+        Ok(id)
+    }
+
+    /// 取消拉取，返回任务是否还在进行。
+    pub fn pull_cancel(&self, id: &str) -> bool {
+        match self.pulls.lock().unwrap().get(id) {
+            Some(t) => {
+                t.cancel.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 停止全部日志和拉取：程序退出、前端页面重新加载时调用，之后应再关闭连接池。
     pub fn close_all(&self) {
         for c in std::mem::take(&mut *self.logs.lock().unwrap()).values() {
             c.cancel();
+        }
+        for t in self.pulls.lock().unwrap().values() {
+            t.cancel.cancel();
         }
     }
 }
@@ -1874,5 +1994,14 @@ mod tests {
             serde_json::to_value(LogEvent::End { code: Some(0) }).unwrap(),
             serde_json::json!({ "type": "end", "code": 0 })
         );
+        assert_eq!(
+            serde_json::to_value(PullEvent::from(PullUpdate::Progress { done: 1, total: 3 })).unwrap(),
+            serde_json::json!({ "type": "progress", "done": 1, "total": 3 })
+        );
+        assert_eq!(
+            serde_json::to_value(PullEvent::Failed { reason: vec!["x".into()] }).unwrap(),
+            serde_json::json!({ "type": "failed", "reason": ["x"] })
+        );
+        assert_eq!(serde_json::to_value(PullEvent::UpToDate).unwrap(), serde_json::json!({ "type": "upToDate" }));
     }
 }

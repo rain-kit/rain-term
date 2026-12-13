@@ -28,6 +28,7 @@ import type {
   LogEntry,
   MonitorEvent,
   ProxyInput,
+  PullEvent,
   RdpInput,
   RdpNotice,
   RdpTransfer,
@@ -274,6 +275,14 @@ export const dockerApi = {
   detect: (connId: string) => invoke<DockerStatus>("docker_detect", { connId }),
   list: (connId: string, sudo: boolean, stats: boolean) => invoke<ContainerInfo[]>("docker_list", { connId, sudo, stats }),
   images: (connId: string, sudo: boolean) => invoke<ImageInfo[]>("docker_images", { connId, sudo }),
+  /** 在后台拉取镜像，返回任务 ID；进度和结果推到 onEvent。 */
+  pull: (connId: string, image: string, sudo: boolean, onEvent: (e: PullEvent) => void) => {
+    const ch = new Channel<PullEvent>();
+    ch.onmessage = onEvent;
+    return invoke<string>("docker_pull", { connId, image, sudo, onEvent: ch });
+  },
+  /** 返回任务是否还在进行。 */
+  pullCancel: (id: string) => invoke<boolean>("docker_pull_cancel", { id }),
   /** 显示最近 tail 行并跟随新输出，返回日志会话 ID。 */
   logsOpen: (connId: string, container: string, tail: number, sudo: boolean, onEvent: (e: DockerLogEvent) => void) => {
     const ch = new Channel<DockerLogEvent>();
