@@ -23,7 +23,7 @@ use crate::core::docker_run::{
     self, COMPOSE_LABEL, Daemon, Input, Parser, Plan, Rollback, RunEvent, RunState, Script, Signal,
     Step,
 };
-use crate::core::registry::{self, Credential, DaemonRegistry, FetchError, ImageName, Query};
+use crate::core::registry::{self, Credential, DaemonRegistry, FetchError, ImageName, Lookup, Query};
 use crate::core::ssh::{Output, SshError};
 use crate::error::{self, ApiResult};
 use crate::i18n::Msg;
@@ -672,17 +672,12 @@ impl DockerService {
         };
         drop(out);
 
-        let mut helper_error = None;
-        let mut cred = None;
-        if let Some(helper) = &lookup.helper {
-            match read_helper(client, sudo, helper, &registry::helper_key(&name.registry)).await {
-                Ok(c) => cred = c,
-                Err(m) => helper_error = Some(m),
-            }
-        }
-        let cred = cred.or(lookup.stored);
+        let (cred, helper_error) = credential(client, sudo, &name.registry, lookup).await;
+        let remote = remote_call(client, &conn_name, &name, &daemon, cred.as_ref(), |q| {
+            Box::pin(registry::list_tags(q))
+        });
         let (remote, error) =
-            match remote_tags(client, &conn_name, &name, &daemon, cred.as_ref()).await {
+            match remote.await {
                 Ok(tags) => (tags, None),
                 // 凭据助手失败后匿名访问也被拒绝时，说明凭据助手的问题更有用。
                 Err((FetchError::NeedLogin, _)) if helper_error.is_some() => {
@@ -705,6 +700,46 @@ impl DockerService {
             remote,
             error,
         })
+    }
+
+    /// 容器的镜像在仓库里有没有更新：image 的版本号现在指向的摘要，和容器所用镜像（image_id）的摘要不同。
+    /// 镜像不是从这个仓库拉取的（如自己构建的），或者查询仓库失败时当作没有更新。
+    pub async fn image_update(
+        &self,
+        conn_id: &str,
+        image: &str,
+        image_id: &str,
+        sudo: bool,
+    ) -> ApiResult<bool> {
+        let Some(name) = ImageName::parse(image) else {
+            return Ok(false);
+        };
+        let tag = tag_of(image).to_string();
+        let (lease, conn_name) = self.lease(conn_id)?;
+        let client = &lease.client;
+        let out = exec(client, &digests_script(sudo, image_id), LIST_TIMEOUT).await?;
+        let (local, daemon, lookup) = {
+            let s = parse_tags_output(&out);
+            let lookup = registry::find_credential(s.config, &name.registry);
+            (repo_digests(&s.local, &name), DaemonRegistry::parse(s.registry), lookup)
+        };
+        drop(out);
+        if local.is_empty() {
+            return Ok(false);
+        }
+        let (cred, _) = credential(client, sudo, &name.registry, lookup).await;
+        let remote = remote_call(client, &conn_name, &name, &daemon, cred.as_ref(), move |q| {
+            Box::pin(async move { registry::manifest_digest(q, &tag).await })
+        })
+        .await;
+        debug!(
+            conn = %conn_name,
+            image,
+            local = ?local,
+            remote = ?remote.as_ref().map_err(|(_, m)| m.text()),
+            "检查镜像更新"
+        );
+        Ok(remote.is_ok_and(|d| !local.contains(&d)))
     }
 
     /// 服务器上用 docker login 登录过的仓库地址，Docker Hub 写作 docker.io；只读地址，不读凭据。
@@ -1218,13 +1253,31 @@ fn parse_plan(text: &str) -> Result<Plan, Bad> {
 /// 读取服务器上已有的版本、守护进程的仓库设置和 docker login 保存凭据的 config.json。
 /// 用 sudo 时 config.json 也以 root 身份读，和 sudo docker pull 用的是同一份。
 fn tags_script(sudo: bool, repo: &str) -> String {
+    let local = format!(
+        "{} image ls --format '{{{{.Tag}}}}' -- {}",
+        docker(sudo),
+        docker_run::quote(repo)
+    );
+    registry_script(sudo, &local)
+}
+
+/// 和 tags_script 一样，只是 #local 一节换成镜像拉取时记下的摘要（名称@sha256:...），每行一个。
+fn digests_script(sudo: bool, image_id: &str) -> String {
+    let local = format!(
+        "{} image inspect --format '{{{{range .RepoDigests}}}}{{{{println .}}}}{{{{end}}}}' -- {}",
+        docker(sudo),
+        docker_run::quote(image_id)
+    );
+    registry_script(sudo, &local)
+}
+
+fn registry_script(sudo: bool, local: &str) -> String {
     let d = docker(sudo);
-    let r = docker_run::quote(repo);
     let config = config_script(sudo);
     format!(
         r##"LC_ALL=C; export LC_ALL
 echo '#local'
-{d} image ls --format '{{{{.Tag}}}}' -- {r} 2>/dev/null
+{local} 2>/dev/null
 echo '#registry'
 {d} info --format '{{{{json .RegistryConfig}}}}' 2>/dev/null
 echo '#config'
@@ -1315,14 +1368,55 @@ async fn read_helper(
     }
 }
 
-/// 经这个连接从服务器访问镜像仓库，请求和域名解析都在服务器上进行。
-async fn remote_tags(
+/// 访问仓库用的凭据：先问凭据助手，取不到时用 config.json 里保存的；第二项是凭据助手出错的原因。
+async fn credential(
+    client: &Client,
+    sudo: bool,
+    registry: &str,
+    lookup: Lookup,
+) -> (Option<Credential>, Option<Msg>) {
+    let mut helper_error = None;
+    let mut cred = None;
+    if let Some(helper) = &lookup.helper {
+        match read_helper(client, sudo, helper, &registry::helper_key(registry)).await {
+            Ok(c) => cred = c,
+            Err(m) => helper_error = Some(m),
+        }
+    }
+    (cred.or(lookup.stored), helper_error)
+}
+
+/// 镜像名里的版本号，没写时是 latest。
+fn tag_of(image: &str) -> &str {
+    match image.rfind(':') {
+        Some(i) if !image[i + 1..].contains('/') => &image[i + 1..],
+        _ => "latest",
+    }
+}
+
+/// RepoDigests 里属于 name 这个仓库的摘要；同一个镜像也可能是从别的仓库拉取或推送过的。
+fn repo_digests(lines: &[String], name: &ImageName) -> Vec<String> {
+    lines
+        .iter()
+        .filter_map(|l| {
+            let (repo, digest) = l.split_once('@')?;
+            let n = ImageName::parse(repo)?;
+            (n.registry == name.registry && n.path == name.path).then(|| digest.to_ascii_lowercase())
+        })
+        .collect()
+}
+
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// 经这个连接从服务器访问镜像仓库，请求和域名解析都在服务器上进行；call 是要做的查询。
+async fn remote_call<T>(
     client: &Client,
     conn_name: &str,
     name: &ImageName,
     daemon: &DaemonRegistry,
     cred: Option<&Credential>,
-) -> Result<Vec<String>, (FetchError, Msg)> {
+    call: impl for<'q> FnOnce(&'q Query<'q>) -> BoxFuture<'q, Result<T, FetchError>>,
+) -> Result<T, (FetchError, Msg)> {
     let registry = name.registry.as_str();
     let unreachable = |reason: String| {
         let m = FetchError::Network(reason.clone()).msg(registry);
@@ -1358,7 +1452,7 @@ async fn remote_tags(
         cred,
     };
     let r = tokio::select! {
-        r = tokio::time::timeout(REGISTRY_TIMEOUT, registry::list_tags(&q)) => r,
+        r = tokio::time::timeout(REGISTRY_TIMEOUT, call(&q)) => r,
         _ = client.dead.cancelled() => {
             let reason = client.reason().unwrap_or_else(|| msg!("err.ssh.connectionLost", "连接断开"));
             return Err((FetchError::Network(reason.text().to_string()), reason));
@@ -1369,7 +1463,7 @@ async fn remote_tags(
             let m = msg!("err.registry.timeout", "访问镜像仓库 {registry} 超时", registry);
             Err((FetchError::Network(String::new()), m))
         }
-        Ok(Ok(tags)) => Ok(tags),
+        Ok(Ok(v)) => Ok(v),
         // 服务器连不上目标地址时，代理记下的原因比 reqwest 的报错具体。
         Ok(Err(FetchError::Network(reason))) => match proxy.last_error() {
             Some(m) => {
@@ -1992,6 +2086,31 @@ mod tests {
         assert_eq!(out.config, "{\n  \"auths\": {}\n}\n");
         let empty = parse_tags_output("#local\n#registry\n#config\n");
         assert!(empty.local.is_empty() && empty.registry.is_empty() && empty.config.is_empty());
+
+        let d = digests_script(false, "sha256:aaaa");
+        assert!(d.contains("docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' -- 'sha256:aaaa' 2>/dev/null"));
+        assert!(d.contains("echo '#config'"));
+    }
+
+    #[test]
+    fn image_update_digests() {
+        assert_eq!(tag_of("redis"), "latest");
+        assert_eq!(tag_of("redis:7.4"), "7.4");
+        assert_eq!(tag_of("harbor.local:5000/app"), "latest");
+        assert_eq!(tag_of("harbor.local:5000/app:v2"), "v2");
+
+        let lines: Vec<String> = [
+            "nginx@sha256:AAAA",
+            "docker.io/library/nginx@sha256:bbbb",
+            "ghcr.io/me/nginx@sha256:cccc",
+            "broken",
+        ]
+        .map(String::from)
+        .to_vec();
+        let name = ImageName::parse("nginx:latest").unwrap();
+        assert_eq!(repo_digests(&lines, &name), vec!["sha256:aaaa", "sha256:bbbb"]);
+        let ghcr = ImageName::parse("ghcr.io/me/nginx:1").unwrap();
+        assert_eq!(repo_digests(&lines, &ghcr), vec!["sha256:cccc"]);
     }
 
     #[test]

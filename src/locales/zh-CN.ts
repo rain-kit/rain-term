@@ -383,6 +383,8 @@ const zhCN = {
   "recreate.image": "新镜像",
   "recreate.imageHint": "左边是镜像路径，右边是版本号，一般只改版本号，可以从下拉列表选择或输入关键字搜索；版本号留空即 latest",
   "recreate.tagsOpen": "选择版本",
+  "recreate.update": "新版本",
+  "recreate.updateHint": "镜像仓库里的 {tag} 已经更新，和容器正在用的镜像不同。点击后拉取新的 {tag} 并按下面的参数更换容器",
   "recreate.tagsLocal": "服务器已有",
   "recreate.tagsLatest": "最新版本",
   "recreate.tagCurrent": "当前",

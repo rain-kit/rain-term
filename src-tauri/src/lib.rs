@@ -124,6 +124,7 @@ pub fn run() {
             commands::docker::docker_compose_plan,
             commands::docker::docker_compose_run,
             commands::docker::docker_image_tags,
+            commands::docker::docker_image_update,
             commands::rdp::rdp_open,
             commands::rdp::rdp_input,
             commands::rdp::rdp_ctrl_alt_del,

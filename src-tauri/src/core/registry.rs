@@ -7,10 +7,11 @@ use std::fmt;
 use std::net::IpAddr;
 
 use base64::Engine;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LINK, WWW_AUTHENTICATE};
-use reqwest::{Client, StatusCode, Url};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, LINK, WWW_AUTHENTICATE};
+use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::docker_run;
 use crate::i18n::Msg;
@@ -23,6 +24,12 @@ const HUB_AUTH_KEY: &str = "https://index.docker.io/v1/";
 const PAGE_SIZE: &str = "1000";
 const MAX_PAGES: usize = 30;
 const MAX_TAGS: usize = 30000;
+/// 查摘要时接受的清单格式：多架构镜像返回清单列表，和 docker pull 记下的摘要一致。
+const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
+application/vnd.docker.distribution.manifest.list.v2+json, \
+application/vnd.docker.distribution.manifest.v2+json, \
+application/vnd.oci.image.manifest.v1+json";
+const DIGEST_HEADER: &str = "docker-content-digest";
 
 /// 镜像所在的仓库和仓库内的名称。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,14 +487,28 @@ pub struct Query<'a> {
 
 /// 列出镜像的全部版本，顺序和仓库返回的一致；超过上限时截断。
 pub async fn list_tags(q: &Query<'_>) -> Result<Vec<String>, FetchError> {
-    let mut r = fetch_all(q.http, &q.endpoint, q.path, q.cred).await;
+    with_fallback(q, |base, cred| fetch_tags(q.http, base, q.path, cred)).await
+}
+
+/// 版本号现在指向的清单摘要（sha256:...），和 docker pull 后 RepoDigests 里记下的一致：多架构镜像是清单列表的摘要。
+pub async fn manifest_digest(q: &Query<'_>, tag: &str) -> Result<String, FetchError> {
+    with_fallback(q, |base, cred| fetch_digest(q.http, base, q.path, tag, cred)).await
+}
+
+/// 先访问仓库；不安全仓库的 https 连不上时改用 http；仍然连不上时依次匿名访问镜像加速地址。
+async fn with_fallback<'a, T, F, Fut>(q: &Query<'a>, f: F) -> Result<T, FetchError>
+where
+    F: Fn(Url, Option<&'a Credential>) -> Fut,
+    Fut: Future<Output = Result<T, FetchError>>,
+{
+    let mut r = f(q.endpoint.clone(), q.cred).await;
     if q.plain_fallback
         && q.endpoint.scheme() == "https"
         && let Err(FetchError::Network(_)) = &r
     {
         let mut plain = q.endpoint.clone();
         if plain.set_scheme("http").is_ok() {
-            let second = fetch_all(q.http, &plain, q.path, q.cred).await;
+            let second = f(plain, q.cred).await;
             if !matches!(second, Err(FetchError::Network(_))) {
                 r = second;
             }
@@ -495,8 +516,8 @@ pub async fn list_tags(q: &Query<'_>) -> Result<Vec<String>, FetchError> {
     }
     if let Err(FetchError::Network(_)) = &r {
         for m in q.mirrors {
-            if let Ok(tags) = fetch_all(q.http, m, q.path, None).await {
-                return Ok(tags);
+            if let Ok(v) = f(m.clone(), None).await {
+                return Ok(v);
             }
         }
     }
@@ -517,54 +538,89 @@ struct TokenReply {
     access_token: Option<String>,
 }
 
-async fn fetch_all(
-    http: &Client,
-    base: &Url,
-    path: &str,
-    cred: Option<&Credential>,
-) -> Result<Vec<String>, FetchError> {
-    let rejected = || {
-        if cred.is_some() {
+/// 对同一个镜像的一组请求：第一次被要求认证时按仓库要求的方式取得 Authorization，之后的请求都带上。
+struct Session<'a> {
+    http: &'a Client,
+    base: &'a Url,
+    path: &'a str,
+    cred: Option<&'a Credential>,
+    auth: Option<String>,
+    challenged: bool,
+}
+
+impl<'a> Session<'a> {
+    fn new(http: &'a Client, base: &'a Url, path: &'a str, cred: Option<&'a Credential>) -> Self {
+        let auth = match cred {
+            Some(Credential::Token(t)) => Some(format!("Bearer {t}")),
+            _ => None,
+        };
+        Session {
+            http,
+            base,
+            path,
+            cred,
+            auth,
+            challenged: false,
+        }
+    }
+
+    fn rejected(&self) -> FetchError {
+        if self.cred.is_some() {
             FetchError::Denied
         } else {
             FetchError::NeedLogin
         }
-    };
+    }
+
+    async fn send(
+        &mut self,
+        method: Method,
+        url: &Url,
+        accept: Option<&str>,
+    ) -> Result<Response, FetchError> {
+        loop {
+            let mut req = self.http.request(method.clone(), url.clone());
+            if let Some(a) = &self.auth {
+                req = req.header(AUTHORIZATION, a);
+            }
+            if let Some(a) = accept {
+                req = req.header(ACCEPT, a);
+            }
+            let resp = req.send().await.map_err(network)?;
+            match resp.status() {
+                s if s.is_success() => return Ok(resp),
+                StatusCode::UNAUTHORIZED if !self.challenged => {
+                    self.challenged = true;
+                    let ch = resp
+                        .headers()
+                        .get(WWW_AUTHENTICATE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_challenge)
+                        .ok_or_else(|| self.rejected())?;
+                    self.auth = Some(authorize(self.http, self.base, self.path, &ch, self.cred).await?);
+                }
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(self.rejected()),
+                StatusCode::NOT_FOUND => return Err(FetchError::NotFound),
+                s => return Err(FetchError::Bad(format!("HTTP {s}"))),
+            }
+        }
+    }
+}
+
+async fn fetch_tags(
+    http: &Client,
+    base: Url,
+    path: &str,
+    cred: Option<&Credential>,
+) -> Result<Vec<String>, FetchError> {
     let mut url = base
         .join(&format!("v2/{path}/tags/list"))
         .map_err(|e| FetchError::Bad(e.to_string()))?;
     url.query_pairs_mut().append_pair("n", PAGE_SIZE);
-    let mut auth = match cred {
-        Some(Credential::Token(t)) => Some(format!("Bearer {t}")),
-        _ => None,
-    };
-    let mut challenged = false;
+    let mut s = Session::new(http, &base, path, cred);
     let mut tags = Vec::new();
-    let mut pages = 0;
-    while pages < MAX_PAGES {
-        let mut req = http.get(url.clone());
-        if let Some(a) = &auth {
-            req = req.header(AUTHORIZATION, a);
-        }
-        let resp = req.send().await.map_err(network)?;
-        match resp.status() {
-            s if s.is_success() => {}
-            StatusCode::UNAUTHORIZED if !challenged => {
-                challenged = true;
-                let ch = resp
-                    .headers()
-                    .get(WWW_AUTHENTICATE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_challenge)
-                    .ok_or_else(rejected)?;
-                auth = Some(authorize(http, base, path, &ch, cred).await?);
-                continue;
-            }
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(rejected()),
-            StatusCode::NOT_FOUND => return Err(FetchError::NotFound),
-            s => return Err(FetchError::Bad(format!("HTTP {s}"))),
-        }
-        pages += 1;
+    for _ in 0..MAX_PAGES {
+        let resp = s.send(Method::GET, &url, None).await?;
         let next = resp
             .headers()
             .get(LINK)
@@ -583,6 +639,44 @@ async fn fetch_all(
     }
     tags.truncate(MAX_TAGS);
     Ok(tags)
+}
+
+async fn fetch_digest(
+    http: &Client,
+    base: Url,
+    path: &str,
+    tag: &str,
+    cred: Option<&Credential>,
+) -> Result<String, FetchError> {
+    let url = base
+        .join(&format!("v2/{path}/manifests/{tag}"))
+        .map_err(|e| FetchError::Bad(e.to_string()))?;
+    let mut s = Session::new(http, &base, path, cred);
+    // HEAD 不算 Docker Hub 的拉取次数；有的仓库 HEAD 不返回摘要，再取清单内容自己算。
+    let head = s.send(Method::HEAD, &url, Some(MANIFEST_TYPES)).await?;
+    if let Some(d) = content_digest(head.headers()) {
+        return Ok(d);
+    }
+    let resp = s.send(Method::GET, &url, Some(MANIFEST_TYPES)).await?;
+    if let Some(d) = content_digest(resp.headers()) {
+        return Ok(d);
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| FetchError::Bad(describe(&e.without_url())))?;
+    Ok(sha256_digest(&body))
+}
+
+fn content_digest(h: &HeaderMap) -> Option<String> {
+    let d = h.get(DIGEST_HEADER)?.to_str().ok()?.trim().to_ascii_lowercase();
+    let hex = d.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(d)
+}
+
+fn sha256_digest(data: &[u8]) -> String {
+    let hex: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
 }
 
 /// 按仓库要求的方式取得 Authorization 头的值。认证地址不是 https、也不和仓库同一个地址时不发送凭据。
@@ -1073,6 +1167,38 @@ mod tests {
         let got = list_tags(&query(&http, &format!("http://127.0.0.1:{port}/"), Some(&cred))).await;
         assert_eq!(got.unwrap(), vec!["x"]);
         assert_eq!(auth_log.lock().unwrap()[0].auth, None, "认证地址是别处的 http，不发送凭据");
+    }
+
+    #[tokio::test]
+    async fn manifest_digests() {
+        let digest = format!("sha256:{}", "AB".repeat(32));
+        let reply = digest.clone();
+        let (port, log) = serve(Arc::new(move |r: &Req, port| {
+            if r.target.starts_with("/token") {
+                return (200, vec![], r#"{"token":"t1"}"#.into());
+            }
+            if r.auth.as_deref() != Some("Bearer t1") {
+                let challenge = format!(r#"Bearer realm="http://127.0.0.1:{port}/token""#);
+                return (401, vec![("WWW-Authenticate", challenge)], String::new());
+            }
+            match r.target.as_str() {
+                "/v2/library/redis/manifests/7" => (200, vec![("Docker-Content-Digest", reply.clone())], String::new()),
+                "/v2/library/redis/manifests/plain" if r.method == "HEAD" => (200, vec![], String::new()),
+                "/v2/library/redis/manifests/plain" => (200, vec![], "{}".into()),
+                _ => (404, vec![], String::new()),
+            }
+        }))
+        .await;
+        let http = http();
+        let q = query(&http, &format!("http://127.0.0.1:{port}/"), None);
+        assert_eq!(manifest_digest(&q, "7").await.unwrap(), digest.to_ascii_lowercase());
+        assert!(log.lock().unwrap().iter().all(|r| r.method != "GET" || r.target.starts_with("/token")), "有摘要时只用 HEAD");
+        assert_eq!(
+            manifest_digest(&q, "plain").await.unwrap(),
+            "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "HEAD 没有摘要时取清单内容自己算"
+        );
+        assert_eq!(manifest_digest(&q, "missing").await, Err(FetchError::NotFound));
     }
 
     #[tokio::test]

@@ -319,6 +319,9 @@ export const dockerApi = {
   recreateCancel: (id: string) => invoke<boolean>("docker_recreate_cancel", { id }),
   /** 镜像的可用版本：服务器上已有的和镜像仓库里的；image 是不带版本号的镜像路径。 */
   imageTags: (connId: string, image: string, sudo: boolean) => invoke<ImageTags>("docker_image_tags", { connId, image, sudo }),
+  /** 镜像仓库里 image 的版本号现在指向的镜像和 imageId 不同，即这个版本有更新。 */
+  imageUpdate: (connId: string, image: string, imageId: string, sudo: boolean) =>
+    invoke<boolean>("docker_image_update", { connId, image, imageId, sudo }),
 };
 
 /** 远程桌面，见 src-tauri/src/service/rdp.rs。 */

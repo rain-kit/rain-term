@@ -389,6 +389,8 @@ const en: Messages = {
   "recreate.notice": "Docker can't change the image of an existing container. A new container with the same name is created from the new image with the settings below; once it runs normally the old container is removed, and if anything fails the old container is restored. The container is stopped briefly during the change.",
   "recreate.image": "New image",
   "recreate.imageHint": "Image path on the left, tag on the right. Usually only the tag changes: pick one from the list or type to search; an empty tag means latest",
+  "recreate.update": "Update",
+  "recreate.updateHint": "{tag} has been updated in the registry and differs from the image this container uses. Click to pull the new {tag} and replace the container with the settings below",
   "recreate.tagsOpen": "Choose a tag",
   "recreate.tagsLocal": "On server",
   "recreate.tagsLatest": "Latest",

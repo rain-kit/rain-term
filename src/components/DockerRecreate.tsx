@@ -1,5 +1,5 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { Check, Circle, Copy, LoaderCircle, Plus, RotateCcw, Trash2, TriangleAlert, X } from "lucide-react";
+import { Check, Circle, CircleArrowUp, Copy, LoaderCircle, Plus, RotateCcw, Trash2, TriangleAlert, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { dockerApi, errorMessage } from "../lib/api";
 import {
@@ -421,6 +421,8 @@ function ImageField(o: {
   autoFocus?: boolean;
   /** 不显示标题和说明，用在 compose 服务的卡片里。 */
   compact?: boolean;
+  /** 仓库里原来的版本有更新时传入：版本号没改时在输入框里显示“新版本”，点击后用这个版本更换。 */
+  onUpdate?: () => void;
   onRepo: (v: string) => void;
   onTag: (v: string) => void;
 }) {
@@ -428,9 +430,23 @@ function ImageField(o: {
   // 改过版本号后按输入搜索全部版本，没改过或清空时列出推荐的版本。
   const [edited, setEdited] = useState(false);
   const ok = validImageRef(joinImage(o.repo, o.tag));
-  const menu = tagSuggestions(o.tags, o.tag, edited, splitImage(o.original), o.repo);
+  const original = splitImage(o.original);
+  const menu = tagSuggestions(o.tags, o.tag, edited, original, o.repo);
+  const showUpdate = !!o.onUpdate && ok && o.repo === original.repo && (o.tag || "latest") === (original.tag || "latest");
+  const update = showUpdate && (
+    <button
+      type="button"
+      title={t("recreate.updateHint", { tag: o.tag || "latest" })}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={o.onUpdate}
+      className="mr-0.5 flex h-6 shrink-0 items-center gap-1 rounded-md bg-accent/12 px-1.5 text-[11px] font-medium whitespace-nowrap text-accent transition-colors hover:bg-accent/20"
+    >
+      <CircleArrowUp size={12} />
+      {t("recreate.update")}
+    </button>
+  );
   const inputs = (
-    <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,12rem)] items-center gap-2">
+    <div className={cx("grid items-center gap-2", showUpdate ? "grid-cols-[minmax(0,1fr)_auto_minmax(0,16rem)]" : "grid-cols-[minmax(0,1fr)_auto_minmax(0,12rem)]")}>
       <Input mono invalid={!ok} aria-label={t("recreate.imageRepo")} value={o.repo} onChange={(e) => o.onRepo(e.target.value.trim())} />
       <span className="font-mono text-muted">:</span>
       <SuggestInput
@@ -443,6 +459,7 @@ function ImageField(o: {
         value={o.tag}
         items={menu.items}
         status={menu.status}
+        extra={update ? { node: update, width: "6.5rem" } : undefined}
         onChange={(v, picked) => {
           o.onTag(v.trim());
           setEdited(!picked);
@@ -529,6 +546,19 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string>();
   const tags = useImageTags(connId, sudo, repo, !!plan);
+  const [hasUpdate, setHasUpdate] = useState(false);
+
+  useEffect(() => {
+    if (!plan || sudo === undefined || plan.compose || plan.autoRemove) return;
+    let stale = false;
+    dockerApi.imageUpdate(connId, plan.image, plan.imageId, sudo).then(
+      (v) => !stale && setHasUpdate(v),
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  }, [plan]);
 
   const reset = (p: RecreatePlan) => {
     setRows(toRows(p.options));
@@ -623,7 +653,7 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
           {t("recreate.name", { name: plan.name })}
           <span className="ml-2 text-xs text-muted">{t("recreate.nameHint")}</span>
         </p>
-        <ImageField repo={repo} tag={tag} original={plan.image} tags={tags} onRepo={setRepo} onTag={setTag} />
+        <ImageField repo={repo} tag={tag} original={plan.image} tags={tags} onUpdate={hasUpdate ? submit : undefined} onRepo={setRepo} onTag={setTag} />
 
         <Field label={t("recreate.options")} hint={t("recreate.optionsHint")}>
           <div className="flex flex-col gap-1.5">

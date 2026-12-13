@@ -162,6 +162,18 @@ pub async fn docker_image_tags(
     s.docker.image_tags(&conn_id, &image, sudo).await
 }
 
+/// 容器的镜像在仓库里有没有更新：image 的版本号现在指向的摘要和镜像 image_id 不同。
+#[tauri::command]
+pub async fn docker_image_update(
+    s: S<'_>,
+    conn_id: String,
+    image: String,
+    image_id: String,
+    sudo: bool,
+) -> ApiResult<bool> {
+    s.docker.image_update(&conn_id, &image, &image_id, sudo).await
+}
+
 /// 取消更换，只在拉取新镜像时有效；返回是否已取消。
 #[tauri::command]
 pub async fn docker_recreate_cancel(s: S<'_>, id: String) -> ApiResult<bool> {

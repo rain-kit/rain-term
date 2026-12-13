@@ -384,6 +384,8 @@ const zhTW: Messages = {
   "recreate.notice": "Docker 不能直接修改現有容器的映像檔：會用新映像檔依照下面的參數重新建立一個同名容器，新容器正常執行後刪除舊容器，失敗時自動還原舊容器。更換期間容器會停止一小段時間。",
   "recreate.image": "新映像檔",
   "recreate.imageHint": "左邊是映像檔路徑，右邊是版本號，通常只改版本號，可以從下拉清單選擇或輸入關鍵字搜尋；版本號留空即 latest",
+  "recreate.update": "新版本",
+  "recreate.updateHint": "映像檔倉庫裡的 {tag} 已經更新，和容器正在用的映像檔不同。點擊後拉取新的 {tag} 並按下面的參數更換容器",
   "recreate.tagsOpen": "選擇版本",
   "recreate.tagsLocal": "伺服器已有",
   "recreate.tagsLatest": "最新版本",

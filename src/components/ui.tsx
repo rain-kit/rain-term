@@ -499,6 +499,7 @@ export function SuggestInput({
   items,
   status,
   menuLabel,
+  extra,
   className,
   ...rest
 }: Omit<InputProps, "value" | "onChange" | "suffix"> & {
@@ -509,6 +510,8 @@ export function SuggestInput({
   status?: ReactNode;
   /** 展开按钮的提示文字。 */
   menuLabel: string;
+  /** 显示在输入框右侧、展开按钮左边的内容，如一个小按钮；输入框右边留出 width 宽的位置。 */
+  extra?: { node: ReactNode; width: string };
 }) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(-1);
@@ -577,21 +580,27 @@ export function SuggestInput({
             pick(items[current].value);
           }
         }}
+        style={extra ? { paddingRight: extra.width } : undefined}
         suffix={
-          hasMenu ? (
-            <IconButton
-              label={menuLabel}
-              size="sm"
-              type="button"
-              tabIndex={-1}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setOpen((v) => !v);
-                input.current?.focus();
-              }}
-            >
-              <ChevronDown size={15} className={cx("transition-transform", shown && "rotate-180")} />
-            </IconButton>
+          hasMenu || extra ? (
+            <>
+              {extra?.node}
+              {hasMenu && (
+                <IconButton
+                  label={menuLabel}
+                  size="sm"
+                  type="button"
+                  tabIndex={-1}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setOpen((v) => !v);
+                    input.current?.focus();
+                  }}
+                >
+                  <ChevronDown size={15} className={cx("transition-transform", shown && "rotate-180")} />
+                </IconButton>
+              )}
+            </>
           ) : undefined
         }
       />
