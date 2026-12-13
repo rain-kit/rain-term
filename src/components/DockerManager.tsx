@@ -1,13 +1,13 @@
-import { Boxes, ChevronRight, Container, Download, Layers, ListChecks, ListFilter, LoaderCircle, Replace, Search } from "lucide-react";
+import { Boxes, ChevronRight, Container, Download, Layers, ListChecks, ListFilter, LoaderCircle, Replace, Search, Upload } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { dockerApi, errorMessage } from "../lib/api";
 import { formatBytes, formatDockerTime, formatPercent } from "../lib/format";
-import { usePulls } from "../lib/dockerPull";
+import { useTransfers } from "../lib/dockerTransfer";
 import type { RecreateTask } from "../lib/dockerRecreate";
 import { useI18n } from "../lib/i18n";
 import type { ContainerInfo, DockerInfo } from "../lib/types";
 import { DOT, loadFlag, Note, recreateBlocked, recreateMenu, RUNNING_KEY, runningFirst, saveFlag, usePolling, useTabRecreates } from "./DockerPanel";
-import { PullDialog, PullList } from "./DockerPull";
+import { PullDialog, PushDialog, TransferList } from "./DockerTransfer";
 import { Button, ContextMenu, cx, Dialog, IconButton, Input, Tag, type MenuItem } from "./ui";
 
 type Page = "containers" | "compose" | "images";
@@ -205,8 +205,10 @@ function ImagesPage({ tabKey, connId, docker }: { tabKey: string; connId: string
   const { t } = useI18n();
   const [q, setQ] = useState("");
   const [pulling, setPulling] = useState(false);
-  // 拉取结束后立即刷新列表。
-  const { finished } = usePulls();
+  const [pushing, setPushing] = useState<string | null>(null);
+  const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
+  // 拉取或推送结束后立即刷新列表，推送时打上的新名称也会显示出来。
+  const { finished } = useTransfers();
   const { data: list, error } = usePolling(() => dockerApi.images(connId, docker.sudo), [connId, docker.sudo, finished]);
 
   const kw = q.trim().toLowerCase();
@@ -228,19 +230,20 @@ function ImagesPage({ tabKey, connId, docker }: { tabKey: string; connId: string
           {t("pull.button")}
         </Button>
       </Toolbar>
-      <PullList tabKey={tabKey} />
+      <TransferList tabKey={tabKey} />
       <StaleError error={list && error} />
       <div className="min-h-0 flex-1 overflow-auto">
         {empty ??
           (shown.length ? (
             <table className="w-full table-fixed text-xs">
               <colgroup>
-                <col className="w-[30%]" />
-                <col className="w-[16%]" />
+                <col className="w-[28%]" />
+                <col className="w-[15%]" />
                 <col className="w-30" />
                 <col className="w-22" />
                 <col className="w-34" />
                 <col />
+                <col className="w-12" />
               </colgroup>
               <thead className="sticky top-0 z-10 bg-surface shadow-[inset_0_-1px_0_var(--color-line)]">
                 <tr>
@@ -250,13 +253,26 @@ function ImagesPage({ tabKey, connId, docker }: { tabKey: string; connId: string
                   <th className={cx(th, "text-right")}>{t("dockerManager.size")}</th>
                   <th className={th}>{t("docker.created")}</th>
                   <th className={th}>{t("dockerManager.usedBy")}</th>
+                  <th className={th} />
                 </tr>
               </thead>
               <tbody>
                 {shown.map((i) => {
                   const untagged = i.repository === "<none>";
+                  // 没有名称或版本的镜像要先打上名称才能推送。
+                  const name = untagged || i.tag === "<none>" ? null : `${i.repository}:${i.tag}`;
+                  const push = () => name && setPushing(name);
+                  const blocked = name ? undefined : t("push.untagged");
                   return (
-                    <tr key={`${i.id}:${i.repository}:${i.tag}`} className="border-b border-line/60 hover:bg-subtle/60">
+                    <tr
+                      key={`${i.id}:${i.repository}:${i.tag}`}
+                      className="border-b border-line/60 hover:bg-subtle/60"
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        const items: MenuItem[] = [{ label: t("push.title"), icon: <Upload size={14} />, disabled: !name, title: blocked, onClick: push }];
+                        setMenu({ at: { x: e.clientX, y: e.clientY }, items });
+                      }}
+                    >
                       <td className={cx(td, "truncate")} title={untagged ? undefined : i.repository}>
                         {untagged ? <span className="text-muted italic">{t("dockerManager.untagged")}</span> : i.repository}
                       </td>
@@ -273,6 +289,14 @@ function ImagesPage({ tabKey, connId, docker }: { tabKey: string; connId: string
                       <td className={cx(td, "truncate")} title={i.containers.join("\n")}>
                         {i.containers.length ? i.containers.join(", ") : <span className="text-muted">{t("dockerManager.unused")}</span>}
                       </td>
+                      <td className={cx(td, "text-right whitespace-nowrap")}>
+                        {/* 禁用的按钮不显示提示，原因放在外层。 */}
+                        <span title={blocked} className="inline-flex">
+                          <IconButton label={t("push.title")} size="xs" disabled={!name} onClick={push}>
+                            <Upload size={14} />
+                          </IconButton>
+                        </span>
+                      </td>
                     </tr>
                   );
                 })}
@@ -283,6 +307,8 @@ function ImagesPage({ tabKey, connId, docker }: { tabKey: string; connId: string
           ))}
       </div>
       <PullDialog open={pulling} tabKey={tabKey} connId={connId} sudo={docker.sudo} onClose={() => setPulling(false)} />
+      <PushDialog source={pushing} tabKey={tabKey} connId={connId} sudo={docker.sudo} onClose={() => setPushing(null)} />
+      <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
     </>
   );
 }

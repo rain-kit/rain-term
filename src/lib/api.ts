@@ -28,7 +28,6 @@ import type {
   LogEntry,
   MonitorEvent,
   ProxyInput,
-  PullEvent,
   RdpInput,
   RdpNotice,
   RdpTransfer,
@@ -52,6 +51,7 @@ import type {
   Traffic,
   TrafficPoint,
   Transfer,
+  TransferEvent,
   TunnelStatus,
   TunnelView,
   UpdateInfo,
@@ -276,13 +276,19 @@ export const dockerApi = {
   list: (connId: string, sudo: boolean, stats: boolean) => invoke<ContainerInfo[]>("docker_list", { connId, sudo, stats }),
   images: (connId: string, sudo: boolean) => invoke<ImageInfo[]>("docker_images", { connId, sudo }),
   /** 在后台拉取镜像，返回任务 ID；进度和结果推到 onEvent。 */
-  pull: (connId: string, image: string, sudo: boolean, onEvent: (e: PullEvent) => void) => {
-    const ch = new Channel<PullEvent>();
+  pull: (connId: string, image: string, sudo: boolean, onEvent: (e: TransferEvent) => void) => {
+    const ch = new Channel<TransferEvent>();
     ch.onmessage = onEvent;
     return invoke<string>("docker_pull", { connId, image, sudo, onEvent: ch });
   },
-  /** 返回任务是否还在进行。 */
-  pullCancel: (id: string) => invoke<boolean>("docker_pull_cancel", { id }),
+  /** 在后台把 source 推送为 target，两者不同时先打上新名称；返回任务 ID，进度和结果推到 onEvent。 */
+  push: (connId: string, source: string, target: string, sudo: boolean, onEvent: (e: TransferEvent) => void) => {
+    const ch = new Channel<TransferEvent>();
+    ch.onmessage = onEvent;
+    return invoke<string>("docker_push", { connId, source, target, sudo, onEvent: ch });
+  },
+  /** 取消拉取或推送，返回任务是否还在进行。 */
+  transferCancel: (id: string) => invoke<boolean>("docker_transfer_cancel", { id }),
   /** 显示最近 tail 行并跟随新输出，返回日志会话 ID。 */
   logsOpen: (connId: string, container: string, tail: number, sudo: boolean, onEvent: (e: DockerLogEvent) => void) => {
     const ch = new Channel<DockerLogEvent>();

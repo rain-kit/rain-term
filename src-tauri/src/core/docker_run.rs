@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::docker_pull::{Layers, PullUpdate};
+use super::docker_transfer::{Direction, Layers, Update};
 use crate::i18n::Msg;
 
 /// 容器原来的运行状态；暂停的按运行中处理，换完是运行状态。
@@ -1229,7 +1229,7 @@ impl Parser {
             out: Vec::new(),
             err: Vec::new(),
             step: None,
-            layers: Layers::default(),
+            layers: Layers::new(Direction::Pull),
             nets: (0, networks),
             reason: VecDeque::new(),
             in_logs: false,
@@ -1282,10 +1282,10 @@ impl Parser {
                 push_limited(&mut self.logs, clip(line), MAX_LOGS);
             } else if self.step == Some(Step::Pull) {
                 match self.layers.line(line) {
-                    Some(PullUpdate::Progress { done, total }) => {
+                    Some(Update::Progress { done, total }) => {
                         out.push(Signal::Event(RunEvent::Progress { done, total }))
                     }
-                    Some(PullUpdate::UpToDate) => out.push(Signal::Event(RunEvent::UpToDate)),
+                    Some(Update::UpToDate) => out.push(Signal::Event(RunEvent::UpToDate)),
                     None => {}
                 }
             }

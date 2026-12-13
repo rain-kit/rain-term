@@ -18,7 +18,7 @@ use super::conn::ConnService;
 use super::logbuf::{Batch, LogLine};
 use super::pool::{Client, ClientPool};
 use crate::core::compose::{self, Found, Project, Tool};
-use crate::core::docker_pull::{self, PullParser, PullUpdate};
+use crate::core::docker_transfer::{self, Direction, TransferParser, Update};
 use crate::core::docker_run::{
     self, COMPOSE_LABEL, Daemon, Input, Parser, Plan, Rollback, RunEvent, RunState, Script, Signal,
     Step,
@@ -227,27 +227,27 @@ pub struct ComposeInput {
     pub changes: Vec<ComposeChange>,
 }
 
-/// 拉取镜像的进度和结果；done、failed、cancelled、disconnected 一定是最后一条。
+/// 拉取或推送镜像的进度和结果；done、failed、cancelled、disconnected 一定是最后一条。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
-pub enum PullEvent {
+pub enum TransferEvent {
     /// 已完成的层数和总层数。
     Progress { done: u32, total: u32 },
-    /// 本机已有最新的镜像。
+    /// 拉取时本机已有最新的镜像。
     UpToDate,
     Done,
-    /// docker pull 失败，reason 是它报错的最后几行。
+    /// docker 命令失败，reason 是它报错的最后几行。
     Failed { reason: Vec<String> },
     Cancelled,
     /// SSH 连接断开或命令无法执行。
     Disconnected { error: Msg },
 }
 
-impl From<PullUpdate> for PullEvent {
-    fn from(u: PullUpdate) -> Self {
+impl From<Update> for TransferEvent {
+    fn from(u: Update) -> Self {
         match u {
-            PullUpdate::Progress { done, total } => PullEvent::Progress { done, total },
-            PullUpdate::UpToDate => PullEvent::UpToDate,
+            Update::Progress { done, total } => TransferEvent::Progress { done, total },
+            Update::UpToDate => TransferEvent::UpToDate,
         }
     }
 }
@@ -255,11 +255,11 @@ impl From<PullUpdate> for PullEvent {
 /// 日志的去处，commands 层把它接到 tauri::ipc::Channel。
 pub type LogSink = Box<dyn Fn(LogEvent) + Send + Sync>;
 
-/// 拉取镜像的进度和结果的去处。
-pub type PullSink = Box<dyn Fn(PullEvent) + Send + Sync>;
+/// 拉取或推送镜像的进度和结果的去处。
+pub type TransferSink = Box<dyn Fn(TransferEvent) + Send + Sync>;
 
-struct PullTask {
-    /// 连接 ID 和镜像，同一个镜像同时只允许一个拉取任务。
+struct TransferTask {
+    /// 连接 ID、方向和镜像，同一个镜像同时只允许一个拉取任务和一个推送任务。
     key: String,
     cancel: CancellationToken,
 }
@@ -296,7 +296,7 @@ pub struct DockerService {
     pool: Arc<ClientPool>,
     logs: Mutex<HashMap<String, CancellationToken>>,
     recreates: Mutex<HashMap<String, RecreateTask>>,
-    pulls: Mutex<HashMap<String, PullTask>>,
+    transfers: Mutex<HashMap<String, TransferTask>>,
 }
 
 impl DockerService {
@@ -306,7 +306,7 @@ impl DockerService {
             pool,
             logs: Mutex::default(),
             recreates: Mutex::default(),
-            pulls: Mutex::default(),
+            transfers: Mutex::default(),
         })
     }
 
@@ -708,38 +708,62 @@ impl DockerService {
     }
 
     /// 在后台拉取镜像，返回任务 ID；进度和结果推到 sink。
-    pub fn pull(self: &Arc<Self>, conn_id: &str, image: &str, sudo: bool, sink: PullSink) -> ApiResult<String> {
-        if !docker_run::valid_image(image) {
-            return Err(error::DOCKER_PULL_INVALID.msg(msg!(
-                "err.dockerRecreate.image",
-                "镜像名称格式不对：{image}",
-                image
-            )));
-        }
+    pub fn pull(self: &Arc<Self>, conn_id: &str, image: &str, sudo: bool, sink: TransferSink) -> ApiResult<String> {
+        check_image(image)?;
+        let command = docker_transfer::pull_command(sudo, image);
+        self.spawn_transfer(conn_id, Direction::Pull, image, command, sink)
+    }
+
+    /// 在后台推送镜像，返回任务 ID；target 和 source 不同时先用 docker tag 打上新名称。进度和结果推到 sink。
+    pub fn push(
+        self: &Arc<Self>,
+        conn_id: &str,
+        source: &str,
+        target: &str,
+        sudo: bool,
+        sink: TransferSink,
+    ) -> ApiResult<String> {
+        check_image(source)?;
+        check_image(target)?;
+        let command = docker_transfer::push_command(sudo, source, target);
+        self.spawn_transfer(conn_id, Direction::Push, target, command, sink)
+    }
+
+    /// 在后台执行拉取或推送的命令，返回任务 ID；同一个连接上同一个镜像的同一种任务同时只允许一个。
+    fn spawn_transfer(
+        self: &Arc<Self>,
+        conn_id: &str,
+        dir: Direction,
+        image: &str,
+        command: String,
+        sink: TransferSink,
+    ) -> ApiResult<String> {
         let (lease, conn_name) = self.lease(conn_id)?;
         let id = new_id();
         let cancel = CancellationToken::new();
         {
-            let key = format!("{conn_id}/{image}");
-            let mut pulls = self.pulls.lock().unwrap();
-            if pulls.values().any(|t| t.key == key) {
-                return Err(error::DOCKER_PULL_BUSY.err());
+            let key = format!("{conn_id}/{dir:?}/{image}");
+            let mut tasks = self.transfers.lock().unwrap();
+            if tasks.values().any(|t| t.key == key) {
+                return Err(match dir {
+                    Direction::Pull => error::DOCKER_PULL_BUSY.err(),
+                    Direction::Push => error::DOCKER_PUSH_BUSY.err(),
+                });
             }
-            pulls.insert(
+            tasks.insert(
                 id.clone(),
-                PullTask {
+                TransferTask {
                     key,
                     cancel: cancel.clone(),
                 },
             );
         }
-        let command = docker_pull::pull_command(sudo, image);
-        info!(conn = %conn_name, image, task = %id, "开始拉取镜像");
+        info!(conn = %conn_name, ?dir, image, task = %id, "开始传输镜像");
 
         let (svc, tid, image) = (self.clone(), id.clone(), image.to_string());
         tokio::spawn(async move {
             let client = &lease.client;
-            let mut parser = PullParser::default();
+            let mut parser = TransferParser::new(dir);
             let result = {
                 let run = client.ssh.exec_stream(&command, &cancel, |out, data| {
                     for u in parser.feed(out == Output::Stderr, data) {
@@ -760,25 +784,25 @@ impl DockerService {
                     .unwrap_or_else(|| msg!("err.ssh.connectionLost", "连接断开"))
             };
             let ev = match result {
-                Some(Err(SshError::Cancelled)) => PullEvent::Cancelled,
-                None => PullEvent::Disconnected { error: lost() },
-                Some(Err(e)) => PullEvent::Disconnected { error: e.msg() },
-                Some(Ok(_)) if client.dead.is_cancelled() => PullEvent::Disconnected { error: lost() },
-                Some(Ok(Some(0))) => PullEvent::Done,
-                Some(Ok(_)) => PullEvent::Failed {
+                Some(Err(SshError::Cancelled)) => TransferEvent::Cancelled,
+                None => TransferEvent::Disconnected { error: lost() },
+                Some(Err(e)) => TransferEvent::Disconnected { error: e.msg() },
+                Some(Ok(_)) if client.dead.is_cancelled() => TransferEvent::Disconnected { error: lost() },
+                Some(Ok(Some(0))) => TransferEvent::Done,
+                Some(Ok(_)) => TransferEvent::Failed {
                     reason: parser.reason(),
                 },
             };
-            info!(conn = %conn_name, image, task = %tid, result = ?ev, "拉取镜像结束");
+            info!(conn = %conn_name, ?dir, image, task = %tid, result = ?ev, "传输镜像结束");
             sink(ev);
-            svc.pulls.lock().unwrap().remove(&tid);
+            svc.transfers.lock().unwrap().remove(&tid);
         });
         Ok(id)
     }
 
-    /// 取消拉取，返回任务是否还在进行。
-    pub fn pull_cancel(&self, id: &str) -> bool {
-        match self.pulls.lock().unwrap().get(id) {
+    /// 取消拉取或推送，返回任务是否还在进行。
+    pub fn transfer_cancel(&self, id: &str) -> bool {
+        match self.transfers.lock().unwrap().get(id) {
             Some(t) => {
                 t.cancel.cancel();
                 true
@@ -787,15 +811,27 @@ impl DockerService {
         }
     }
 
-    /// 停止全部日志和拉取：程序退出、前端页面重新加载时调用，之后应再关闭连接池。
+    /// 停止全部日志、拉取和推送：程序退出、前端页面重新加载时调用，之后应再关闭连接池。
     pub fn close_all(&self) {
         for c in std::mem::take(&mut *self.logs.lock().unwrap()).values() {
             c.cancel();
         }
-        for t in self.pulls.lock().unwrap().values() {
+        for t in self.transfers.lock().unwrap().values() {
             t.cancel.cancel();
         }
     }
+}
+
+/// 拉取和推送的镜像名会写进命令，要符合 Docker 的格式。
+fn check_image(image: &str) -> ApiResult<()> {
+    if docker_run::valid_image(image) {
+        return Ok(());
+    }
+    Err(error::DOCKER_IMAGE_INVALID.msg(msg!(
+        "err.dockerRecreate.image",
+        "镜像名称格式不对：{image}",
+        image
+    )))
 }
 
 /// 把脚本从标准输入交给 sh 执行，返回标准输出。
@@ -1995,13 +2031,15 @@ mod tests {
             serde_json::json!({ "type": "end", "code": 0 })
         );
         assert_eq!(
-            serde_json::to_value(PullEvent::from(PullUpdate::Progress { done: 1, total: 3 })).unwrap(),
+            serde_json::to_value(TransferEvent::from(Update::Progress { done: 1, total: 3 })).unwrap(),
             serde_json::json!({ "type": "progress", "done": 1, "total": 3 })
         );
         assert_eq!(
-            serde_json::to_value(PullEvent::Failed { reason: vec!["x".into()] }).unwrap(),
+            serde_json::to_value(TransferEvent::Failed { reason: vec!["x".into()] }).unwrap(),
             serde_json::json!({ "type": "failed", "reason": ["x"] })
         );
-        assert_eq!(serde_json::to_value(PullEvent::UpToDate).unwrap(), serde_json::json!({ "type": "upToDate" }));
+        assert_eq!(serde_json::to_value(TransferEvent::UpToDate).unwrap(), serde_json::json!({ "type": "upToDate" }));
+        assert!(check_image("registry.example.com/team/app:v1").is_ok());
+        assert_eq!(check_image("app;id").unwrap_err().code, error::DOCKER_IMAGE_INVALID.0);
     }
 }

@@ -527,13 +527,14 @@ export interface ImageInfo {
   containers: string[];
 }
 
-/** 拉取镜像的进度和结果，见 src-tauri/src/service/docker.rs；done、failed、cancelled、disconnected 一定是最后一条。 */
-export type PullEvent =
+/** 拉取或推送镜像的进度和结果，见 src-tauri/src/service/docker.rs；done、failed、cancelled、disconnected 一定是最后一条。 */
+export type TransferEvent =
   /** 已完成的层数和总层数。 */
   | { type: "progress"; done: number; total: number }
+  /** 拉取时本机已有最新的镜像。 */
   | { type: "upToDate" }
   | { type: "done" }
-  /** reason 是 docker pull 报错的最后几行。 */
+  /** reason 是 docker 报错的最后几行。 */
   | { type: "failed"; reason: string[] }
   | { type: "cancelled" }
   | { type: "disconnected"; error: I18nMsg };
