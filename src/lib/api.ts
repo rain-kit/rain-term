@@ -37,6 +37,7 @@ import type {
   SaveAccountReq,
   SaveConnReq,
   SaveTunnelReq,
+  SpeedEvent,
   Listing,
   SessionClosed,
   SessionEvent,
@@ -389,6 +390,13 @@ export const tunnelApi = {
   /** 返回启动失败的隧道名和原因。 */
   startAll: () => invoke<Record<string, I18nMsg>>("tunnel_start_all"),
   stopAll: () => invoke<void>("tunnel_stop_all"),
+  /** 测量本机到 SSH 服务器的延迟和速度，返回测速 ID；进度和结果推到 onEvent。隧道没有连上时报错。 */
+  speedStart: (id: string, onEvent: (e: SpeedEvent) => void) => {
+    const ch = new Channel<SpeedEvent>();
+    ch.onmessage = onEvent;
+    return invoke<string>("tunnel_speed_start", { id, onEvent: ch });
+  },
+  speedCancel: (testId: string) => invoke<void>("tunnel_speed_cancel", { testId }),
   conns: () => invoke<ActiveConn[]>("tunnel_conn_list"),
   closeConn: (tunnelId: string, connId: number) => invoke<void>("tunnel_conn_close", { tunnelId, connId }),
   /** 返回断开的连接数。 */

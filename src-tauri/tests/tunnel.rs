@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use rain_term::core::rdp::cert::CertStore;
 use rain_term::core::ssh::known_hosts::HostKeyStore;
+use rain_term::core::ssh::speed::Limits;
 use rain_term::error;
 use rain_term::events::NoopSink;
-use rain_term::model::tunnel::{SaveTunnelReq, Tunnel, TunnelState, TunnelType};
+use rain_term::model::tunnel::{SaveTunnelReq, SpeedEvent, Tunnel, TunnelState, TunnelType};
 use rain_term::model::{ConnParams, Connection, SaveConnReq, SshParams};
 use rain_term::secrets::{MemoryBackend, Secrets};
 use rain_term::service::conn::ConnService;
@@ -20,6 +21,7 @@ use rain_term::service::tunnel::{TunnelService, Tuning};
 use rain_term::store::{ConnStore, TunnelStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use common::{PASSWORD, TestServer, USER, echo_server, temp_dir};
 
@@ -66,6 +68,11 @@ fn fixture(trusted: &[&TestServer]) -> Fixture {
             keepalive_interval: None,
             min_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_millis(300),
+            speed: Limits {
+                duration: Duration::from_millis(1500),
+                warm_up: Duration::from_millis(300),
+                max_bytes: u64::MAX,
+            },
         },
     );
     Fixture {
@@ -336,6 +343,119 @@ async fn remote_forward() {
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     echo_roundtrip(&mut s, b"after reconnect").await;
     f.svc.stop(&id).await;
+}
+
+impl Fixture {
+    /// 开始测速，返回测速 ID 和收到的事件。
+    fn speed(&self, id: &str) -> (String, UnboundedReceiver<SpeedEvent>) {
+        let (tx, rx) = unbounded_channel();
+        let sink = Box::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+        (self.svc.speed_start(id, sink).unwrap(), rx)
+    }
+}
+
+async fn next_event(rx: &mut UnboundedReceiver<SpeedEvent>) -> Option<SpeedEvent> {
+    tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("测速没有响应")
+}
+
+/// 测速命令都已在服务器上结束。
+async fn wait_commands_gone(srv: &TestServer) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while srv.exec_running.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        assert!(tokio::time::Instant::now() < deadline, "测速命令没有结束");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn speed_test_reports_latency_and_rates() {
+    let srv = TestServer::start().await;
+    let echo = echo_server().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let id = f.add(to_echo(TunnelType::Local, &c, echo)).await;
+    let err = f.svc.speed_start(&id, Box::new(|_| {})).unwrap_err();
+    assert_eq!(err.code, error::TUNNEL_NOT_CONNECTED.0, "没启动时不能测速");
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Connected).await;
+
+    let (_, mut rx) = f.speed(&id);
+    let (mut latency, mut up, mut down, mut progress) = (None, None, None, 0);
+    while let Some(ev) = next_event(&mut rx).await {
+        match ev {
+            SpeedEvent::Latency { ms } => latency = Some(ms),
+            SpeedEvent::Upload { rate, done: true } => up = Some(rate),
+            SpeedEvent::Download { rate, done: true } => down = Some(rate),
+            SpeedEvent::Failed { error } => panic!("测速失败：{}", error.text()),
+            _ => progress += 1,
+        }
+    }
+    assert!(latency.unwrap() < 1000.0);
+    assert!(up.unwrap() > 100 * 1024, "上传 {up:?}");
+    assert!(down.unwrap() > 100 * 1024, "下载 {down:?}");
+    assert!(progress >= 2, "测速过程中应推送速度");
+    wait_commands_gone(&srv).await;
+
+    // 测速不影响隧道，也不计入隧道的流量和连接。
+    let v = f.svc.get(&id).unwrap();
+    assert_eq!((v.bytes_up, v.bytes_down, v.active_conns), (0, 0, 0));
+    let mut s = TcpStream::connect(f.listen_addr(&id)).await.unwrap();
+    echo_roundtrip(&mut s, b"after speed test").await;
+    f.svc.stop(&id).await;
+}
+
+#[tokio::test]
+async fn speed_test_cancel_and_failures() {
+    let srv = TestServer::start().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let id = f.add(tunnel(TunnelType::Dynamic, &c)).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Connected).await;
+
+    // 上传、下载途中取消：不再推送，服务器上的命令也结束。
+    for download in [false, true] {
+        let (test, mut rx) = f.speed(&id);
+        loop {
+            match next_event(&mut rx).await.expect("测速提前结束") {
+                SpeedEvent::Upload { done: false, .. } if !download => break,
+                SpeedEvent::Download { done: false, .. } => break,
+                _ => {}
+            }
+        }
+        f.svc.speed_cancel(&test);
+        while let Some(ev) = next_event(&mut rx).await {
+            assert!(!matches!(ev, SpeedEvent::Failed { .. }), "取消不算失败");
+        }
+        wait_commands_gone(&srv).await;
+    }
+
+    // 登录用户不能执行命令。
+    srv.exec_off.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_, mut rx) = f.speed(&id);
+    let mut last = None;
+    while let Some(ev) = next_event(&mut rx).await {
+        last = Some(ev);
+    }
+    let Some(SpeedEvent::Failed { error }) = last else {
+        panic!("应报告失败：{last:?}");
+    };
+    assert_eq!(error.i18n, "err.tunnel.speedUnsupported");
+    srv.exec_off.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 测速途中停止隧道。
+    let (_, mut rx) = f.speed(&id);
+    next_event(&mut rx).await;
+    f.svc.stop(&id).await;
+    let mut last = None;
+    while let Some(ev) = next_event(&mut rx).await {
+        last = Some(ev);
+    }
+    assert!(matches!(last, Some(SpeedEvent::Failed { .. })), "{last:?}");
 }
 
 #[tokio::test]

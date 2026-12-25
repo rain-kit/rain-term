@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Copy,
   CopyPlus,
+  Gauge,
   GripVertical,
   Link2,
   MoreHorizontal,
@@ -33,6 +34,7 @@ import type { TunnelView } from "../../lib/types";
 import { Button, Card, Confirm, cx, IconButton, Menu, type MenuItem } from "../ui";
 import UseDirectButton from "../UseDirectButton";
 import { StatusBadge, TypeBadge } from "./badges";
+import SpeedDialog from "./SpeedDialog";
 
 interface Props {
   tunnel: TunnelView;
@@ -50,6 +52,7 @@ export default function TunnelCard({ tunnel, onEdit, dragging, dragHandle }: Pro
   const { closeDialog } = useTunnels();
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [speedOpen, setSpeedOpen] = useState(false);
   const route = tunnelRoute(tunnel, conn);
   const st = tunnel.status.state;
   const active = isTunnelActive(st);
@@ -97,6 +100,15 @@ export default function TunnelCard({ tunnel, onEdit, dragging, dragHandle }: Pro
       },
     },
   ];
+  if (active) {
+    items.push({
+      label: t("tunnel.card.speed"),
+      icon: <Gauge size={14} />,
+      disabled: st !== "connected",
+      title: st !== "connected" ? t("tunnel.card.speedNotConnected") : undefined,
+      onClick: () => setSpeedOpen(true),
+    });
+  }
   if (tunnel.type === "dynamic") {
     items.push({
       label: t("tunnel.card.copyEnv"),
@@ -217,6 +229,7 @@ export default function TunnelCard({ tunnel, onEdit, dragging, dragHandle }: Pro
         onConfirm={() => run(() => tunnelApi.remove(tunnel.id), t("tunnel.deleted"))}
         onClose={() => setConfirmDelete(false)}
       />
+      {speedOpen && <SpeedDialog tunnel={tunnel} onClose={() => setSpeedOpen(false)} />}
     </Card>
   );
 }

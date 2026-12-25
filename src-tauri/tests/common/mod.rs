@@ -37,6 +37,10 @@ pub struct TestServer {
     pub sftp_off: Arc<AtomicBool>,
     /// SFTP 每个读写和读目录请求额外等待的毫秒数。
     pub sftp_delay_ms: Arc<AtomicU64>,
+    /// 为 true 时测速命令立即以错误码退出，模拟不能执行命令的用户。
+    pub exec_off: Arc<AtomicBool>,
+    /// 正在运行的测速命令数。
+    pub exec_running: Arc<AtomicUsize>,
 }
 
 impl TestServer {
@@ -72,6 +76,9 @@ impl TestServer {
             handles.clone(),
         );
         let (root, off, delay) = (sftp_root.clone(), sftp_off.clone(), sftp_delay_ms.clone());
+        let exec_off = Arc::new(AtomicBool::new(false));
+        let exec_running = Arc::new(AtomicUsize::new(0));
+        let (no_exec, running) = (exec_off.clone(), exec_running.clone());
         tokio::spawn(async move {
             while let Ok((tcp, _)) = ln.accept().await {
                 n.fetch_add(1, Ordering::SeqCst);
@@ -83,6 +90,8 @@ impl TestServer {
                     sftp_root: root.clone(),
                     sftp_off: off.clone(),
                     sftp_delay_ms: delay.clone(),
+                    exec_off: no_exec.clone(),
+                    exec_running: running.clone(),
                     token: CancellationToken::new(),
                 };
                 let (cfg, hs) = (cfg.clone(), hs.clone());
@@ -104,6 +113,8 @@ impl TestServer {
             sftp_root,
             sftp_off,
             sftp_delay_ms,
+            exec_off,
+            exec_running,
         }
     }
 
@@ -154,6 +165,8 @@ struct ServerHandler {
     sftp_root: PathBuf,
     sftp_off: Arc<AtomicBool>,
     sftp_delay_ms: Arc<AtomicU64>,
+    exec_off: Arc<AtomicBool>,
+    exec_running: Arc<AtomicUsize>,
     /// 连接断开时取消，关闭远程转发的监听。
     token: CancellationToken,
 }
@@ -383,6 +396,48 @@ impl server::Handler for ServerHandler {
             sh.rows = rows;
         }
         session.channel_success(ch)?;
+        Ok(())
+    }
+
+    /// 只认识测速用的两条命令：读完丢弃标准输入、一直输出 0；其他命令不回应。
+    async fn exec_request(
+        &mut self,
+        ch: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let download = match data {
+            b"cat >/dev/null" => false,
+            b"cat /dev/zero" => true,
+            _ => return Ok(()),
+        };
+        self.shells.remove(&ch);
+        let Some(channel) = self.channels.remove(&ch) else {
+            return Ok(());
+        };
+        session.channel_success(ch)?;
+        if self.exec_off.load(Ordering::SeqCst) {
+            session.exit_status_request(ch, 1)?;
+            session.close(ch)?;
+            return Ok(());
+        }
+        let (mut read, write) = channel.split();
+        let running = self.exec_running.clone();
+        running.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            let send = async {
+                while download && write.data_bytes(vec![0u8; 32 * 1024]).await.is_ok() {}
+                std::future::pending::<()>().await
+            };
+            let closed = async {
+                while !matches!(read.wait().await, None | Some(russh::ChannelMsg::Close)) {}
+            };
+            tokio::select! {
+                _ = send => {}
+                _ = closed => {}
+            }
+            running.fetch_sub(1, Ordering::SeqCst);
+        });
         Ok(())
     }
 

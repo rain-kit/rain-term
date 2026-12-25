@@ -61,6 +61,8 @@ pub fn run() {
             commands::tunnel::tunnel_conn_list,
             commands::tunnel::tunnel_conn_close,
             commands::tunnel::tunnel_conn_close_all,
+            commands::tunnel::tunnel_speed_start,
+            commands::tunnel::tunnel_speed_cancel,
             commands::tunnel::tunnel_traffic_current,
             commands::tunnel::tunnel_traffic_history,
             commands::tunnel::tunnel_traffic_usage,

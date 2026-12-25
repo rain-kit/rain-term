@@ -6,17 +6,20 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use chrono::Local;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use super::conn::{ConnService, DialSpec};
 use crate::core::ssh::jump::{self, Hop};
-use crate::core::ssh::SshError;
+use crate::core::ssh::{SshClient, SshError, speed};
 use crate::core::tunnel::{self, Runner, SshDialer};
 use crate::error::{self, ApiError, ApiResult};
 use crate::events::{self, EventSink};
 use crate::i18n::{Msg, pick};
 use crate::model::tunnel::{
-    ActiveConnView, SaveTunnelReq, Tunnel, TunnelState, TunnelStatus, TunnelType, TunnelView,
+    ActiveConnView, SaveTunnelReq, SpeedEvent, Tunnel, TunnelState, TunnelStatus, TunnelType,
+    TunnelView,
 };
 use crate::model::{ConnKind, Connection};
 use crate::secrets::PROXY_PASS;
@@ -31,6 +34,7 @@ pub struct Tuning {
     pub keepalive_interval: Option<Duration>,
     pub min_backoff: Duration,
     pub max_backoff: Duration,
+    pub speed: speed::Limits,
 }
 
 impl Default for Tuning {
@@ -40,11 +44,18 @@ impl Default for Tuning {
             keepalive_interval: None,
             min_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
+            speed: speed::Limits::default(),
         }
     }
 }
 
 type ChangeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// 测速过程中两次推送速度的间隔。
+const SPEED_INTERVAL: Duration = Duration::from_millis(200);
+
+/// 测速进度的去处，commands 层把它接到 tauri::ipc::Channel。
+pub type SpeedSink = Box<dyn Fn(SpeedEvent) + Send + Sync>;
 
 pub struct TunnelService {
     store: TunnelStore,
@@ -53,6 +64,8 @@ pub struct TunnelService {
     tuning: Tuning,
     /// 已启动（含连接失败）的隧道；停止后移除。
     running: Mutex<HashMap<String, Arc<Runner>>>,
+    /// 正在进行的测速，键为测速 ID。
+    speeds: Mutex<HashMap<String, CancellationToken>>,
     on_change: Mutex<Vec<ChangeFn>>,
     /// 串行化启动、停止，避免同一条隧道被并发启动两次。
     op: tokio::sync::Mutex<()>,
@@ -89,6 +102,7 @@ impl TunnelService {
             events,
             tuning,
             running: Mutex::new(HashMap::new()),
+            speeds: Mutex::default(),
             on_change: Mutex::new(Vec::new()),
             op: tokio::sync::Mutex::new(()),
             me: me.clone(),
@@ -547,6 +561,46 @@ impl TunnelService {
             .sum()
     }
 
+    /// 在隧道当前的 SSH 连接上测速，返回测速 ID；进度和结果推到 sink。隧道没有连上时报错。
+    pub fn speed_start(&self, id: &str, sink: SpeedSink) -> ApiResult<String> {
+        let runner = self.get_running(id);
+        let (runner, client) = runner
+            .and_then(|r| r.client().map(|c| (r, c)))
+            .ok_or_else(|| error::TUNNEL_NOT_CONNECTED.err())?;
+        let test_id = new_id();
+        let cancel = CancellationToken::new();
+        self.speeds
+            .lock()
+            .unwrap()
+            .insert(test_id.clone(), cancel.clone());
+
+        let (me, key) = (self.me.clone(), test_id.clone());
+        let (name, limits) = (runner.def().name.clone(), self.tuning.speed.clone());
+        tokio::spawn(async move {
+            match run_speed(&client, &limits, &cancel, &sink).await {
+                Ok((latency, up, down)) => {
+                    info!(tunnel = %name, latency_ms = latency.as_millis() as u64, up, down, "测速完成")
+                }
+                Err(SshError::Cancelled) => {}
+                Err(e) => {
+                    warn!(tunnel = %name, err = %e, "测速失败");
+                    sink(SpeedEvent::Failed { error: e.msg() });
+                }
+            }
+            if let Some(svc) = me.upgrade() {
+                svc.speeds.lock().unwrap().remove(&key);
+            }
+        });
+        Ok(test_id)
+    }
+
+    /// 取消测速，已经结束时没有影响。
+    pub fn speed_cancel(&self, test_id: &str) {
+        if let Some(c) = self.speeds.lock().unwrap().remove(test_id) {
+            c.cancel();
+        }
+    }
+
     /// 全部隧道，带代理密码，用于导出。
     pub fn export(&self) -> ApiResult<Vec<Tunnel>> {
         let mut list = self.store.list().map_err(store_err)?;
@@ -587,6 +641,45 @@ impl TunnelService {
         info!(count, "隧道已导入");
         self.changed();
         Ok(count)
+    }
+}
+
+/// 依次测延迟、上传、下载。下载放在最后：结束时还在路上的数据不会影响其他结果。
+async fn run_speed(
+    client: &SshClient,
+    limits: &speed::Limits,
+    cancel: &CancellationToken,
+    sink: &SpeedSink,
+) -> Result<(Duration, u64, u64), SshError> {
+    let latency = speed::latency(client, cancel).await?;
+    sink(SpeedEvent::Latency {
+        ms: latency.as_secs_f64() * 1000.0,
+    });
+
+    let on_rate = throttle(|rate| sink(SpeedEvent::Upload { rate, done: false }));
+    let up = speed::upload(client, limits, cancel, on_rate).await?;
+    sink(SpeedEvent::Upload {
+        rate: up,
+        done: true,
+    });
+
+    let on_rate = throttle(|rate| sink(SpeedEvent::Download { rate, done: false }));
+    let down = speed::download(client, limits, cancel, on_rate).await?;
+    sink(SpeedEvent::Download {
+        rate: down,
+        done: true,
+    });
+    Ok((latency, up, down))
+}
+
+/// 每隔 SPEED_INTERVAL 最多调用一次 f。
+fn throttle(f: impl Fn(u64)) -> impl FnMut(u64) {
+    let mut last = Instant::now();
+    move |rate| {
+        if last.elapsed() >= SPEED_INTERVAL {
+            last = Instant::now();
+            f(rate);
+        }
     }
 }
 

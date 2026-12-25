@@ -148,6 +148,8 @@ pub const TUNNEL_FILE_INVALID: Code =
 pub const TUNNEL_FILE_IO: Code = Code(900005, "err.tunnelFileIo", "读写 tunnels.json 失败");
 pub const TUNNEL_CONN_NOT_FOUND: Code =
     Code(900006, "err.tunnelConnNotFound", "这个连接已经关闭");
+pub const TUNNEL_NOT_CONNECTED: Code =
+    Code(900007, "err.tunnelNotConnected", "隧道还没有连接，无法测速");
 
 // -------------------- 远程桌面 600000 -------------------- //
 pub const RDP_CONNECT_FAILED: Code = Code(600001, "err.rdpConnectFailed", "远程桌面连接失败");

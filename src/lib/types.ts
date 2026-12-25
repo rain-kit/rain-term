@@ -820,6 +820,12 @@ export interface UsageView {
   tunnels: Record<string, TunnelUsage>;
 }
 
+/** 测速进度，依次测延迟、上传、下载；rate 单位为字节/秒，done 为 true 时是最终结果。failed 一定是最后一条。 */
+export type SpeedEvent =
+  | { type: "latency"; ms: number }
+  | { type: "upload" | "download"; rate: number; done: boolean }
+  | { type: "failed"; error: I18nMsg };
+
 /** 隧道上的一条活动连接。 */
 export interface ActiveConn {
   id: string;

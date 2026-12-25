@@ -75,6 +75,9 @@ export function formatBytes(n: number): string {
 /** 每秒的字节数：1536 → 1.5 KB/s。 */
 export const formatRate = (n: number) => t("monitor.rate", { value: formatBytes(n) });
 
+/** 每秒的字节数换算成带宽：1250000 → 10.0 Mbps。 */
+export const formatMbps = (n: number) => t("tunnel.speed.mbps", { value: ((n * 8) / 1e6).toFixed(1) });
+
 /** 12.345 → 12.3%；100 以上不保留小数。 */
 export const formatPercent = (n: number) => `${n >= 100 ? Math.round(n) : n.toFixed(1)}%`;
 

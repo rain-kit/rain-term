@@ -7,6 +7,7 @@ pub mod known_hosts;
 pub mod proxy;
 pub mod sftp;
 pub mod shell;
+pub mod speed;
 
 use std::borrow::Cow;
 use std::future::Future;

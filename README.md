@@ -70,7 +70,7 @@ When you run a newer Windows installer over an existing installation, it recomme
 - **SSH tunnels**
   - Local (`-L`), remote (`-R`) and dynamic (`-D`, SOCKS5 / HTTP proxy with optional authentication) forwarding over any saved SSH connection, including ones behind a jump host or the outbound proxy.
   - Start with the app, reconnect automatically, and keep running in the tray. Editing the connection restarts its running tunnels. Create one from a connection's context menu, and copy a terminal proxy command.
-  - Live and daily traffic charts, active connections you can close, and the app log.
+  - Live and daily traffic charts, active connections you can close, and the app log. Test a running tunnel's latency, upload and download speed to the SSH server.
 - **Safe by default**
   - Server fingerprints are verified on first connection and saved. Connections are refused if the fingerprint changes. Fingerprints in `~/.ssh/known_hosts` are trusted as well.
   - Passwords and private keys are stored encrypted on your device, separate from connection configs. Exported files encrypt them with the export password.

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
@@ -7,8 +8,9 @@ use crate::app::AppState;
 use crate::error::{self, ApiResult};
 use crate::i18n::Msg;
 use crate::logging::{self, LogEntry};
-use crate::model::tunnel::{ActiveConnView, SaveTunnelReq, Traffic, TunnelView};
+use crate::model::tunnel::{ActiveConnView, SaveTunnelReq, SpeedEvent, Traffic, TunnelView};
 use crate::service::traffic::{TrafficPoint, UsageView};
+use crate::service::tunnel::SpeedSink;
 
 type S<'a> = State<'a, AppState>;
 
@@ -80,6 +82,25 @@ pub async fn tunnel_conn_close(s: S<'_>, tunnel_id: String, conn_id: u64) -> Api
 #[tauri::command]
 pub async fn tunnel_conn_close_all(s: S<'_>) -> ApiResult<usize> {
     Ok(s.tunnels.close_all_connections())
+}
+
+/// 测量本机经隧道的 SSH 连接到服务器的延迟和速度，返回测速 ID；进度和结果推到 on_event。
+#[tauri::command]
+pub async fn tunnel_speed_start(
+    s: S<'_>,
+    id: String,
+    on_event: Channel<SpeedEvent>,
+) -> ApiResult<String> {
+    let sink: SpeedSink = Box::new(move |ev| {
+        let _ = on_event.send(ev);
+    });
+    s.tunnels.speed_start(&id, sink)
+}
+
+#[tauri::command]
+pub async fn tunnel_speed_cancel(s: S<'_>, test_id: String) -> ApiResult<()> {
+    s.tunnels.speed_cancel(&test_id);
+    Ok(())
 }
 
 #[tauri::command]

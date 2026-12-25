@@ -293,6 +293,18 @@ pub struct ActiveConnView {
     pub bytes_down: u64,
 }
 
+/// 测速的进度，依次测延迟、上传、下载；速率单位为字节/秒，done 为 true 时是最终结果。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum SpeedEvent {
+    /// 往返延迟，毫秒。
+    Latency { ms: f64 },
+    Upload { rate: u64, done: bool },
+    Download { rate: u64, done: bool },
+    /// 测速失败，一定是最后一条；取消时不推送。
+    Failed { error: Msg },
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

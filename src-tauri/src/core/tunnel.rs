@@ -107,6 +107,11 @@ impl Runner {
         self.status().listen_addr
     }
 
+    /// 当前的 SSH 连接，没有连上时为空。
+    pub fn client(&self) -> Option<Arc<SshClient>> {
+        self.client.borrow().clone()
+    }
+
     pub fn running(&self) -> bool {
         self.state.lock().unwrap().started
     }

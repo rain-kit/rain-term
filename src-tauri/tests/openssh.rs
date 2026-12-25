@@ -1,4 +1,4 @@
-//! 在 docker 里的真实 OpenSSH（tests/docker）上做集成测试：三种认证、跳板机、SFTP 传输，
+//! 在 docker 里的真实 OpenSSH（tests/docker）上做集成测试：三种认证、跳板机、SFTP 传输、隧道测速，
 //! 以及 vim、top、htop 的显示。需要 docker compose v2；本机没有 docker 或设置了
 //! RAIN_TERM_SKIP_DOCKER 时跳过。第一次运行要构建镜像，结束时删除容器。
 //! 会修改本进程的 SSH_AUTH_SOCK，所以只有一个测试函数，各项按顺序执行。
@@ -13,7 +13,9 @@ use std::time::Duration;
 use rain_term::core::rdp::cert::CertStore;
 use rain_term::core::ssh::known_hosts::HostKeyStore;
 use rain_term::core::ssh::shell::PtySize;
+use rain_term::core::ssh::speed::Limits;
 use rain_term::events::NoopSink;
+use rain_term::model::tunnel::{SaveTunnelReq, SpeedEvent, Tunnel, TunnelState};
 use rain_term::model::{AuthType, ConnParams, Connection, KeyImportReq, SaveConnReq, SshParams};
 use rain_term::secrets::{MemoryBackend, Secrets};
 use rain_term::service::conn::ConnService;
@@ -21,7 +23,8 @@ use rain_term::service::hostkey::HostKeyService;
 use rain_term::service::pool::ClientPool;
 use rain_term::service::session::{SessionEvent, SessionService};
 use rain_term::service::sftp::{AutoSizeEnd, FileKind, OpenOptions, SftpEvent, SftpService};
-use rain_term::store::ConnStore;
+use rain_term::service::tunnel::{TunnelService, Tuning};
+use rain_term::store::{ConnStore, TunnelStore};
 use russh::keys::ssh_key::LineEnding;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -382,6 +385,7 @@ async fn real_openssh() {
     agent_auth(&c).await;
     jump_host(&c).await;
     sftp_transfer(&c).await;
+    tunnel_speed(&c).await;
     tui_apps(&c).await;
 }
 
@@ -642,6 +646,83 @@ async fn sftp_transfer(c: &Containers) {
         "no",
         "目录连同内容一起删除"
     );
+}
+
+/// 隧道测速：直接连接和经跳板机都能测出速度，结束和取消后服务器上不留下测速命令。
+async fn tunnel_speed(c: &Containers) {
+    let f = fixture();
+    let direct = f.add("目标", ssh("127.0.0.1", c.target));
+    let j = f.add("跳板", ssh("127.0.0.1", c.bastion));
+    let jumped = f.add(
+        "内网目标",
+        SshParams {
+            jump_id: j,
+            ..ssh("target", 22)
+        },
+    );
+    let svc = TunnelService::new(
+        TunnelStore::new(f.dir.join("tunnels.json")),
+        f.conns.clone(),
+        Arc::new(NoopSink),
+        Tuning {
+            speed: Limits {
+                duration: Duration::from_secs(2),
+                warm_up: Duration::from_millis(500),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let commands_gone = async || {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while c.sh("target", "pgrep -x cat || true").trim() != "" {
+            assert!(tokio::time::Instant::now() < deadline, "测速命令没有结束");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    for conn_id in [direct, jumped] {
+        let t = Tunnel {
+            conn_id,
+            listen_host: "127.0.0.1".into(),
+            ..Default::default()
+        };
+        let req = SaveTunnelReq {
+            tunnel: t,
+            ..Default::default()
+        };
+        let id = svc.save(req).await.unwrap().tunnel.id;
+        svc.start(&id).await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            while svc.get(&id).unwrap().status.state != TunnelState::Connected {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("隧道没有连上");
+
+        // 第二次在下载途中取消。
+        for cancel in [false, true] {
+            let (tx, mut rx) = unbounded_channel();
+            let test = svc
+                .speed_start(&id, Box::new(move |e| drop(tx.send(e))))
+                .unwrap();
+            let (mut up, mut down) = (0, 0);
+            while let Some(ev) = tokio::time::timeout(WAIT, rx.recv()).await.unwrap() {
+                match ev {
+                    SpeedEvent::Failed { error } => panic!("测速失败：{}", error.text()),
+                    SpeedEvent::Upload { rate, done: true } => up = rate,
+                    SpeedEvent::Download { rate, done: true } => down = rate,
+                    SpeedEvent::Download { .. } if cancel => svc.speed_cancel(&test),
+                    _ => {}
+                }
+            }
+            eprintln!("上传 {} KB/s，下载 {} KB/s", up / 1024, down / 1024);
+            assert!(up > 100 * 1024);
+            assert_eq!(down > 100 * 1024, !cancel, "取消后不应有下载结果");
+            commands_gone().await;
+        }
+        svc.stop(&id).await;
+    }
 }
 
 async fn tui_apps(c: &Containers) {
