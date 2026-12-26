@@ -343,6 +343,10 @@ export interface FilePreview {
   size: number;
   /** 文件太大，text 只是开头部分。 */
   truncated: boolean;
+  /** 不是 UTF-8 编码，text 里有替换字符，不能修改后存回去。 */
+  lossy: boolean;
+  /** 文件开头有 UTF-8 BOM；text 里不带，保存时要加回去。 */
+  bom: boolean;
   /** 修改时间，Unix 秒；保存时连同 size 一起交回，用来判断文件有没有被别人改过。 */
   mtime?: number;
 }
@@ -351,6 +355,14 @@ export interface FilePreview {
 export interface FileSaved {
   size: number;
   mtime?: number;
+}
+
+/** 上次保存中断后再次保存时带上，后端据此认出自己写了一半的内容，不当成别人的修改。 */
+export interface SaveRetry {
+  /** 打开时或上次保存成功时的内容。 */
+  base: string;
+  /** 之后保存中断过的内容。 */
+  tried: string[];
 }
 
 /** 目录的总大小，符号链接不计入。 */
@@ -533,6 +545,8 @@ export type TransferEvent =
   | { type: "progress"; done: number; total: number }
   /** 拉取时本机已有最新的镜像。 */
   | { type: "upToDate" }
+  /** 取消时服务器拒绝停止命令，传输还在继续。 */
+  | { type: "cancelRefused"; hint: I18nMsg }
   | { type: "done" }
   /** reason 是 docker 报错的最后几行。 */
   | { type: "failed"; reason: string[] }
@@ -606,6 +620,8 @@ export interface ComposeService {
   containers: { id: string; name: string; state: string }[];
   /** running：有容器在运行，更换后启动并检查；stopped：只重建不启动。 */
   state: RecreateState;
+  /** 重建时要用 --scale 保持的容器数；不需要时没有。 */
+  scale?: number;
   /** 这个服务不能更换的原因。 */
   blocked?: I18nMsg;
 }
@@ -618,6 +634,8 @@ export interface ComposePlan {
   /** compose 命令的开头，不含 sudo 和 up 的参数。 */
   command: string[];
   services: ComposeService[];
+  /** 配置文件里用到的变量没有设置时的提醒，不影响更换。 */
+  warning?: I18nMsg;
   /** 整个项目都不能更换的原因。 */
   blocked?: I18nMsg;
 }

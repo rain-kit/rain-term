@@ -233,21 +233,27 @@ fn to_connections(mut raws: Vec<Raw>, import_key: &mut dyn FnMut(&str) -> Option
     for (i, raw) in raws.iter_mut().enumerate() {
         raw.id = format!("moba-{i}");
     }
-    let mut by_endpoint: HashMap<(String, i32, String), String> = HashMap::new();
-    for raw in raws.iter().filter(|r| !r.rdp) {
-        let port = if raw.port == 0 { 22 } else { raw.port };
+    // 按（地址, 端口, 用户, 它的上一跳）查找能当跳板的连接，上一跳不同的不能共用。
+    let endpoint = |host: &str, port: i32, user: &str, previous: &str| {
+        let port = if port == 0 { 22 } else { port };
+        (host.to_string(), port, user.to_string(), previous.to_string())
+    };
+    let mut by_endpoint: HashMap<(String, i32, String, String), String> = HashMap::new();
+    for raw in raws.iter().filter(|r| !r.rdp && r.gateways.is_empty()) {
         by_endpoint
-            .entry((raw.host.clone(), port, raw.user.clone()))
+            .entry(endpoint(&raw.host, raw.port, &raw.user, ""))
             .or_insert_with(|| raw.id.clone());
     }
     let mut extra = Vec::new();
     let mut next_extra = 0usize;
     let mut jumps: Vec<(String, String)> = Vec::new();
-    for raw in &raws {
+    // 跳数少的先处理，跳数多的才能复用它们。
+    let mut routed: Vec<&Raw> = raws.iter().filter(|r| !r.gateways.is_empty()).collect();
+    routed.sort_by_key(|r| r.gateways.len());
+    for raw in routed {
         let mut previous = String::new();
         for gw in &raw.gateways {
-            let port = if gw.port == 0 { 22 } else { gw.port };
-            let key = (gw.host.clone(), port, gw.user.clone());
+            let key = endpoint(&gw.host, gw.port, &gw.user, &previous);
             let id = if let Some(id) = by_endpoint.get(&key) {
                 id.clone()
             } else {
@@ -271,16 +277,17 @@ fn to_connections(mut raws: Vec<Raw>, import_key: &mut dyn FnMut(&str) -> Option
                     init_dir: String::new(),
                     gateways: Vec::new(),
                 });
+                if !previous.is_empty() {
+                    jumps.push((id.clone(), previous));
+                }
                 id
             };
-            if !previous.is_empty() && previous != id {
-                jumps.push((id.clone(), previous));
-            }
             previous = id;
         }
-        if !previous.is_empty() && previous != raw.id {
-            jumps.push((raw.id.clone(), previous));
-        }
+        by_endpoint
+            .entry(endpoint(&raw.host, raw.port, &raw.user, &previous))
+            .or_insert_with(|| raw.id.clone());
+        jumps.push((raw.id.clone(), previous));
     }
     raws.extend(extra);
     let mut out = Vec::new();
@@ -401,6 +408,32 @@ nested=#109#0%10.0.0.9%2222%dbuser%%-1%-1%%10.1.0.1__PIPE__10.1.0.2%22__PIPE__22
             .unwrap();
         assert_eq!(hop1.name, "a@10.1.0.1");
         assert!(hop1.jump_ref().is_none());
+    }
+
+    #[test]
+    fn saved_session_is_a_hop_only_when_its_route_matches() {
+        // t1 经 a、b；b 另存为直接连接，inner 经 a 连接，t3 直接连 inner 的地址当跳板。
+        let text = "\
+[Bookmarks]
+t1=#109#0%10.0.0.1%22%u%%-1%-1%%10.9.0.1__PIPE__10.9.0.2%22__PIPE__22%u__PIPE__u%
+t2=#109#0%10.0.0.2%22%u%%-1%-1%%10.9.0.1__PIPE__10.9.0.3%22__PIPE__22%u__PIPE__u%
+t3=#109#0%10.0.0.3%22%u%%-1%-1%%10.9.0.3%22%u%
+a=#109#0%10.9.0.1%22%u%
+b=#109#0%10.9.0.2%22%u%
+inner=#109#0%10.9.0.3%22%u%%-1%-1%%10.9.0.1%22%u%
+";
+        let conns = parse(text, &mut |_| None).unwrap();
+        let by = |n: &str| conns.iter().find(|c| c.name == n).unwrap();
+        let jump = |c: &Connection| c.jump_ref().map(|id| conns.iter().find(|c| c.id == id).unwrap());
+
+        assert!(by("b").jump_ref().is_none(), "已保存的直接连接不变");
+        let hop = jump(by("t1")).unwrap();
+        assert_eq!(hop.name, "u@10.9.0.2");
+        assert_eq!(jump(hop).unwrap().id, by("a").id, "跳板 b 要经过 a");
+        assert_eq!(jump(by("t2")).unwrap().id, by("inner").id, "跳板对得上时直接用");
+        let direct = jump(by("t3")).unwrap();
+        assert_ne!(direct.id, by("inner").id);
+        assert!(direct.jump_ref().is_none(), "第一跳是直接连接");
     }
 
     #[test]

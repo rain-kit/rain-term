@@ -9,6 +9,7 @@ import { devTimer } from "../lib/devTimer";
 import { formatResolution, isMac } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
+import { InputQueue, Keyboard, settled, splitWheel } from "../lib/rdpInput";
 import { useToast } from "../lib/store";
 import { usePageVisible } from "../lib/visible";
 import type { RdpInput, RdpNotice, RdpRemoteFiles, RdpTransfer } from "../lib/types";
@@ -28,8 +29,6 @@ const MSG_POINTER_HIDDEN = 4;
 const RESIZE_DELAY = 500;
 /** 浏览器滚一格约 100 像素，RDP 一格是 120。 */
 const WHEEL_RATIO = 1.2;
-/** RDP 一次滚动的取值范围是 9 位有符号数。 */
-const MAX_WHEEL = 255;
 const FALLBACK_SIZE = { w: 1920, h: 1080 };
 /** 和 SFTP 共用上次下载到的文件夹。 */
 const DOWNLOAD_DIR_KEY = "sftp.downloadDir";
@@ -114,15 +113,21 @@ function RdpView({
   const session = useRef<string | null>(null);
   /** 每次连接加一，旧连接迟到的消息据此丢弃。 */
   const gen = useRef(0);
-  /** gate 完成前排队的输入先不发。 */
-  const input = useRef<{ queue: RdpInput[]; busy: boolean; gate: Promise<void> }>({
-    queue: [],
-    busy: false,
-    gate: Promise.resolve(),
-  });
+  const [queue] = useState(
+    () =>
+      new InputQueue(
+        async (batch) => session.current && rdpApi.input(session.current, batch),
+        async () => session.current && rdpApi.releaseAll(session.current),
+      ),
+  );
+  const [keyboard] = useState(() => new Keyboard(isMac));
   const wheel = useRef({ v: 0, h: 0 });
   /** 最近一次和远程同步过的剪贴板文本，避免来回同步同一段内容。 */
   const lastClip = useRef<string | null>(null);
+  /** 最近一次同步，远程接受 lastClip 后完成。 */
+  const clipSync = useRef<Promise<void>>(Promise.resolve());
+  /** 最近一次请求的分辨率；画面要等远程调整完才变，不能拿画面大小比较。 */
+  const requested = useRef(FALLBACK_SIZE);
   const fitRef = useRef(fit);
   fitRef.current = fit;
   const clipboardRef = useRef(clipboard);
@@ -179,28 +184,24 @@ function RdpView({
     c.style.height = `${h * k}px`;
   };
 
-  // 输入按顺序逐批发送：并发的 invoke 不保证到达顺序。排队时连续的鼠标移动只保留最后一个。
   const send = (...events: RdpInput[]) => {
-    if (!session.current) return;
-    const q = input.current;
-    for (const e of events) {
-      if (e.t === "move" && q.queue[q.queue.length - 1]?.t === "move") q.queue[q.queue.length - 1] = e;
-      else q.queue.push(e);
-    }
-    if (q.busy) return;
-    q.busy = true;
-    (async () => {
-      while (q.queue.length) {
-        await q.gate;
-        const batch = q.queue;
-        q.queue = [];
-        const id = session.current;
-        if (!id) break;
-        await rdpApi.input(id, batch).catch(() => {});
-      }
-      q.queue = [];
-      q.busy = false;
-    })();
+    if (session.current && events.length) queue.push(...events);
+  };
+
+  /** 失去焦点时松开所有按键，避免远程卡键；排在还没发出的按键后面。 */
+  const releaseAll = () => {
+    keyboard.reset();
+    if (session.current) queue.releaseAll();
+  };
+
+  /** 标签大小和上次请求的分辨率不同时，请求新的分辨率。 */
+  const requestSize = () => {
+    const id = session.current;
+    const px = box.current && physicalSize(box.current);
+    if (!fitRef.current || !id || !px) return;
+    if (px.w === requested.current.w && px.h === requested.current.h) return;
+    requested.current = px;
+    rdpApi.resize(id, px.w, px.h, Math.round(dpr() * 100)).catch(() => {});
   };
 
   /** 本机剪贴板有新文本时交给远程，远程接受后才完成。 */
@@ -208,9 +209,13 @@ function RdpView({
     const id = session.current;
     if (!id || !clipboardRef.current) return;
     const text = await readText().catch(() => "");
-    if (!text || text === lastClip.current || session.current !== id) return;
-    lastClip.current = text;
-    await rdpApi.clipboard(id, text).catch(() => {});
+    if (!text || session.current !== id) return;
+    // 同样的文本可能还在等远程接受，一起等它完成。
+    if (text !== lastClip.current) {
+      lastClip.current = text;
+      clipSync.current = rdpApi.clipboard(id, text).catch(() => {});
+    }
+    await clipSync.current;
   };
 
   /** shareDir 是这次连接要用的共享文件夹，刚改过时连接设置可能还没刷新到 props。 */
@@ -224,6 +229,9 @@ function RdpView({
     let ended = false;
     // 新会话的远程剪贴板里还没有本机的内容。
     lastClip.current = null;
+    clipSync.current = Promise.resolve();
+    queue.clear();
+    keyboard.reset();
     setLinkedDir(shareDir);
     setShare(null);
     setRemoteFiles(null);
@@ -265,6 +273,7 @@ function RdpView({
       }
     };
     const px = physicalSize(el) ?? FALLBACK_SIZE;
+    requested.current = px;
     setStatus({ s: "connecting" });
     rdpApi
       .open(
@@ -306,6 +315,8 @@ function RdpView({
         session.current = id;
         pull(id);
         setStatus({ s: "connected" });
+        // 连接期间标签大小可能变过。
+        requestSize();
         if (document.activeElement === el) syncClipboard();
       })
       .catch((err) => {
@@ -348,13 +359,7 @@ function RdpView({
       layout();
       if (!fitRef.current) return;
       clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        const id = session.current;
-        const c = canvas.current;
-        const px = physicalSize(el);
-        if (!id || !c || !px || (px.w === c.width && px.h === c.height)) return;
-        rdpApi.resize(id, px.w, px.h, Math.round(dpr() * 100)).catch(() => {});
-      }, RESIZE_DELAY);
+      timer = window.setTimeout(requestSize, RESIZE_DELAY);
     });
     ro.observe(el);
     connect();
@@ -381,7 +386,7 @@ function RdpView({
   // 切换到这个标签时聚焦；切走时松开所有按键，避免远程卡键。
   useEffect(() => {
     if (!active) {
-      if (session.current) rdpApi.releaseAll(session.current).catch(() => {});
+      releaseAll();
       return;
     }
     const id = requestAnimationFrame(() => {
@@ -414,30 +419,29 @@ function RdpView({
   };
 
   const onKey = (e: ReactKeyboardEvent, down: boolean) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (down && e.ctrlKey && e.altKey && e.code === "Enter") {
-      toggleFullscreen();
-      return;
-    }
-    // 会话已经结束，回车不发给远程，改为重新连接。
-    if (status.s === "closed") {
+    // 断开提示里打开的对话框不在画面里，但按键会沿组件树冒泡到这里，留给对话框处理。
+    if (!box.current?.contains(e.target as Node)) return;
+    const fullscreenKey = down && e.ctrlKey && e.altKey && e.code === "Enter";
+    // 会话已经结束，回车不发给远程，改为重新连接；焦点在按钮上时由按钮响应。
+    if (status.s === "closed" && !fullscreenKey) {
+      if (e.target !== box.current) {
+        if (e.key === "Enter") e.stopPropagation();
+        return;
+      }
+      // Tab 用来移到按钮上，其他按键（如 F5）不触发浏览器的默认操作。
+      if (e.key !== "Tab") e.preventDefault();
       if (down && isReconnectEnter(e.nativeEvent)) reconnect();
       return;
     }
+    e.preventDefault();
+    e.stopPropagation();
+    if (fullscreenKey) {
+      toggleFullscreen();
+      return;
+    }
     // 获得焦点时的同步可能还没完成，或者剪贴板是在焦点没离开时变的；粘贴键排在同步之后，否则远程粘贴出旧内容。
-    if (down && isPaste(e)) input.current.gate = syncClipboard();
-    if (isMac && (e.code === "MetaLeft" || e.code === "MetaRight")) {
-      send({ t: "key", code: e.code === "MetaLeft" ? "ControlLeft" : "ControlRight", down });
-      return;
-    }
-    // macOS 按住 ⌘ 时其他键不触发 keyup，按下时直接补上松开，否则远程会卡键。
-    if (isMac && e.metaKey) {
-      if (down && e.code) send({ t: "key", code: e.code, down: true }, { t: "key", code: e.code, down: false });
-      return;
-    }
-    if (e.code) send({ t: "key", code: e.code, down });
-    else if (down && e.key.length === 1) send({ t: "text", text: e.key });
+    if (down && isPaste(e) && session.current) queue.hold(syncClipboard());
+    send(...keyboard.events(e.nativeEvent, down));
   };
 
   const tapWin = () => {
@@ -456,6 +460,9 @@ function RdpView({
     const id = session.current;
     if (!id || !paths.length) return;
     try {
+      // 本机剪贴板里还没同步的文本先交给远程，否则获得焦点时的同步会顶掉刚放上去的文件。
+      await settled(syncClipboard());
+      if (session.current !== id) return;
       const r = await rdpApi.upload(id, paths);
       putTransfer(r.transfer, false);
       toast.info(t("rdp.files.uploadReady"));
@@ -607,7 +614,7 @@ function RdpView({
         onKeyDown={(e) => onKey(e, true)}
         onKeyUp={(e) => onKey(e, false)}
         onFocus={syncClipboard}
-        onBlur={() => session.current && rdpApi.releaseAll(session.current).catch(() => {})}
+        onBlur={releaseAll}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -630,12 +637,11 @@ function RdpView({
             const out: RdpInput[] = [];
             for (const vertical of [true, false]) {
               const key = vertical ? "v" : "h";
-              const units = Math.trunc(clamp(w[key], -MAX_WHEEL, MAX_WHEEL));
-              if (!units) continue;
-              w[key] -= units;
-              out.push({ t: "wheel", vertical, units });
+              const { units, rest } = splitWheel(w[key]);
+              w[key] = rest;
+              out.push(...units.map((n): RdpInput => ({ t: "wheel", vertical, units: n })));
             }
-            if (out.length) send(...out);
+            send(...out);
           }}
         />
         {dropping && (

@@ -80,6 +80,7 @@ export default function LogsPage({ nav }: { nav: ReactNode }) {
   const clear = async () => {
     try {
       await logApi.clear();
+      buffer.current = [];
       setLogs([]);
     } catch (e) {
       toast.error(e);

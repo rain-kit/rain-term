@@ -3,6 +3,7 @@ import { Copy, LoaderCircle } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { errorMessage } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { defaultInterpreter, parseScript, scriptCommand, type ScriptInfo } from "../lib/script";
 import { useToast } from "../lib/store";
 import type { FileEntry, FilePreview } from "../lib/types";
@@ -90,7 +91,7 @@ function RunForm({ entry, name, production, sudo: rootDefault, read, onRun, onCl
     else setRunError(true);
   };
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Enter" && !e.defaultPrevented && e.target instanceof HTMLInputElement) {
+    if (isEnter(e) && !e.defaultPrevented && e.target instanceof HTMLInputElement) {
       e.preventDefault();
       submit();
     }

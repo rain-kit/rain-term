@@ -2,6 +2,7 @@ import { Download, Loader2, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { connApi, ErrorCode, errorCode } from "../lib/api";
 import { t, useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { useToast } from "../lib/store";
 import { Button, Dialog, Field, PasswordInput } from "./ui";
 
@@ -101,7 +102,7 @@ export default function BackupDialog({ task, onClose }: { task: BackupTask | nul
               setPassword(e.target.value);
               setError("");
             }}
-            onKeyDown={(e) => e.key === "Enter" && submit()}
+            onKeyDown={(e) => isEnter(e) && submit()}
           />
         </Field>
         {exporting && (
@@ -113,7 +114,7 @@ export default function BackupDialog({ task, onClose }: { task: BackupTask | nul
                 setConfirm(e.target.value);
                 setConfirmError("");
               }}
-              onKeyDown={(e) => e.key === "Enter" && submit()}
+              onKeyDown={(e) => isEnter(e) && submit()}
             />
           </Field>
         )}

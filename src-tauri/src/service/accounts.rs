@@ -1,7 +1,7 @@
 //! 登录用户：用户名和密码或私钥保存一份，多个连接按 ID 引用，改密码时只改一处。
 //! 列表保存在 accounts.json；密码加密存进 secrets.json，私钥引用密钥管理里的密钥。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -181,24 +181,43 @@ impl AccountService {
     }
 
     /// 导入登录用户和各自的密码，密钥 ID 要先换成本机的。返回文件里的 ID 到本机 ID 的对应和新增的数量。
-    /// 名称、用户名、认证方式、连接类型和密钥都相同的用户已经存在时直接使用，不重复添加。
-    pub fn import(&self, list: Vec<(Account, String)>) -> ApiResult<(HashMap<String, String>, usize)> {
+    /// 名称、用户名、认证方式、连接类型和密钥都相同的用户已经存在时直接使用，不重复添加；
+    /// 本机的每个用户最多对应文件里的一个，有几个相同的时密码也相同的优先。
+    pub fn import(&self, mut list: Vec<(Account, String)>) -> ApiResult<(HashMap<String, String>, usize)> {
         if list.is_empty() {
             return Ok((HashMap::new(), 0));
         }
+        for (a, _) in &mut list {
+            a.normalize();
+            a.password.clear();
+        }
         let now = Local::now();
         let (ids, added) = self.modify(|existing| {
+            let mut matched: Vec<Option<String>> = vec![None; list.len()];
+            let mut used: HashSet<String> = HashSet::new();
+            for same_password in [true, false] {
+                for ((a, password), slot) in list.iter().zip(&mut matched) {
+                    if slot.is_some() {
+                        continue;
+                    }
+                    let found = existing.iter().find(|x| {
+                        (&x.name, &x.user, x.auth, x.scope, &x.key_id)
+                            == (&a.name, &a.user, a.auth, a.scope, &a.key_id)
+                            && !used.contains(&x.id)
+                            && (!same_password
+                                || self.secrets.get(&x.id, secrets::PASSWORD).is_ok_and(|p| p == *password))
+                    });
+                    if let Some(x) = found {
+                        used.insert(x.id.clone());
+                        *slot = Some(x.id.clone());
+                    }
+                }
+            }
             let mut ids = HashMap::new();
             let mut added = 0;
-            for (mut a, password) in list {
-                a.normalize();
-                a.password.clear();
-                let same = existing.iter().find(|x| {
-                    (&x.name, &x.user, x.auth, x.scope, &x.key_id)
-                        == (&a.name, &a.user, a.auth, a.scope, &a.key_id)
-                });
-                if let Some(x) = same {
-                    ids.insert(a.id, x.id.clone());
+            for ((mut a, password), same) in list.into_iter().zip(matched) {
+                if let Some(id) = same {
+                    ids.insert(a.id, id);
                     continue;
                 }
                 let old = std::mem::replace(&mut a.id, new_id());
@@ -311,6 +330,40 @@ mod tests {
         svc.remove(&v.account.id).unwrap();
         assert_eq!(svc.get(&v.account.id).unwrap_err().code, error::ACCOUNT_NOT_FOUND.0);
         assert!(!svc.secrets.has(&v.account.id, secrets::PASSWORD), "删除用户时删除密码");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn import_keeps_lookalike_accounts_apart() {
+        let dir = std::env::temp_dir().join(format!("rd-accounts-{}", new_id()));
+        let svc = service(&dir);
+        let entry = |id: &str, password: &str| {
+            let a = Account { id: id.into(), user: "root".into(), ..Default::default() };
+            (a, password.to_string())
+        };
+        let file = || vec![entry("a", "pw1"), entry("b", "pw2")];
+        let check = |ids: &HashMap<String, String>| {
+            assert_eq!(svc.password(&ids["a"]).unwrap(), "pw1");
+            assert_eq!(svc.password(&ids["b"]).unwrap(), "pw2");
+        };
+
+        // 本机已有的一个和文件里的第二个相同，第一个要另外添加。
+        let local = save(&svc, entry("", "pw2").0, false).unwrap().account.id;
+        svc.secrets.set(&local, secrets::PASSWORD, "pw2").unwrap();
+        let (ids, added) = svc.import(file()).unwrap();
+        assert_eq!((added, &ids["b"]), (1, &local));
+        check(&ids);
+
+        let (again, added) = svc.import(file()).unwrap();
+        assert_eq!((added, &again), (0, &ids), "再次导入不重复添加");
+        let mut reversed = file();
+        reversed.reverse();
+        assert_eq!(svc.import(reversed).unwrap(), (ids, 0), "和顺序无关");
+
+        // 本机改过其中一个的密码时，仍然对应到它，不重复添加也不改回去。
+        svc.secrets.set(&local, secrets::PASSWORD, "changed").unwrap();
+        assert_eq!(svc.import(file()).unwrap().1, 0);
+        assert_eq!(svc.password(&local).unwrap(), "changed");
         let _ = std::fs::remove_dir_all(dir);
     }
 

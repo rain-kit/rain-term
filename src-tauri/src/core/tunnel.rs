@@ -283,6 +283,7 @@ impl Runner {
             let mut opts = forward::Options::new(forward::tcp_dialer(), self.stats.clone());
             opts.target = Some((self.def.target_host.clone(), self.def.target_port as u16));
             opts.proto = "remote";
+            opts.ssh_client = true;
             opts.idle_timeout = seconds(self.def.idle_timeout_seconds);
             opts.max_conns = self.def.max_conns.max(0) as usize;
             opts.name = self.def.name.clone();

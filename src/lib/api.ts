@@ -43,6 +43,7 @@ import type {
   SessionEvent,
   Settings,
   SettingsInput,
+  SaveRetry,
   SftpEvent,
   SftpOpened,
   SftpOpenOptions,
@@ -72,6 +73,7 @@ export const ErrorCode = {
   importWrongPassword: 100010,
   sftpSudoPasswordRequired: 400004,
   sftpSudoWrongPassword: 400005,
+  sftpSaveInterrupted: 400007,
 } as const;
 
 export const errorCode = (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as ApiError).code : undefined);
@@ -220,9 +222,9 @@ export const sftpApi = {
   remove: (id: string, paths: string[]) => invoke<void>("sftp_remove", { id, paths }),
   /** 读取文本文件的开头部分，二进制文件报错。 */
   preview: (id: string, path: string) => invoke<FilePreview>("sftp_preview", { id, path }),
-  /** 用 text 覆盖文件；size、mtime 是预览时给出的值，文件之后被改过、超过 1 MB 或不是文本时报错。 */
-  save: (id: string, path: string, text: string, size: number, mtime?: number) =>
-    invoke<FileSaved>("sftp_save", { id, path, text, size, mtime: mtime ?? null }),
+  /** 用 text 覆盖文件；size、mtime 是预览时给出的值，文件之后被改过、超过 1 MB 或不是 UTF-8 文本时报错；上次保存中断后再保存时带上 retry。 */
+  save: (id: string, path: string, text: string, size: number, mtime?: number, retry?: SaveRetry) =>
+    invoke<FileSaved>("sftp_save", { id, path, text, size, mtime: mtime ?? null, retry: retry ?? null }),
   /** 递归计算目录大小；被 cancelDirSize 取消时返回 null。 */
   dirSize: (id: string, path: string) => invoke<DirSize | null>("sftp_dir_size", { id, path }),
   /** 取消这个面板上正在进行的目录大小计算，包括自动统计。 */

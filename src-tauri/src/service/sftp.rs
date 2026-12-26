@@ -12,13 +12,15 @@ use std::time::Duration;
 
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::protocol::{FileAttributes, FileType};
+use russh_sftp::client::fs::File as RemoteFile;
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{OnceCell, Semaphore, mpsc};
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit, mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
 use super::conn::ConnService;
@@ -44,6 +46,19 @@ pub const PREVIEW_LIMIT: usize = 1024 * 1024;
 const META_CONCURRENCY: usize = 16;
 /// 一个传输任务里同时传的文件数；大量小文件时时间主要花在 open、close 的往返上。
 const FILE_CONCURRENCY: usize = 4;
+/// 在途数据按这么大一份计数。
+const FLIGHT_UNIT: u64 = 64 * 1024;
+/// 一个传输任务里几个文件合计最多同时在途 2MB。在途数据太多时，慢速链路上排在后面的请求等不到回复就超时了。
+/// SSH channel 的窗口也是 2MB，再多也不会更快。
+const FLIGHT_LIMIT: u32 = 32;
+/// 单个文件最多同时在途多少份，和 core/ssh/sftp.rs 里打开会话时的并发设置对应：写 16 × 64KB，读 8 × 256KB。
+const UPLOAD_FLIGHT: u32 = 16;
+const DOWNLOAD_FLIGHT: u32 = 32;
+/// 传输中断后，等已发出的打开请求有结果、等删除没写完的文件，各自最多等这么久；连接没有响应时不会一直卡住。
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// 保存失败后恢复原来内容的最长时间。
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
+const BOM: &[u8] = "\u{feff}".as_bytes();
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -95,6 +110,10 @@ pub struct Preview {
     pub size: u64,
     /// 文件超过 PREVIEW_LIMIT，text 只是开头部分。
     pub truncated: bool,
+    /// 不是 UTF-8，text 里有替换字符，不能修改后存回去。
+    pub lossy: bool,
+    /// 文件开头有 UTF-8 BOM；text 里不带，保存时由前端加回去。
+    pub bom: bool,
     /// 修改时间，Unix 秒；保存时用它和 size 判断文件在打开后有没有被改过。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtime: Option<u32>,
@@ -107,6 +126,16 @@ pub struct Saved {
     pub size: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtime: Option<u32>,
+}
+
+/// 上次保存中断后再次保存时带上，用来认出远程文件里我们自己写了一半的内容。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveRetry {
+    /// 打开时或上次保存成功时的内容。
+    pub base: String,
+    /// 之后保存中断过的内容。
+    pub tried: Vec<String>,
 }
 
 /// 目录的总大小。符号链接不跟随，不计入。
@@ -473,17 +502,22 @@ impl SftpService {
     pub async fn preview(&self, id: &str, path: &str) -> ApiResult<Preview> {
         let p = self.panel(id)?;
         let head = read_head(&p.sftp, path).await?;
+        let lossy = !is_utf8(&head.buf, head.truncated);
+        let bom = head.buf.starts_with(BOM);
         let text = decode_text(head.buf, head.truncated).ok_or_else(|| not_text(path))?;
         Ok(Preview {
             text,
             size: head.size,
             truncated: head.truncated,
+            lossy,
+            bom,
             mtime: head.mtime,
         })
     }
 
-    /// 用 text 覆盖远程文件。size、mtime 是打开时预览给出的值，文件在这之后被改过、
-    /// 超过 PREVIEW_LIMIT 或不是文本时拒绝，远程内容不变。
+    /// 用 text 覆盖远程文件，权限和属主不变。size、mtime 是打开时预览给出的值，文件在这之后被改过、
+    /// 超过 PREVIEW_LIMIT 或不是 UTF-8 文本时拒绝，远程内容不变。
+    /// 写到一半失败时返回 SFTP_SAVE_INTERRUPTED，再次保存时带上 retry，不会把自己写了一半的内容当成别人的修改。
     pub async fn save(
         &self,
         id: &str,
@@ -491,6 +525,7 @@ impl SftpService {
         text: &str,
         size: u64,
         mtime: Option<u32>,
+        retry: Option<&SaveRetry>,
     ) -> ApiResult<Saved> {
         let p = self.panel(id)?;
         let head = read_head(&p.sftp, path).await?;
@@ -500,19 +535,40 @@ impl SftpService {
                 msg!("err.sftp.tooLargeToEdit", "文件太大，不能在这里修改"),
             )));
         }
-        if head.buf.contains(&0) {
-            return Err(not_text(path));
+        let retry = retry.filter(|r| own_partial(&head.buf, r));
+        if retry.is_none() {
+            if head.buf.contains(&0) {
+                return Err(not_text(path));
+            }
+            if head.size != size || head.mtime != mtime {
+                return Err(error::SFTP_FILE_CHANGED.msg(on_path(
+                    path,
+                    msg!("err.sftp.changed", "文件已经变了，请重新打开"),
+                )));
+            }
+            if !is_utf8(&head.buf, false) {
+                return Err(error::SFTP_FAILED.msg(on_path(
+                    path,
+                    msg!("err.sftp.notUtf8", "不是 UTF-8 编码的文件，不能在这里修改"),
+                )));
+            }
         }
-        if head.size != size || head.mtime != mtime {
-            return Err(error::SFTP_FILE_CHANGED.msg(on_path(
-                path,
-                msg!("err.sftp.changed", "文件已经变了，请重新打开"),
-            )));
+        let shrink = (text.len() as u64) < head.size;
+        // 打开时不清空，打开失败时远程内容没有动过。
+        let target = Overwrite::open(&p.sftp, path, shrink)
+            .await
+            .map_err(|e| failed(path, &e))?;
+        if let Err(e) = target.write(&p.sftp, path, text.as_bytes()).await {
+            let old = retry.map_or(head.buf.as_slice(), |r| r.base.as_bytes());
+            let restored = tokio::time::timeout(RESTORE_TIMEOUT, async {
+                let target = Overwrite::open(&p.sftp, path, true).await?;
+                target.write(&p.sftp, path, old).await
+            })
+            .await
+            .is_ok_and(|r| r.is_ok());
+            warn!(conn = %p.conn_name, path, err = %e, restored, "保存修改失败");
+            return Err(error::SFTP_SAVE_INTERRUPTED.cause(e));
         }
-        let write_err = |e| error::SFTP_FAILED.msg(remote_io_err(path, e));
-        let mut file = p.sftp.create(path).await.map_err(|e| failed(path, &e))?;
-        file.write_all(text.as_bytes()).await.map_err(write_err)?;
-        file.shutdown().await.map_err(write_err)?;
         let mtime = p.sftp.metadata(path).await.ok().and_then(|m| m.mtime);
         info!(conn = %p.conn_name, path, bytes = text.len(), "已保存修改");
         Ok(Saved {
@@ -1026,6 +1082,66 @@ async fn read_head(sftp: &SftpSession, path: &str) -> ApiResult<Head> {
     })
 }
 
+/// 覆盖远程文件用的句柄。打开时不清空文件，写入中断时原来的内容不会全丢；也不换成新文件，权限和属主不变。
+struct Overwrite {
+    file: RemoteFile,
+    /// 新内容更短时，写完后用它截掉多余的部分。写入的结果要关闭 file 才知道，所以另开一个。
+    tail: Option<RemoteFile>,
+}
+
+impl Overwrite {
+    async fn open(sftp: &SftpSession, path: &str, shrink: bool) -> Result<Self, SftpError> {
+        let file = sftp.open_with_flags(path, OpenFlags::WRITE).await?;
+        let tail = if shrink {
+            Some(sftp.open_with_flags(path, OpenFlags::WRITE).await?)
+        } else {
+            None
+        };
+        Ok(Overwrite { file, tail })
+    }
+
+    async fn write(mut self, sftp: &SftpSession, path: &str, data: &[u8]) -> io::Result<()> {
+        self.file.write_all(data).await?;
+        self.file.shutdown().await?;
+        let Some(tail) = self.tail else {
+            return Ok(());
+        };
+        let len = data.len() as u64;
+        // /proc 下的文件大小报告为 0，不用截。
+        let fits = async || tail.metadata().await.is_ok_and(|m| m.len() <= len);
+        if fits().await {
+            return Ok(());
+        }
+        let size = FileAttributes {
+            size: Some(len),
+            ..Default::default()
+        };
+        let cut = tail.set_metadata(size).await.is_ok() && fits().await;
+        drop(tail);
+        if !cut {
+            // 有的服务器不能修改文件大小，或者回复成功但没有改：只能清空后重写。
+            debug!(path, "服务器不支持截短文件，清空后重写");
+            let mut file = sftp.create(path).await?;
+            file.write_all(data).await?;
+            file.shutdown().await?;
+        }
+        Ok(())
+    }
+}
+
+/// 远程文件现在的内容是不是我们上次保存中断留下的：写到一半时每个位置不是原来的内容就是要写的内容；
+/// 清空后重写或变长时中断，是要写的内容的开头部分。
+fn own_partial(cur: &[u8], r: &SaveRetry) -> bool {
+    let base = r.base.as_bytes();
+    let at = |t: &[u8], i: usize, b: &u8| t.get(i) == Some(b);
+    r.tried.iter().any(|t| t.as_bytes().starts_with(cur))
+        || (!r.tried.is_empty()
+            && cur.len() >= base.len()
+            && cur.iter().enumerate().all(|(i, b)| {
+                at(base, i, b) || r.tried.iter().any(|t| at(t.as_bytes(), i, b))
+            }))
+}
+
 /// 面板打开时进入的目录。
 async fn start_dir(sftp: &SftpSession, init_dir: &str) -> String {
     let home = sftp
@@ -1086,6 +1202,14 @@ fn local_name(name: &str) -> String {
         "_".to_string()
     } else {
         s
+    }
+}
+
+/// 是不是 UTF-8；truncated 为 true 时末尾被截断的半个字符不算错。
+fn is_utf8(buf: &[u8], truncated: bool) -> bool {
+    match std::str::from_utf8(buf) {
+        Ok(_) => true,
+        Err(e) => truncated && e.error_len().is_none(),
     }
 }
 
@@ -1297,6 +1421,10 @@ struct Ctx {
     last: Mutex<Instant>,
     /// 正在写的文件，传输中断时删掉。
     partial: Mutex<Vec<Partial>>,
+    /// 正在打开要写入的文件的任务，见 [`Ctx::open_tracked`]。
+    opening: TaskTracker,
+    /// 几个文件共用的在途数据名额，共 FLIGHT_LIMIT 份。
+    flight: Semaphore,
 }
 
 impl Ctx {
@@ -1331,6 +1459,60 @@ impl Ctx {
     fn untrack(&self, p: Partial) {
         self.partial.lock().unwrap().retain(|x| *x != p);
     }
+
+    /// 打开要写入的文件，打开后登记为 p。打开的请求发出后撤不回来，所以放在单独的任务里：
+    /// 传输被中止时它照样执行完并登记，文件不会留下。打开失败的不登记，免得删掉没有动过的文件。
+    async fn open_tracked<T: Send + 'static>(
+        self: &Arc<Self>,
+        p: Partial,
+        open: impl Future<Output = Result<T, Msg>> + Send + 'static,
+    ) -> Result<T, Msg> {
+        let (tx, rx) = oneshot::channel();
+        let ctx = self.clone();
+        self.opening.spawn(async move {
+            let r = open.await;
+            if r.is_ok() {
+                ctx.track(p);
+            }
+            // 传输已经中止时，打开的文件在这里关闭。
+            let _ = tx.send(r);
+        });
+        rx.await.expect("打开文件的任务不会中途退出")
+    }
+
+    /// 传输中断后删掉没写完的文件。要在传输的任务都停下后调用。
+    async fn discard_partial(&self) {
+        self.opening.close();
+        if tokio::time::timeout(CLEANUP_TIMEOUT, self.opening.wait())
+            .await
+            .is_err()
+        {
+            warn!(task = %self.id, "等待打开文件的结果超时，可能留下空文件");
+        }
+        let partial = std::mem::take(&mut *self.partial.lock().unwrap());
+        let removes = partial.into_iter().map(|p| {
+            let sftp = self.sftp.clone();
+            async move {
+                match p {
+                    Partial::Local(p) => drop(tokio::fs::remove_file(p).await),
+                    Partial::Remote(p) => drop(sftp.remove_file(p).await),
+                }
+            }
+        });
+        let _ = tokio::time::timeout(CLEANUP_TIMEOUT, concurrent(removes, META_CONCURRENCY)).await;
+    }
+
+    /// 传 size 字节的文件前占用在途名额，max 是单个文件最多占用的份数。大文件占满名额，小文件可以几个一起传。
+    async fn reserve(&self, size: u64, max: u32) -> SemaphorePermit<'_> {
+        self.flight
+            .acquire_many(flight_units(size, max))
+            .await
+            .expect("名额不会关闭")
+    }
+}
+
+fn flight_units(size: u64, max: u32) -> u32 {
+    size.div_ceil(FLIGHT_UNIT).clamp(1, max as u64) as u32
 }
 
 fn local_err(path: &Path, e: io::Error) -> Msg {
@@ -1371,17 +1553,13 @@ async fn worker(panel: Arc<Panel>, mut rx: mpsc::UnboundedReceiver<Job>, pool: A
                 total: AtomicU64::new(0),
                 last: Mutex::new(Instant::now()),
                 partial: Mutex::default(),
+                opening: TaskTracker::new(),
+                flight: Semaphore::new(FLIGHT_LIMIT as usize),
             });
             let start = Instant::now();
             let r = run(&ctx, &job).await;
             if r.is_err() {
-                let partial = std::mem::take(&mut *ctx.partial.lock().unwrap());
-                for p in partial {
-                    match p {
-                        Partial::Local(p) => drop(tokio::fs::remove_file(p).await),
-                        Partial::Remote(p) => drop(panel.sftp.remove_file(p).await),
-                    }
-                }
+                ctx.discard_partial().await;
             }
             let what = match job.direction {
                 Direction::Upload => "上传",
@@ -1698,17 +1876,20 @@ async fn ensure_remote_dir(sftp: &SftpSession, path: &str) -> Result<(), Msg> {
     }
 }
 
-async fn upload_file(ctx: &Ctx, f: FileItem<PathBuf, String>) -> Result<(), Msg> {
+async fn upload_file(ctx: &Arc<Ctx>, f: FileItem<PathBuf, String>) -> Result<(), Msg> {
     let (local, remote) = (f.src.as_path(), f.dst.as_str());
+    let _flight = ctx.reserve(f.size, UPLOAD_FLIGHT).await;
     let mut src = tokio::fs::File::open(local)
         .await
         .map_err(|e| local_err(local, e))?;
+    let (sftp, path) = (ctx.sftp.clone(), f.dst.clone());
     let mut dst = ctx
-        .sftp
-        .create(remote)
-        .await
-        .map_err(|e| remote_err(remote, &e))?;
-    ctx.track(Partial::Remote(remote.to_string()));
+        .open_tracked(Partial::Remote(f.dst.clone()), async move {
+            sftp.create(path.as_str())
+                .await
+                .map_err(|e| remote_err(&path, &e))
+        })
+        .await?;
     let mut buf = vec![0u8; BUF_SIZE];
     loop {
         let n = src.read(&mut buf).await.map_err(|e| local_err(local, e))?;
@@ -1725,17 +1906,22 @@ async fn upload_file(ctx: &Ctx, f: FileItem<PathBuf, String>) -> Result<(), Msg>
     Ok(())
 }
 
-async fn download_file(ctx: &Ctx, f: FileItem<String, PathBuf>) -> Result<(), Msg> {
+async fn download_file(ctx: &Arc<Ctx>, f: FileItem<String, PathBuf>) -> Result<(), Msg> {
     let (remote, local) = (f.src.as_str(), f.dst.as_path());
+    let _flight = ctx.reserve(f.size, DOWNLOAD_FLIGHT).await;
     let mut src = ctx
         .sftp
         .open(remote)
         .await
         .map_err(|e| remote_err(remote, &e))?;
-    let mut dst = tokio::fs::File::create(local)
-        .await
-        .map_err(|e| local_err(local, e))?;
-    ctx.track(Partial::Local(local.to_path_buf()));
+    let path = f.dst.clone();
+    let mut dst = ctx
+        .open_tracked(Partial::Local(f.dst.clone()), async move {
+            tokio::fs::File::create(&path)
+                .await
+                .map_err(|e| local_err(&path, e))
+        })
+        .await?;
     let mut buf = vec![0u8; BUF_SIZE];
     loop {
         let n = src
@@ -1809,6 +1995,47 @@ mod tests {
         assert_eq!(decode_text(b"ab\xe4\xb8".to_vec(), true).as_deref(), Some("ab"));
         assert_eq!(decode_text(b"ab\xe4\xb8".to_vec(), false).as_deref(), Some("ab\u{fffd}"));
         assert_eq!(decode_text(b"\xff\xfex".to_vec(), true).as_deref(), Some("\u{fffd}\u{fffd}x"));
+    }
+
+    #[test]
+    fn utf8_check() {
+        assert!(is_utf8("中文".as_bytes(), false));
+        assert!(!is_utf8(b"\xd6\xd0=1\n", false), "GBK");
+        assert!(is_utf8(b"ab\xe4\xb8", true), "末尾被截断的半个字符");
+        assert!(!is_utf8(b"ab\xe4\xb8", false));
+        assert!(!is_utf8(b"\xff\xfex", true));
+    }
+
+    #[test]
+    fn recognizes_own_partial_save() {
+        let retry = |base: &str, tried: &[&str]| SaveRetry {
+            base: base.into(),
+            tried: tried.iter().map(|t| t.to_string()).collect(),
+        };
+        let r = retry("port=80\nold tail\n", &["port=9090\n"]);
+        assert!(own_partial(b"port=80\nold tail\n", &r), "还没写进去");
+        assert!(own_partial(b"port=9090\nd tail\n", &r), "写完了还没截短");
+        assert!(own_partial(b"port=90\nold tail\n", &r), "写了一部分");
+        assert!(own_partial(b"port=9090\n", &r), "其实已经写完");
+        assert!(own_partial(b"port=", &r), "清空后重写时中断");
+        assert!(!own_partial(b"port=80\nold tail\nmore\n", &r), "别人在后面追加了");
+        assert!(!own_partial(b"port=80\n", &r), "别人删掉了后面的内容");
+        assert!(!own_partial(b"port=81\nold tail\n", &r));
+
+        let grow = retry("ab", &["xyzw"]);
+        assert!(own_partial(b"xyz", &grow), "变长时中断");
+        assert!(own_partial(b"abzw", &grow), "恢复原内容时中断");
+        assert!(own_partial(b"1bcd", &retry("abcd", &["1", "123456"])), "几次保存都中断过");
+        assert!(!own_partial(b"", &retry("ab", &[])), "没有中断过");
+        assert!(!own_partial(b"ab", &retry("ab", &[])));
+    }
+
+    #[test]
+    fn flight_is_shared_by_size() {
+        assert_eq!(flight_units(0, UPLOAD_FLIGHT), 1);
+        assert_eq!(flight_units(FLIGHT_UNIT + 1, UPLOAD_FLIGHT), 2);
+        assert_eq!(flight_units(u64::MAX, UPLOAD_FLIGHT), UPLOAD_FLIGHT);
+        assert!(flight_units(u64::MAX, DOWNLOAD_FLIGHT) <= FLIGHT_LIMIT, "不能超过总数，否则一直等不到");
     }
 
     #[test]

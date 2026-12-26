@@ -3,9 +3,13 @@
 //! 这里定位 image 所在的行、生成在服务器上执行的脚本；脚本输出的步骤标记和更换容器镜像相同，用 docker_run::Parser 解析。
 //! 不依赖 Tauri，方便单独测试。
 
+use std::collections::HashMap;
+
 use serde::Serialize;
+use serde_yaml::Value;
 
 use super::docker_run::{PRELUDE, quote};
+use super::docker_transfer::stop_fn;
 
 pub const PROJECT_LABEL: &str = "com.docker.compose.project";
 pub const SERVICE_LABEL: &str = "com.docker.compose.service";
@@ -95,13 +99,44 @@ fn key_rest(t: &str) -> Option<(&str, &str)> {
     Some((key, after.trim_start()))
 }
 
+/// 内容里有没有单独出现的这个词，前后不是名称里的字符。
+fn mentions(lines: &[&str], word: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    lines.iter().filter(|l| is_content(l)).any(|l| {
+        l.match_indices(word)
+            .any(|(i, _)| !l[..i].ends_with(part) && !l[i + word.len()..].starts_with(part))
+    })
+}
+
+/// 服务写成一行（`web: {image: x}`）、锚点引用或带标签时的结果：可能写了 image 的一律算读不懂，不能当成没写。
+fn inline_service(rest: &str, body: &[&str]) -> Found {
+    let null = matches!(rest.split(" #").next().unwrap_or_default().trim_end(), "null" | "~");
+    if null || (rest.starts_with('{') && !mentions(body, "image")) {
+        Found::Service
+    } else {
+        Found::Unsupported
+    }
+}
+
 /// 在配置文件里找服务的 image。只认块状写法：顶层的 services，下面一层是服务名，再下面一层是 image。
 pub fn find_image(text: &str, service: &str) -> Found {
     let lines: Vec<&str> = text.lines().collect();
-    let Some(top) = lines.iter().position(|l| {
-        indent(l) == 0 && matches!(key_rest(l.trim_end()), Some((k, r)) if k == "services" && block_start(r))
-    }) else {
-        return Found::Absent;
+    let services = |l: &str| match key_rest(l.trim_end()) {
+        Some(("services", r)) if indent(l) == 0 => Some(block_start(r)),
+        _ => None,
+    };
+    let top = match lines.iter().position(|l| services(l).is_some()) {
+        Some(i) if services(lines[i]) == Some(true) => i,
+        inline => {
+            // 整个 services 写成一行，或者整个文件是 JSON。
+            let json = lines.iter().position(|l| is_content(l)).filter(|&i| lines[i].trim_start().starts_with('{'));
+            return match inline.or(json) {
+                Some(i) if mentions(&lines[i..], service) => {
+                    if mentions(&lines[i..], "image") { Found::Unsupported } else { Found::Service }
+                }
+                _ => Found::Absent,
+            };
+        }
     };
 
     let mut level = None;
@@ -114,7 +149,14 @@ pub fn find_image(text: &str, service: &str) -> Found {
         if n == 0 || n < *level.get_or_insert(n) {
             break;
         }
-        if Some(n) == level && matches!(key_rest(l.trim()), Some((k, r)) if k == service && block_start(r)) {
+        if Some(n) == level
+            && let Some((k, rest)) = key_rest(l.trim())
+            && k == service
+        {
+            if !block_start(rest) {
+                let end = (i + 1..lines.len()).find(|&j| is_content(lines[j]) && indent(lines[j]) <= n).unwrap_or(lines.len());
+                return inline_service(rest, &lines[i..end]);
+            }
             start = Some((i, n));
             break;
         }
@@ -204,6 +246,63 @@ pub fn find_in_files(texts: &[&str], service: &str) -> (usize, Found) {
     best.unwrap_or((0, if build { Found::Build } else { Found::Absent }))
 }
 
+/// `docker compose config` 合并全部配置文件、代入变量后的一个服务。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    pub image: Option<String>,
+    /// 按配置文件应有的容器数：scale、deploy.replicas，都没写时是 1。
+    pub scale: u32,
+    /// 写了 container_name，只能有一个容器，不能用 --scale。
+    pub fixed_name: bool,
+}
+
+/// 解析 `docker compose config` 的输出；读不懂时为空，按不知道处理。
+pub fn parse_config(text: &str) -> HashMap<String, Resolved> {
+    let root: Value = serde_yaml::from_str(text).unwrap_or_default();
+    let count = |v: Option<&Value>| -> Option<u32> {
+        let v = v?;
+        v.as_u64().and_then(|n| n.try_into().ok()).or_else(|| v.as_str()?.parse().ok())
+    };
+    let services = root.get("services").and_then(Value::as_mapping).into_iter().flatten();
+    services
+        .filter_map(|(k, v)| {
+            let r = Resolved {
+                image: v.get("image").and_then(Value::as_str).map(String::from),
+                scale: count(v.get("scale")).or_else(|| count(v.get("deploy")?.get("replicas"))).unwrap_or(1),
+                fixed_name: v.get("container_name").is_some_and(|n| !n.is_null()),
+            };
+            Some((k.as_str()?.to_string(), r))
+        })
+        .collect()
+}
+
+/// 重建时要不要用 --scale 保持现在的容器数 count：用 --scale 扩容过、或和配置文件不同时才需要。
+/// resolved 为 None 表示不知道配置文件里的数量。
+pub fn keep_scale(count: u32, resolved: Option<&Resolved>) -> Option<u32> {
+    let needed = match resolved {
+        Some(r) => !r.fixed_name && (count > 1 || count != r.scale),
+        None => count > 1,
+    };
+    (count > 0 && needed).then_some(count)
+}
+
+/// 从 `docker compose config` 的标准错误里找出没有设置、被当成空字符串的变量，不重复。
+/// docker compose 写作 `The \"TAG\" variable is not set.`，docker-compose 写作 `The TAG variable is not set.`。
+pub fn unset_variables(stderr: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in stderr.lines() {
+        let Some((before, _)) = line.split_once(" variable is not set") else {
+            continue;
+        };
+        let name = before.rsplit(' ').next().unwrap_or_default().trim_matches(['"', '\\', '\'']);
+        let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if valid && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
 /// 服务名和 compose 允许的一样，不以 - 开头，不会被当成选项。
 pub fn valid_service(s: &str) -> bool {
     s.len() <= 255
@@ -231,16 +330,21 @@ pub struct Project {
     pub env_files: Vec<String>,
 }
 
+/// compose 命令的全局参数，docker compose 和 docker-compose 相同。
+pub fn global_args(name: &str, dir: &str, files: &[String], env_files: &[String]) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-p".into(), name.into(), "--project-directory".into(), dir.into()];
+    for f in files {
+        a.extend(["-f".into(), f.clone()]);
+    }
+    for f in env_files {
+        a.extend(["--env-file".into(), f.clone()]);
+    }
+    a
+}
+
 impl Project {
     fn global_args(&self) -> Vec<String> {
-        let mut a = vec!["-p".into(), self.name.clone(), "--project-directory".into(), self.dir.clone()];
-        for f in &self.files {
-            a.extend(["-f".into(), f.clone()]);
-        }
-        for f in &self.env_files {
-            a.extend(["--env-file".into(), f.clone()]);
-        }
-        a
+        global_args(&self.name, &self.dir, &self.files, &self.env_files)
     }
 
     /// 给用户看的 compose 命令开头，不含 sudo 和 up 的参数。
@@ -256,9 +360,13 @@ impl Project {
 }
 
 /// 只重建这些服务，不动它们依赖的服务；start 为 false 时只创建不启动（原来没在运行的服务）。
-pub fn up_args(services: &[&str], start: bool) -> Vec<String> {
+/// scales 是要保持的容器数，见 [`keep_scale`]；里面不属于 services 的忽略。
+pub fn up_args(services: &[&str], scales: &[(&str, u32)], start: bool) -> Vec<String> {
     let mode = if start { "-d" } else { "--no-start" };
     let mut a: Vec<String> = vec!["up".into(), mode.into(), "--no-deps".into()];
+    for (s, n) in scales.iter().filter(|(s, _)| services.contains(s)) {
+        a.extend(["--scale".into(), format!("{s}={n}")]);
+    }
     a.extend(services.iter().map(|s| s.to_string()));
     a
 }
@@ -299,6 +407,8 @@ pub struct Script<'a> {
     /// 更换镜像的服务：原来在运行的重建后启动并检查，没在运行的只重建。
     pub running: &'a [&'a str],
     pub stopped: &'a [&'a str],
+    /// 重建和回滚时要保持的容器数。
+    pub scales: &'a [(&'a str, u32)],
 }
 
 impl Script<'_> {
@@ -323,6 +433,8 @@ impl Script<'_> {
         for (i, e) in self.edits.iter().enumerate() {
             s.push_str(&format!("f{i}={}\nk{i}={}\nb{i}=\n", quote(e.file), quote(e.backup)));
         }
+        s.push_str(stop_fn(self.sudo));
+        s.push('\n');
         s.push_str(PRELUDE);
 
         // 恢复已经备份过的配置文件，全部恢复成功时 ok 不为空。
@@ -334,10 +446,10 @@ impl Script<'_> {
         }
         s.push_str("}\nup() {\n");
         if !self.running.is_empty() {
-            s.push_str(&format!("  compose {} || return 1\n", words(&up_args(self.running, true))));
+            s.push_str(&format!("  compose {} || return 1\n", words(&up_args(self.running, self.scales, true))));
         }
         if !self.stopped.is_empty() {
-            s.push_str(&format!("  compose {} || return 1\n", words(&up_args(self.stopped, false))));
+            s.push_str(&format!("  compose {} || return 1\n", words(&up_args(self.stopped, self.scales, false))));
         }
         s.push_str(
             "}\nrollback() {\n  say \"$M rollback\"\n  restore\n  \
@@ -448,12 +560,72 @@ volumes:
         assert_eq!(find_image(FILE, "worker"), Found::Unsupported);
         assert_eq!(find_image(FILE, "data"), Found::Absent, "volumes 下面的不算");
         assert_eq!(find_image(FILE, "ports"), Found::Absent);
-        assert_eq!(find_image("services: {web: {image: x}}\n", "web"), Found::Absent);
+        assert_eq!(find_image("services: {web: {image: x}}\n", "web"), Found::Unsupported);
         assert_eq!(find_image("version: '3'\n", "web"), Found::Absent);
 
         let crlf = "services:\r\n    web:\r\n        image: 'a/b:1'\r\n";
         let l = image(find_image(crlf, "web"));
         assert_eq!((l.index, l.line.as_str()), (2, "        image: 'a/b:1'"));
+    }
+
+    #[test]
+    fn inline_styles_are_not_ignored() {
+        let find = |body: &str| find_image(&format!("services:\n  db:\n    image: x\n{body}\n  api:\n    image: y\n"), "web");
+        for body in [
+            "  web: {image: nginx:1.26}",
+            "  \"web\": { ports: [\"80:80\"], \"image\": nginx }",
+            "  web: {\n      image: nginx:1.26\n    }",
+            "  web: *base",
+            "  web: &w {image: nginx}",
+            "  web: !override",
+        ] {
+            assert_eq!(find(body), Found::Unsupported, "{body}");
+        }
+        for body in ["  web: {ports: [\"80:80\"]}", "  web: { labels: { my-image: x } }", "  web: null", "  web: ~  # 空"] {
+            assert_eq!(find(body), Found::Service, "{body}");
+        }
+        assert_eq!(find("  web2: {image: x}"), Found::Absent);
+
+        let json = "{\n  \"services\": {\n    \"web\": { \"image\": \"nginx\" }\n  }\n}\n";
+        assert_eq!(find_image(json, "web"), Found::Unsupported);
+        assert_eq!(find_image(json, "db"), Found::Absent);
+        assert_eq!(find_image("services: {web: {ports: [80]}}\n", "web"), Found::Service);
+
+        let base = "services:\n  web:\n    image: nginx:1.25\n";
+        let (i, f) = find_in_files(&[base, "services:\n  web: {image: nginx:1.26}\n"], "web");
+        assert_eq!((i, f), (1, Found::Unsupported), "后面的文件覆盖了 image，不能去改前面的");
+        assert_eq!(find_in_files(&[base, "services:\n  web: {ports: [80]}\n"], "web").0, 0);
+    }
+
+    #[test]
+    fn resolved_config() {
+        let c = parse_config(
+            "name: site\nservices:\n  web:\n    image: nginx:1.25\n    scale: 3\n  db:\n    image: postgres\n    deploy:\n      replicas: 2\n  one:\n    build: .\n    container_name: one\n",
+        );
+        assert_eq!(c["web"], Resolved { image: Some("nginx:1.25".into()), scale: 3, fixed_name: false });
+        assert_eq!(c["db"].scale, 2);
+        assert_eq!(c["one"], Resolved { image: None, scale: 1, fixed_name: true });
+        assert!(parse_config("").is_empty());
+        assert!(parse_config("a: [").is_empty());
+
+        assert_eq!(keep_scale(3, Some(&c["web"])), Some(3));
+        assert_eq!(keep_scale(1, Some(&c["web"])), Some(1), "现在的数量比配置文件里少");
+        assert_eq!(keep_scale(1, Some(&c["one"])), None);
+        assert_eq!(keep_scale(2, Some(&c["one"])), None, "固定了容器名时不能用 --scale");
+        assert_eq!(keep_scale(1, None), None);
+        assert_eq!(keep_scale(2, None), Some(2));
+        assert_eq!(keep_scale(0, Some(&c["web"])), None);
+    }
+
+    #[test]
+    fn finds_unset_variables() {
+        let v2 = r#"time="2026-12-25T10:08:10Z" level=warning msg="The \"DB_PASS\" variable is not set. Defaulting to a blank string."
+time="2026-12-25T10:08:10Z" level=warning msg="The \"DB_PASS\" variable is not set. Defaulting to a blank string."
+time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute `version` is obsolete""#;
+        assert_eq!(unset_variables(v2), vec!["DB_PASS"]);
+        let v1 = "WARNING: The TAG variable is not set. Defaulting to a blank string.\nWARNING: The DB_PASS variable is not set. Defaulting to a blank string.\n";
+        assert_eq!(unset_variables(v1), vec!["TAG", "DB_PASS"]);
+        assert!(unset_variables("").is_empty());
     }
 
     #[test]
@@ -485,8 +657,8 @@ volumes:
             "docker compose -p site --project-directory /srv/site -f /srv/site/compose.yaml -f /srv/site/compose.prod.yaml --env-file /srv/site/.env"
         );
         assert!(project(Tool::V1).base().join(" ").starts_with("docker-compose -p site"));
-        assert_eq!(up_args(&["web", "db"], true).join(" "), "up -d --no-deps web db");
-        assert_eq!(up_args(&["web"], false).join(" "), "up --no-start --no-deps web");
+        assert_eq!(up_args(&["web", "db"], &[], true).join(" "), "up -d --no-deps web db");
+        assert_eq!(up_args(&["web"], &[("db", 2), ("web", 3)], false).join(" "), "up --no-start --no-deps --scale web=3 web");
         assert_eq!(absolute("docker-compose.yml", "/srv/site/"), "/srv/site/docker-compose.yml");
         assert_eq!(absolute("/a/b.yml", "/srv"), "/a/b.yml");
         assert!(valid_service("web_1.x-y"));
@@ -512,6 +684,7 @@ volumes:
             edits: &edits,
             running: &["web"],
             stopped: &["db"],
+            scales: &[("web", 3)],
         }
         .render();
         assert!(s.contains("D='sudo -n docker'\nS='sudo -n'\nimg='nginx:1.27 postgres:17'\n"));
@@ -522,7 +695,7 @@ volumes:
             "O5='    image: nginx:1.25   # 跟随上游' R5='    image: nginx:1.27   # 跟随上游' O13='    image: \"postgres:16\"' R13='    image: \"postgres:17\"' awk -v lines='5 13' '"
         ));
         assert!(s.contains("printf '%s' \"${new%.}\" | $S tee -- \"$f0\""), "不用临时文件，用 tee 写回保留属主和权限");
-        assert!(s.contains("  compose 'up' '-d' '--no-deps' 'web' || return 1\n  compose 'up' '--no-start' '--no-deps' 'db' || return 1\n"));
+        assert!(s.contains("  compose 'up' '-d' '--no-deps' '--scale' 'web=3' 'web' || return 1\n  compose 'up' '--no-start' '--no-deps' 'db' || return 1\n"));
         assert!(s.contains("for s in 'web'; do\n"), "只检查原来在运行的服务");
         assert!(s.contains("--filter 'label=com.docker.compose.oneoff=False' --filter \"label=com.docker.compose.service=$s\""));
         assert!(s.contains("e=$($S rm -f -- \"$k0\" 2>&1 >/dev/null)"));
@@ -535,6 +708,7 @@ volumes:
             edits: &edits[..],
             running: &[],
             stopped: &["web"],
+            scales: &[],
         }
         .render();
         assert!(s.contains("S=''\n"));

@@ -126,10 +126,26 @@ export function checkNetwork(r: NetworkRow) {
   return validNetName(n.name) && n.aliases.every(validNetName) && (!n.ip || validIp(n.ip));
 }
 
+/** 自定义的 seccomp 配置是 JSON 内容，docker 只接受文件路径，执行时改成从标准输入读，和后端 split_seccomp 一致。 */
+function splitSeccomp(options: string[][]) {
+  let json: string | undefined;
+  const rows = options.map((row) =>
+    row.map((w, i) => {
+      const prefix = row[i - 1] === "--security-opt" ? "seccomp=" : "--security-opt=seccomp=";
+      if (!w.startsWith(prefix) || !w.slice(prefix.length).trimStart().startsWith("{")) return w;
+      json = w.slice(prefix.length);
+      return `${prefix}/dev/stdin`;
+    }),
+  );
+  return { rows, json };
+}
+
 /** 只读的命令预览，和后端实际执行的 docker create、docker network connect 参数相同。 */
 export function previewCommand(o: { sudo: boolean; name: string; image: string; options: string[][]; command: string[]; networks: RecreateNetwork[] }) {
   const docker = o.sudo ? "sudo docker" : "docker";
-  const create = [`${docker} create --name ${shellQuote(o.name)}`, ...o.options.map(joinWords), [o.image, ...o.command].map(shellQuote).join(" ")];
+  const { rows, json } = splitSeccomp(o.options);
+  const input = json === undefined ? "" : `printf '%s' ${shellQuote(json)} | `;
+  const create = [`${input}${docker} create --name ${shellQuote(o.name)}`, ...rows.map(joinWords), [o.image, ...o.command].map(shellQuote).join(" ")];
   const lines = [create.join(" \\\n  ")];
   for (const n of o.networks) {
     const parts = [`${docker} network connect`, ...n.aliases.map((a) => `--alias ${shellQuote(a)}`)];

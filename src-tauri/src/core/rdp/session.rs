@@ -247,6 +247,15 @@ fn protocol(e: impl std::fmt::Display) -> Msg {
     msg!("err.rdp.protocol", "远程桌面协议错误").with_cause(e)
 }
 
+/// 远程剪贴板的文本用 CRLF 换行，macOS 和 Linux 用 LF，不转换时粘贴到远程可能全在一行。
+fn to_crlf(text: &str) -> String {
+    to_lf(text).replace('\n', "\r\n")
+}
+
+fn to_lf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
 fn no_remote_files() -> Msg {
     msg!("err.rdp.noRemoteFiles", "远程剪贴板里没有文件，请先在远程复制文件")
 }
@@ -298,6 +307,8 @@ struct Session<E> {
     announcing: Vec<oneshot::Sender<()>>,
     /// 等显示控制通道就绪后再发的分辨率。
     pending_resize: Option<(u32, u32, u32)>,
+    /// 最近一次请求的分辨率；画面要等服务器调整完才变，不能拿画面大小判断要不要再请求。
+    requested: (u32, u32),
     files: Files,
     lock_checked: Instant,
     #[cfg(debug_assertions)]
@@ -478,13 +489,16 @@ impl<E: FnMut(Event) + Send> Session<E> {
             ClipEvent::RemoteOther => self.set_remote(None),
             ClipEvent::DataRequested => {
                 let resp = match &self.local_text {
-                    Some(t) => FormatDataResponse::new_unicode_string(t).into_owned(),
+                    Some(t) if cfg!(windows) => FormatDataResponse::new_unicode_string(t).into_owned(),
+                    Some(t) => FormatDataResponse::new_unicode_string(&to_crlf(t)).into_owned(),
                     None => FormatDataResponse::new_error().into_owned(),
                 };
                 let msgs = self.cliprdr().map(|c| c.submit_format_data(resp));
                 self.svc(msgs).await?;
             }
             ClipEvent::RemoteText(text) => {
+                // 存的和写进本机剪贴板的是同一份，下次同步时比较相等，不会再发回去。
+                let text = if cfg!(windows) { text } else { to_lf(&text) };
                 self.local_text = Some(text.clone());
                 (self.emit)(Event::Clipboard(text));
             }
@@ -520,7 +534,15 @@ impl<E: FnMut(Event) + Send> Session<E> {
             ClipEvent::Unlocked(lock) => {
                 self.files.locks.remove(&lock);
             }
-            ClipEvent::Accepted => self.announced(),
+            ClipEvent::Accepted => {
+                self.announced();
+                let current = self.files.current;
+                if let Some(u) = current.and_then(|id| self.files.uploads.get_mut(&id))
+                    && u.accepted()
+                {
+                    self.files.changed.insert(u.id);
+                }
+            }
             ClipEvent::Rejected => {
                 self.announced();
                 let current = self.files.current;
@@ -800,9 +822,10 @@ impl<E: FnMut(Event) + Send> Session<E> {
         }
         self.pending_resize = None;
         let (w, h) = MonitorLayoutEntry::adjust_display_size(w, h);
-        if (w, h) == (self.image.width() as u32, self.image.height() as u32) {
+        if (w, h) == self.requested {
             return Ok(());
         }
+        self.requested = (w, h);
         if let Some(r) = self.stage.encode_resize(w, h, Some(scale), None) {
             let frame = r.map_err(|e| Some(protocol(e.report())))?;
             self.send(frame).await?;
@@ -950,6 +973,7 @@ pub async fn run(
         local_text: None,
         announcing: Vec::new(),
         pending_resize: None,
+        requested: (size.width.into(), size.height.into()),
         files: Files::default(),
         lock_checked: Instant::now(),
         #[cfg(debug_assertions)]
@@ -1066,6 +1090,13 @@ mod tests {
         assert_eq!(&msg[6..14], &[1, 0, 0, 0, 2, 0, 2, 0]);
         assert_eq!(msg.len(), 6 + 8 + 2 * 2 * 4);
         assert!(msg[14..].chunks(4).all(|px| px[3] == 0xFF));
+    }
+
+    #[test]
+    fn clipboard_newlines() {
+        assert_eq!(to_crlf("a\nb\r\nc\n"), "a\r\nb\r\nc\r\n", "已有的 CRLF 不重复加");
+        assert_eq!(to_lf("a\r\nb\nc\r"), "a\nb\nc\r");
+        assert_eq!(to_lf(&to_crlf("x\n\ny")), "x\n\ny");
     }
 
     #[tokio::test]

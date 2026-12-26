@@ -132,16 +132,16 @@ pub(super) fn split_user(target: &str, user: &str) -> (String, String) {
     }
 }
 
-/// 会话里直接写的跳板机（不是另一个已保存的会话）补成单独的 SSH 连接；同一地址、端口和用户只补一个。
+/// 会话里直接写的跳板机（不是另一个已保存的会话）补成单独的 SSH 连接；同一地址、端口、用户和上一跳只补一个。
 #[derive(Default)]
 pub(super) struct Hops(Vec<Connection>);
 
 impl Hops {
-    /// 返回跳板连接的 ID：conns 或已经补出的连接里有同一地址、端口和用户的 SSH 连接时直接用它。
+    /// 返回跳板连接的 ID：conns 或已经补出的连接里有同一地址、端口和用户的 SSH 连接，并且它自己的跳板就是 p 的上一跳时直接用它。
     pub fn id_for(&mut self, conns: &[Connection], p: SshParams) -> String {
         let same = |c: &&Connection| {
             matches!(&c.params, ConnParams::Ssh(x)
-                if x.host.eq_ignore_ascii_case(&p.host) && x.port == p.port && x.user == p.user)
+                if x.host.eq_ignore_ascii_case(&p.host) && x.port == p.port && x.user == p.user && x.jump_id == p.jump_id)
         };
         if let Some(c) = conns.iter().chain(&self.0).find(same) {
             return c.id.clone();

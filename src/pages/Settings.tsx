@@ -8,6 +8,7 @@ import { errorMessage, settingsApi } from "../lib/api";
 import { PROXY_KIND_LABEL, SHELL_LABEL, shellOptions } from "../lib/format";
 import { useI18n, type Language } from "../lib/i18n";
 import { normalizeSuffixes } from "../lib/logfile";
+import { isEnter } from "../lib/reconnectKey";
 import { useConns, useSettings, useToast, useUpdate } from "../lib/store";
 import type {
   ColorScheme,
@@ -73,7 +74,7 @@ function SuffixInput({ value, onChange }: { value: string[]; onChange: (v: strin
       onChange={(e) => setDraft(e.target.value)}
       onBlur={commit}
       onKeyDown={(e) => {
-        if (e.key === "Enter") commit();
+        if (isEnter(e)) commit();
         else if (e.key === "Escape") setDraft(text);
       }}
     />
@@ -107,12 +108,13 @@ function ProxySection({ proxy }: { proxy: ProxySettings }) {
   const [confirmOff, setConfirmOff] = useState(false);
 
   // 保存后或导入配置后，表单换成新的设置。
-  const saved = JSON.stringify(proxy);
-  useEffect(() => {
-    setForm(proxyForm(proxy));
+  const reset = (p: ProxySettings) => {
+    setForm(proxyForm(p));
     setPassword("");
     setClearPassword(false);
-  }, [saved]);
+  };
+  const saved = JSON.stringify(proxy);
+  useEffect(() => reset(proxy), [saved]);
 
   const set = (patch: Partial<typeof form>) => {
     setForm((f) => ({ ...f, ...patch }));
@@ -122,7 +124,8 @@ function ProxySection({ proxy }: { proxy: ProxySettings }) {
   const portOk = Number.isInteger(port) && port >= 1 && port <= 65535;
   const enabled = form.kind !== "none";
   const dirty = JSON.stringify(form) !== JSON.stringify(proxyForm(proxy)) || !!password || clearPassword;
-  const input = (): ProxyInput => ({ ...form, host: form.host.trim(), port, password, clearPassword });
+  // 不使用代理时端口输入框不显示，里面填错了就沿用已保存的端口，不影响关闭代理。
+  const input = (): ProxyInput => ({ ...form, host: form.host.trim(), port: portOk ? port : proxy.port, password, clearPassword });
   const using = conns.filter((c) => c.proxy).length;
 
   const test = async () => {
@@ -140,7 +143,8 @@ function ProxySection({ proxy }: { proxy: ProxySettings }) {
   const save = async () => {
     setBusy("save");
     try {
-      await saveProxy(input());
+      // 只换了密码时 saved 不变，上面的 effect 不会执行，在这里重置。
+      reset((await saveProxy(input())).proxy);
       toast.success(t("settings.proxy.saved"));
     } catch (e) {
       toast.error(e);

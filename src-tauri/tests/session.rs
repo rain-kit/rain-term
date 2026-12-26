@@ -239,6 +239,83 @@ async fn tabs_share_one_connection() {
 }
 
 #[tokio::test]
+async fn edited_conn_opens_new_connection() {
+    let (old, new) = (TestServer::start().await, TestServer::start().await);
+    let f = fixture(&old);
+    HostKeyStore::new(f.dir.join("known_hosts"), vec![])
+        .add("127.0.0.1", new.addr.port(), new.key.public_key())
+        .unwrap();
+    let id = f.add_conn(old.addr.port(), 30, "");
+    let mut a = f.open(&id).await;
+    a.read_until("$ ").await;
+
+    let save = |edit: &dyn Fn(&mut Connection)| {
+        let mut conn = f.conns.get(&id).unwrap().conn;
+        edit(&mut conn);
+        f.conns
+            .save(SaveConnReq {
+                conn,
+                ..Default::default()
+            })
+            .unwrap();
+    };
+    let set_port = |port: u16| {
+        save(&|c| {
+            if let ConnParams::Ssh(p) = &mut c.params {
+                p.port = port as i32;
+            }
+        })
+    };
+
+    // 不影响连接的改动照常复用。
+    save(&|c| c.name = "改名".into());
+    let b = f.open(&id).await;
+    assert_eq!((f.pool.count(), old.accepted.load(Ordering::SeqCst)), (1, 1));
+    f.svc.close(&b.id).await;
+
+    // 改了地址、还没有新连接时，监控和 Docker 继续用旧的。
+    set_port(new.addr.port());
+    let old_client = f.pool.existing(&id).expect("旧连接还在使用");
+    f.pool.release(&old_client);
+
+    let mut c = f.open(&id).await;
+    c.send("echo on new").await;
+    c.read_until("on new\r\n").await;
+    assert_eq!(
+        (
+            old.accepted.load(Ordering::SeqCst),
+            new.accepted.load(Ordering::SeqCst)
+        ),
+        (1, 1),
+        "新标签连到新地址"
+    );
+    assert_eq!(f.pool.count(), 2);
+    let cur = f.pool.existing(&id).unwrap();
+    assert!(!Arc::ptr_eq(&cur, &old_client), "有新连接时用新的");
+    f.pool.release(&cur);
+    a.send("echo still here").await;
+    a.read_until("still here\r\n").await;
+
+    // 旧连接在最后一个标签关闭后断开，不影响新的。
+    f.svc.close(&a.id).await;
+    eventually("旧连接应断开", || {
+        f.pool.count() == 1 && !old_client.alive()
+    })
+    .await;
+    c.send("echo again").await;
+    c.read_until("again\r\n").await;
+
+    // 关闭全部时旧的也要断开。
+    set_port(old.addr.port());
+    let _d = f.open(&id).await;
+    assert_eq!(f.pool.count(), 2);
+    let last = f.pool.existing(&id).unwrap();
+    f.pool.close_all();
+    assert_eq!(f.pool.count(), 0);
+    assert!(!cur.alive() && !last.alive());
+}
+
+#[tokio::test]
 async fn cwd_report_only_when_enabled() {
     let srv = TestServer::start().await;
     let f = fixture(&srv);

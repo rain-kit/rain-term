@@ -21,6 +21,12 @@ export function saveGroups(groups: string[]) {
 /** 拖动排好的分组顺序；不在里面的分组排在后面，按原来的先后。 */
 export const loadGroupOrder = () => loadList(ORDER_KEY);
 
+/** 按拖动排好的顺序排列分组，没排过的放在后面，保持原来的先后。 */
+export function sortGroups(names: string[], order: string[]): string[] {
+  const rank = new Map(order.map((g, i) => [g, i]));
+  return [...names].sort((a, b) => (rank.get(a) ?? order.length) - (rank.get(b) ?? order.length));
+}
+
 export function saveGroupOrder(order: string[]) {
   localStorage.setItem(ORDER_KEY, JSON.stringify(order));
 }

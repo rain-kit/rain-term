@@ -122,6 +122,11 @@ pub const SFTP_SUDO_PASSWORD_REQUIRED: Code =
     Code(400004, "err.sftpSudoPasswordRequired", "sudo 需要密码");
 pub const SFTP_SUDO_WRONG_PASSWORD: Code = Code(400005, "err.sftpSudoWrongPassword", "sudo 密码错误");
 pub const SFTP_FILE_CHANGED: Code = Code(400006, "err.sftpFileChanged", "文件已被修改");
+pub const SFTP_SAVE_INTERRUPTED: Code = Code(
+    400007,
+    "err.sftpSaveInterrupted",
+    "保存没有完成，服务器上的文件可能只写了一部分；修改还在，可以重新保存",
+);
 
 // -------------------- 工作区 500000 -------------------- //
 pub const WORKSPACE_SAVE_FAILED: Code =

@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 use crate::core::stats::{Collector, Conn};
 use crate::util::join_host_port;
-use relay::{Activity, RelayError, is_closed_err, pipe, relay};
+use relay::{Activity, Limits, RelayError, is_closed_err, pipe, pipe_ahead, relay};
 
 pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
@@ -93,6 +93,8 @@ pub struct Options {
     pub target: Option<(String, u16)>,
     /// 写入连接统计的协议名，端口转发模式下使用，如 "local"、"remote"。
     pub proto: &'static str,
+    /// 接入的连接是 SSH 通道（远程转发）时为 true；为 false 时 dial 建立的连接是 SSH 通道。
+    pub ssh_client: bool,
     /// 代理模式下的认证，None 表示不需要。
     pub auth: Option<Credentials>,
     pub enable_http: bool,
@@ -112,6 +114,7 @@ impl Options {
             dial,
             target: None,
             proto: "",
+            ssh_client: false,
             auth: None,
             enable_http: false,
             handshake_timeout: Duration::from_secs(10),
@@ -230,6 +233,14 @@ impl Server {
         }
     }
 
+    /// 转发结束，记下结果。
+    fn finish(&self, conn: Conn, target: &str, r: Result<(), RelayError>) {
+        if matches!(r, Err(RelayError::Stalled)) {
+            warn!(tunnel = %self.opts.name, target = %target, "接收方长时间没有读取数据，关闭连接");
+        }
+        conn.close(r.err().map(|e| e.to_string()));
+    }
+
     async fn serve_fixed(
         &self,
         stream: BoxStream,
@@ -249,8 +260,8 @@ impl Server {
                 return;
             }
         };
-        let r = relay(stream, dst, &conn, self.opts.idle_timeout).await;
-        conn.close(r.err().map(|e| e.to_string()));
+        let r = relay(stream, dst, &conn, self.opts.idle_timeout, self.opts.ssh_client).await;
+        self.finish(conn, &target, r);
     }
 
     async fn serve_socks5(&self, mut c: BufReader<BoxStream>, client: String, addr: Option<SocketAddr>, kill: CancellationToken) {
@@ -287,8 +298,8 @@ impl Server {
             return;
         }
         debug!(tunnel = %self.opts.name, target = %target, "开始转发");
-        let r = relay(c, dst, &conn, self.opts.idle_timeout).await;
-        conn.close(r.err().map(|e| e.to_string()));
+        let r = relay(c, dst, &conn, self.opts.idle_timeout, self.opts.ssh_client).await;
+        self.finish(conn, &target, r);
     }
 
     async fn serve_http(&self, mut c: BufReader<BoxStream>, client: String, addr: Option<SocketAddr>, kill: CancellationToken) {
@@ -327,8 +338,8 @@ impl Server {
                 conn.close((!is_closed_err(&e)).then(|| e.to_string()));
                 return;
             }
-            let r = relay(c, dst, &conn, self.opts.idle_timeout).await;
-            conn.close(r.err().map(|e| e.to_string()));
+            let r = relay(c, dst, &conn, self.opts.idle_timeout, self.opts.ssh_client).await;
+            self.finish(conn, &target, r);
             return;
         }
 
@@ -359,22 +370,22 @@ impl Server {
 
         let (mut cr, mut cw) = tokio::io::split(c);
         let (mut dr, mut dw) = tokio::io::split(dst);
-        let act = Activity::new();
+        let (act, stop) = (Activity::new(), CancellationToken::new());
         // 请求体继续透传；上游响应结束（关闭连接）即完成。
         let up = async {
             let _ = pipe(&mut cr, &mut dw, |n| conn.add_up(n), &act).await;
             std::future::pending::<()>().await
         };
-        let down = pipe(&mut dr, &mut cw, |n| conn.add_down(n), &act);
+        let down = pipe_ahead(&mut dr, &mut cw, |n| conn.add_down(n), &act, &stop, Limits::default());
         let r: Result<(), RelayError> = tokio::select! {
             _ = up => Ok(()),
-            r = down => r.map_err(RelayError::from),
+            r = down => r,
             _ = act.idle_opt(self.opts.idle_timeout) => Err(RelayError::Idle),
         };
-        let err = match r {
-            Err(RelayError::Io(e)) if is_closed_err(&e) => None,
-            r => r.err().map(|e| e.to_string()),
+        let r = match r {
+            Err(RelayError::Io(e)) if is_closed_err(&e) => Ok(()),
+            r => r,
         };
-        conn.close(err);
+        self.finish(conn, &target, r);
     }
 }

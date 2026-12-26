@@ -2,6 +2,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::i18n::{LANGUAGES, Msg};
 use crate::util::write_file_atomic;
@@ -10,10 +11,6 @@ pub const APP_NAME: &str = "Rain Term";
 pub const DATA_DIR_NAME: &str = "rain-term";
 /// 设置后用它作为数据目录（便携模式、测试用）。
 pub const DATA_DIR_ENV: &str = "RAIN_TERM_DATA_DIR";
-/// 改名前的目录名。新目录还没有数据时，启动会把整个旧目录改名过来。
-const LEGACY_DATA_DIR_NAME: &str = "rain-dial";
-/// 改名前的环境变量，只在没有设置 RAIN_TERM_DATA_DIR 时生效。
-const LEGACY_DATA_DIR_ENV: &str = "RAIN_DIAL_DATA_DIR";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -399,8 +396,8 @@ impl AppConfig {
     }
 
     /// 环境变量可以覆盖配置：把 yaml 路径里的 . 换成 _ 并大写，例如 SYSTEM_LOGLEVEL=debug。
-    fn apply_env(&mut self) {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    fn apply_env(&mut self, var: impl Fn(&str) -> Option<String>) {
+        let var = |k: &str| var(k).filter(|v| !v.is_empty());
         let flag =
             |v: String| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
         if let Some(v) = var("SYSTEM_LOGLEVEL") {
@@ -428,7 +425,7 @@ pub fn config_file(data_dir: &Path) -> PathBuf {
     data_dir.join("config.yaml")
 }
 
-/// 读取数据目录下的 config.yaml，不存在时写入默认配置。
+/// 读取数据目录下的 config.yaml，不存在时写入默认配置。不含环境变量的覆盖。
 pub fn load(data_dir: &Path) -> Result<AppConfig, String> {
     let path = config_file(data_dir);
     let mut cfg = match std::fs::read_to_string(&path) {
@@ -443,9 +440,82 @@ pub fn load(data_dir: &Path) -> Result<AppConfig, String> {
         }
         Err(e) => return Err(format!("读取 {} 失败: {e}", path.display())),
     };
-    cfg.apply_env();
     cfg.sanitize();
     Ok(cfg)
+}
+
+/// config.yaml 里保存的内容。环境变量只影响运行时生效的配置，不写回文件。
+pub struct ConfigFile {
+    data_dir: PathBuf,
+    saved: AppConfig,
+    /// 启动时没能读出 config.yaml，第一次保存前先复制一份。
+    unreadable: bool,
+}
+
+impl ConfigFile {
+    /// 读取失败时用默认配置，并返回原因。
+    pub fn open(data_dir: &Path) -> (Self, Option<String>) {
+        let (saved, err) = match load(data_dir) {
+            Ok(c) => (c, None),
+            Err(e) => (AppConfig::default(), Some(e)),
+        };
+        let file = ConfigFile {
+            data_dir: data_dir.to_path_buf(),
+            saved,
+            unreadable: err.is_some(),
+        };
+        (file, err)
+    }
+
+    /// 运行时生效的配置：文件内容加上环境变量的覆盖。
+    pub fn effective(&self) -> AppConfig {
+        self.effective_with(|k| std::env::var(k).ok())
+    }
+
+    fn effective_with(&self, var: impl Fn(&str) -> Option<String>) -> AppConfig {
+        let mut cfg = self.saved.clone();
+        cfg.apply_env(var);
+        cfg.sanitize();
+        cfg
+    }
+
+    /// 保存设置。old 是修改前生效的配置：可以被环境变量覆盖的项没有改动时，文件里保持原来的值。
+    pub fn save(&mut self, old: &AppConfig, new: &AppConfig) -> std::io::Result<()> {
+        fn keep<T: PartialEq + Clone>(new: &mut T, old: &T, saved: &T) {
+            if new == old {
+                *new = saved.clone();
+            }
+        }
+        let saved = &self.saved;
+        let mut cfg = new.clone();
+        keep(&mut cfg.system.log_level, &old.system.log_level, &saved.system.log_level);
+        keep(&mut cfg.ui.theme, &old.ui.theme, &saved.ui.theme);
+        keep(&mut cfg.ui.language, &old.ui.language, &saved.ui.language);
+        keep(&mut cfg.app.close_to_tray, &old.app.close_to_tray, &saved.app.close_to_tray);
+        keep(&mut cfg.app.minimize_action, &old.app.minimize_action, &saved.app.minimize_action);
+        keep(&mut cfg.app.silent_start, &old.app.silent_start, &saved.app.silent_start);
+        if self.unreadable {
+            copy_broken(&config_file(&self.data_dir))?;
+            self.unreadable = false;
+        }
+        save(&self.data_dir, &cfg)?;
+        self.saved = cfg;
+        Ok(())
+    }
+}
+
+/// 把读不出来的 config.yaml 复制为 "config.yaml.broken-时间"。复制不了时返回错误，不能接着覆盖它。
+fn copy_broken(path: &Path) -> std::io::Result<()> {
+    let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+    let target = path.with_file_name(format!("config.yaml.broken-{stamp}"));
+    match std::fs::copy(path, &target) {
+        Ok(_) => {
+            warn!(file = %target.display(), "无法读取的配置文件已复制保留");
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn save(data_dir: &Path, cfg: &AppConfig) -> std::io::Result<()> {
@@ -453,58 +523,21 @@ pub fn save(data_dir: &Path, cfg: &AppConfig) -> std::io::Result<()> {
     write_file_atomic(&config_file(data_dir), text.as_bytes())
 }
 
-/// 数据目录：环境变量 RAIN_TERM_DATA_DIR 优先（也认旧的 RAIN_DIAL_DATA_DIR），
+/// 数据目录：环境变量 RAIN_TERM_DATA_DIR 优先，
 /// 否则为 Windows 的 %AppData%\rain-term、macOS 的 ~/Library/Application Support/rain-term、Linux 的 ~/.config/rain-term。
-/// 这些位置上如果还是旧的 rain-dial 目录，会改名为 rain-term。
 pub fn default_data_dir() -> PathBuf {
     if let Some(dir) = env_dir(DATA_DIR_ENV) {
         return dir;
     }
-    if let Some(dir) = env_dir(LEGACY_DATA_DIR_ENV) {
-        return dir;
-    }
-    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join(DATA_DIR_NAME);
-    adopt_legacy_data_dir(&base.join(LEGACY_DATA_DIR_NAME), &dir);
-    dir
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(DATA_DIR_NAME)
 }
 
 fn env_dir(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-}
-
-const DATA_MARKERS: [&str; 5] = [
-    "connections.json",
-    "config.yaml",
-    "secrets.json",
-    "keys.json",
-    "accounts.json",
-];
-
-fn dir_has_data(dir: &Path) -> bool {
-    DATA_MARKERS.iter().any(|name| dir.join(name).is_file())
-}
-
-/// 新目录还没有连接或配置时，把旧目录整个改名过来。失败就留在原地，下次启动再试。
-fn adopt_legacy_data_dir(legacy: &Path, dir: &Path) {
-    if !legacy.is_dir() || dir_has_data(dir) || !dir_has_data(legacy) {
-        return;
-    }
-    if dir.exists() {
-        let empty = std::fs::read_dir(dir).is_ok_and(|mut it| it.next().is_none());
-        if !empty || std::fs::remove_dir(dir).is_err() {
-            return;
-        }
-    }
-    if let Err(e) = std::fs::rename(legacy, dir) {
-        eprintln!(
-            "迁移数据目录失败（{} -> {}）：{e}",
-            legacy.display(),
-            dir.display()
-        );
-    }
 }
 
 #[cfg(test)]
@@ -675,56 +708,72 @@ mod tests {
         assert_eq!(cfg.tools.sftp.log_suffixes, vec![".log", ".txt"]);
     }
 
-    #[test]
-    fn legacy_data_dir_is_renamed_when_new_dir_is_absent() {
-        let base = temp_dir();
-        let legacy = base.join("rain-dial");
-        let dir = base.join("rain-term");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("connections.json"), "[]").unwrap();
-        std::fs::write(legacy.join("secrets.json"), "{}").unwrap();
-        adopt_legacy_data_dir(&legacy, &dir);
-        assert!(dir.join("connections.json").is_file());
-        assert!(dir.join("secrets.json").is_file());
-        assert!(!legacy.exists());
-        let _ = std::fs::remove_dir_all(base);
+    fn read(path: PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap()
     }
 
     #[test]
-    fn legacy_data_dir_stays_when_new_dir_already_has_data() {
-        let base = temp_dir();
-        let legacy = base.join("rain-dial");
-        let dir = base.join("rain-term");
-        std::fs::create_dir_all(&legacy).unwrap();
+    fn env_overrides_are_not_saved() {
+        let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(legacy.join("connections.json"), "old").unwrap();
-        std::fs::write(dir.join("config.yaml"), "new").unwrap();
-        adopt_legacy_data_dir(&legacy, &dir);
-        assert_eq!(
-            std::fs::read_to_string(legacy.join("connections.json")).unwrap(),
-            "old"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("config.yaml")).unwrap(),
-            "new"
-        );
-        let _ = std::fs::remove_dir_all(base);
+        std::fs::write(config_file(&dir), "ui:\n    theme: light\n").unwrap();
+        let (mut file, err) = ConfigFile::open(&dir);
+        assert!(err.is_none());
+        let old = file.effective_with(|k| match k {
+            "SYSTEM_LOGLEVEL" => Some("debug".into()),
+            "UI_THEME" => Some("dark".into()),
+            "APP_CLOSETOTRAY" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!((old.system.log_level.as_str(), old.ui.theme.as_str()), ("debug", "dark"));
+        assert!(old.app.close_to_tray);
+
+        // 界面保存时会带上全部设置，没改过的项不写进文件。
+        let mut new = old.clone();
+        new.terminal.font_size = 18;
+        file.save(&old, &new).unwrap();
+        let saved = load(&dir).unwrap();
+        assert_eq!(saved.terminal.font_size, 18);
+        assert_eq!((saved.system.log_level.as_str(), saved.ui.theme.as_str()), ("info", "light"));
+        assert!(!saved.app.close_to_tray);
+
+        // 用户改了被覆盖的项时照常保存。
+        let old = new.clone();
+        new.ui.theme = "system".into();
+        file.save(&old, &new).unwrap();
+        let saved = load(&dir).unwrap();
+        assert_eq!((saved.ui.theme.as_str(), saved.system.log_level.as_str()), ("system", "info"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn empty_new_dir_does_not_block_legacy_move() {
-        let base = temp_dir();
-        let legacy = base.join("rain-dial");
-        let dir = base.join("rain-term");
-        std::fs::create_dir_all(&legacy).unwrap();
+    fn broken_config_is_copied_before_overwrite() {
+        let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(legacy.join("config.yaml"), "old").unwrap();
-        adopt_legacy_data_dir(&legacy, &dir);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("config.yaml")).unwrap(),
-            "old"
-        );
-        assert!(!legacy.exists());
-        let _ = std::fs::remove_dir_all(base);
+        let broken = "ui: [\n    theme: dark\n";
+        std::fs::write(config_file(&dir), broken).unwrap();
+        let copies = || -> Vec<PathBuf> {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("config.yaml.broken-"))
+                .collect()
+        };
+        let (mut file, err) = ConfigFile::open(&dir);
+        assert!(err.is_some());
+        assert_eq!(read(config_file(&dir)), broken, "只读取时不动文件");
+        assert!(copies().is_empty());
+
+        let old = AppConfig::default();
+        let mut new = old.clone();
+        new.ui.theme = "light".into();
+        file.save(&old, &new).unwrap();
+        file.save(&new, &old).unwrap();
+        let copies = copies();
+        assert_eq!(copies.len(), 1, "只在第一次覆盖前复制");
+        assert_eq!(read(copies[0].clone()), broken);
+        assert_eq!(load(&dir).unwrap(), old);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

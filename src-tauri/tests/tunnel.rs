@@ -316,6 +316,115 @@ async fn dynamic_socks5_http_and_auth() {
     f.svc.stop_all().await;
 }
 
+/// 接受一条连接并发出 total 字节，全部写完后通知。
+async fn flood_server(total: usize) -> (SocketAddr, tokio::sync::oneshot::Receiver<()>) {
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut s, _) = ln.accept().await.unwrap();
+        s.write_all(&common::pattern(total, 7)).await.unwrap();
+        s.shutdown().await.unwrap();
+        let _ = tx.send(());
+        // 读完对方发来的再关闭，否则没读的数据会让连接被重置。
+        let _ = s.read_to_end(&mut Vec::new()).await;
+    });
+    (addr, rx)
+}
+
+/// stuck 对面的数据全部发出、stuck 一直不读时，同一条隧道上的 other 照常收发；之后 stuck 能收全。
+async fn assert_not_blocked(
+    mut stuck: TcpStream,
+    sent: tokio::sync::oneshot::Receiver<()>,
+    mut other: TcpStream,
+    total: usize,
+) {
+    const LONG_WAIT: Duration = Duration::from_secs(120);
+    tokio::time::timeout(LONG_WAIT, sent)
+        .await
+        .expect("客户端不读时，数据应先读进缓冲")
+        .unwrap();
+    // 发出的数据可能还在系统的发送缓冲里，多试一段时间，等它们都到达隧道。
+    for _ in 0..20 {
+        echo_roundtrip(&mut other, b"not blocked").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut got = Vec::new();
+    tokio::time::timeout(LONG_WAIT, stuck.read_to_end(&mut got))
+        .await
+        .expect("恢复读取后应收完")
+        .unwrap();
+    assert!(got == common::pattern(total, 7), "收到 {} 字节", got.len());
+}
+
+#[tokio::test]
+async fn unread_connection_does_not_block_others() {
+    // 超过 russh 每个 channel 100 条消息的缓冲，原来这时整条隧道都会停住。
+    const TOTAL: usize = 12 * 1024 * 1024;
+    let srv = TestServer::start().await;
+    let echo = echo_server().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let mut t = tunnel(TunnelType::Dynamic, &c);
+    t.enable_http = true;
+    let id = f.add(t).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Connected).await;
+    let proxy = f.listen_addr(&id);
+
+    let (flood, sent) = flood_server(TOTAL).await;
+    let stuck = socks5_connect(&proxy, flood, None).await.unwrap();
+    let other = socks5_connect(&proxy, echo, None).await.unwrap();
+    assert_not_blocked(stuck, sent, other, TOTAL).await;
+
+    // 普通 HTTP 代理请求走另一段转发代码。
+    let (flood, sent) = flood_server(TOTAL).await;
+    let mut stuck = TcpStream::connect(&proxy).await.unwrap();
+    stuck
+        .write_all(format!("GET http://{flood}/ HTTP/1.1\r\nHost: {flood}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let other = socks5_connect(&proxy, echo, None).await.unwrap();
+    assert_not_blocked(stuck, sent, other, TOTAL).await;
+    f.svc.stop(&id).await;
+}
+
+/// 远程转发时 SSH 通道在接入的一侧：本机目标不读数据，同样不影响其他连接。
+#[tokio::test]
+async fn unread_target_does_not_block_remote_forward() {
+    const TOTAL: usize = 12 * 1024 * 1024;
+    let srv = TestServer::start().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let mut t = to_echo(TunnelType::Remote, &c, target.local_addr().unwrap());
+    t.listen_port = port as i32;
+    let id = f.add(t).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Connected).await;
+
+    let mut up = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (stuck, _) = target.accept().await.unwrap();
+    let (tx, sent) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        up.write_all(&common::pattern(TOTAL, 7)).await.unwrap();
+        up.shutdown().await.unwrap();
+        let _ = tx.send(());
+        let _ = up.read_to_end(&mut Vec::new()).await;
+    });
+    tokio::spawn(async move {
+        let (mut s, _) = target.accept().await.unwrap();
+        let (mut r, mut w) = s.split();
+        let _ = tokio::io::copy(&mut r, &mut w).await;
+    });
+    let other = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    assert_not_blocked(stuck, sent, other, TOTAL).await;
+    f.svc.stop(&id).await;
+}
+
 #[tokio::test]
 async fn remote_forward() {
     let srv = TestServer::start().await;

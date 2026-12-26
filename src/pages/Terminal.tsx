@@ -81,10 +81,13 @@ function TabIcon({ kind, size, className }: { kind: TabKind; size: number; class
 }
 
 export default function Terminal({
+  visible,
   quickConnect,
   onQuickConnectClose,
   onShow,
 }: {
+  /** 终端页正在显示；打开设置时为 false，标签按切到后台处理。 */
+  visible: boolean;
   quickConnect: boolean;
   onQuickConnectClose: () => void;
   /** 从快速连接打开标签后切回终端页。 */
@@ -348,7 +351,7 @@ export default function Terminal({
         label: t("terminal.duplicateTab"),
         icon: <CopyPlus size={14} />,
         disabled: !names.has(tab.connId),
-        onClick: () => open({ id: tab.connId, name: title(tab) }, tab.kind),
+        onClick: () => open({ id: tab.connId, name: names.get(tab.connId) ?? tab.name }, tab.kind),
       },
       { label: t("terminal.closeTab"), icon: <X size={14} />, divider: true, onClick: () => askClose([key]) },
       {
@@ -459,7 +462,7 @@ export default function Terminal({
                       <TerminalView
                         connId={x.connId}
                         name={title(x)}
-                        active={x.key === active}
+                        active={visible && x.key === active}
                         production={production.has(x.connId)}
                         incognito={incognito.has(x.connId)}
                         onStatus={handlers(x.key).onStatus}
@@ -470,7 +473,7 @@ export default function Terminal({
                       <RdpView
                         connId={x.connId}
                         name={title(x)}
-                        active={x.key === active}
+                        active={visible && x.key === active}
                         fit={rdpOf(x.connId)?.resolution !== "fixed"}
                         clipboard={rdpOf(x.connId)?.clipboard ?? true}
                         shareDir={rdpOf(x.connId)?.shareDir ?? ""}

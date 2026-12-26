@@ -5,7 +5,7 @@ use tauri_plugin_opener::OpenerExt;
 use tracing::info;
 
 use crate::app::AppState;
-use crate::config::{self, AppConfig, ProxyConfig, TerminalConfig, ToolsConfig, TunnelConfig};
+use crate::config::{AppConfig, ProxyConfig, TerminalConfig, ToolsConfig, TunnelConfig};
 use crate::error::{self, ApiResult};
 use crate::events;
 use crate::i18n;
@@ -94,6 +94,16 @@ fn settings_view(app: &AppHandle, s: &AppState) -> SettingsView {
     }
 }
 
+/// 写入 config.yaml，内存里的配置由调用方随后更新。
+fn save_config(s: &AppState, cfg: &AppConfig) -> ApiResult<()> {
+    let old = s.config.lock().unwrap().clone();
+    s.config_file
+        .lock()
+        .unwrap()
+        .save(&old, cfg)
+        .map_err(|e| error::SETTING_SAVE_FAILED.cause(e))
+}
+
 #[tauri::command]
 pub async fn settings_get(app: AppHandle, s: S<'_>) -> ApiResult<SettingsView> {
     Ok(settings_view(&app, &s))
@@ -121,7 +131,7 @@ pub async fn settings_save(
     cfg.app.minimize_action = input.minimize_action;
     cfg.app.silent_start = input.silent_start;
     cfg.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
-    config::save(&s.data_dir, &cfg).map_err(|e| error::SETTING_SAVE_FAILED.cause(e))?;
+    save_config(&s, &cfg)?;
 
     window::apply_theme(&app, &cfg.ui.theme);
     i18n::set(&cfg.ui.language);
@@ -162,7 +172,7 @@ pub async fn proxy_save(app: AppHandle, s: S<'_>, input: ProxyInput) -> ApiResul
     cfg.proxy = p;
     let svc = s.conns.proxy();
     svc.store_password(&input.password, input.clear_password)?;
-    config::save(&s.data_dir, &cfg).map_err(|e| error::SETTING_SAVE_FAILED.cause(e))?;
+    save_config(&s, &cfg)?;
     svc.set_config(cfg.proxy.clone());
     info!(kind = %cfg.proxy.kind, host = %cfg.proxy.host, port = cfg.proxy.port, "代理设置已保存");
     *s.config.lock().unwrap() = cfg;
@@ -229,7 +239,7 @@ pub(super) fn import_config(
         return Ok(());
     }
     cfg.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
-    config::save(&s.data_dir, &cfg).map_err(|e| error::SETTING_SAVE_FAILED.cause(e))?;
+    save_config(s, &cfg)?;
     s.conns.proxy().set_config(cfg.proxy.clone());
     window::apply_theme(app, &cfg.ui.theme);
     i18n::set(&cfg.ui.language);

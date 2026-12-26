@@ -1,15 +1,19 @@
 //! SSH 连接池：同一连接的终端标签、SFTP 面板共用一条 SSH 连接，最后一个使用者释放时断开。
+//! 连接的地址、用户、跳板机等改了之后，新的使用者另建一条，已有的使用者留在原来那条上直到释放。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::conn::ConnService;
-use crate::core::ssh::SshClient;
-use crate::error::ApiResult;
+use super::conn::{ConnService, DialSpec};
+use crate::core::proxy::Proxy;
+use crate::core::ssh::jump::{self, Hop};
+use crate::core::ssh::{SshClient, SshTarget};
+use crate::error::{ApiError, ApiResult};
 use crate::i18n::Msg;
 use crate::model::{Connection, SshParams};
 
@@ -39,15 +43,36 @@ impl Client {
     }
 }
 
+/// 建立 SSH 连接时一台主机实际用到的参数。
+#[derive(PartialEq)]
+struct Endpoint {
+    target: SshTarget,
+    keepalive: Option<Duration>,
+    proxy: Option<Arc<Proxy>>,
+}
+
+/// 依次经过的主机，含各级跳板机；有任何不同就不能复用。
+fn route(hops: &[Hop]) -> Vec<Endpoint> {
+    hops.iter()
+        .map(|h| Endpoint {
+            target: h.target.clone(),
+            keepalive: h.opts.keepalive,
+            proxy: h.opts.proxy.clone(),
+        })
+        .collect()
+}
+
 struct Shared {
     client: Arc<Client>,
+    route: Vec<Endpoint>,
     /// 使用者数，含正在打开的。
     refs: usize,
 }
 
 pub struct ClientPool {
     conns: Arc<ConnService>,
-    clients: Mutex<HashMap<String, Shared>>,
+    /// 改过参数的连接可能同时有几条，最近使用的在后面。
+    clients: Mutex<Vec<Shared>>,
     /// 每个连接一把锁：同时打开多个标签时只建一条 SSH 连接。
     dialing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -76,15 +101,22 @@ impl ClientPool {
             .or_default()
             .clone();
         let _gate = gate.lock().await;
-        if let Some(c) = self.reuse(&conn.id) {
+        let failed =
+            |e: &ApiError| warn!(conn = %conn.name, err = %e.msg.text(), "SSH 连接失败");
+        let spec = DialSpec {
+            keepalive: true,
+            ..Default::default()
+        };
+        let hops = self.conns.ssh_hops(conn, p, &spec).inspect_err(failed)?;
+        let route = route(&hops);
+        if let Some(c) = self.reuse(&conn.id, Some(&route)) {
             return Ok((c, true));
         }
 
-        let connected = self
-            .conns
-            .dial_ssh(conn, p, true)
+        let connected = jump::connect_chain(&hops, &CancellationToken::new())
             .await
-            .inspect_err(|e| warn!(conn = %conn.name, err = %e.msg.text(), "SSH 连接失败"))?;
+            .map_err(ApiError::from)
+            .inspect_err(failed)?;
         info!(conn = %conn.name, elapsed_ms = connected.elapsed.as_millis() as u64, "SSH 已连接");
         let client = Arc::new(Client {
             conn_id: conn.id.clone(),
@@ -108,47 +140,51 @@ impl ClientPool {
             c.dead.cancel();
         });
 
-        self.clients.lock().unwrap().insert(
-            conn.id.clone(),
-            Shared {
-                client: client.clone(),
-                refs: 1,
-            },
-        );
+        self.clients.lock().unwrap().push(Shared {
+            client: client.clone(),
+            route,
+            refs: 1,
+        });
         Ok((client, false))
     }
 
     /// 取得连接已建立的 SSH 客户端，没有可用的时返回 None，不新建连接。
+    /// 连接改过、新的还没建立时，返回仍在使用的旧连接。
     /// 取到后同样必须调用 [`ClientPool::release`]。
     pub fn existing(&self, conn_id: &str) -> Option<Arc<Client>> {
-        self.reuse(conn_id)
+        self.reuse(conn_id, None)
     }
 
-    fn reuse(&self, conn_id: &str) -> Option<Arc<Client>> {
+    /// route 不为空时只复用按同样参数建立的连接，为空时取最近使用的一条。
+    fn reuse(&self, conn_id: &str, route: Option<&[Endpoint]>) -> Option<Arc<Client>> {
         let mut clients = self.clients.lock().unwrap();
-        let shared = clients.get_mut(conn_id)?;
-        if shared.client.alive() {
-            shared.refs += 1;
-            return Some(shared.client.clone());
-        }
         // 已断开的连接上剩下的使用者很快会自己结束，这里先让出位置。
-        let dead = clients.remove(conn_id)?;
-        dead.client.shutdown();
-        None
+        clients.retain(|s| {
+            let keep = s.client.conn_id != conn_id || s.client.alive();
+            if !keep {
+                s.client.shutdown();
+            }
+            keep
+        });
+        let i = clients.iter().rposition(|s| {
+            s.client.conn_id == conn_id && route.is_none_or(|r| s.route == r)
+        })?;
+        let mut shared = clients.remove(i);
+        shared.refs += 1;
+        let client = shared.client.clone();
+        clients.push(shared);
+        Some(client)
     }
 
     /// 不再使用 client；最后一个使用者释放时断开 SSH 连接。
     pub fn release(&self, client: &Arc<Client>) {
         let mut clients = self.clients.lock().unwrap();
-        let Some(shared) = clients.get_mut(&client.conn_id) else {
+        let Some(i) = clients.iter().position(|s| Arc::ptr_eq(&s.client, client)) else {
             return;
         };
-        if !Arc::ptr_eq(&shared.client, client) {
-            return;
-        }
-        shared.refs -= 1;
-        if shared.refs == 0 {
-            clients.remove(&client.conn_id);
+        clients[i].refs -= 1;
+        if clients[i].refs == 0 {
+            clients.remove(i);
             drop(clients);
             client.shutdown();
         }
@@ -157,7 +193,7 @@ impl ClientPool {
     /// 断开全部 SSH 连接：程序退出、前端页面重新加载时调用。
     pub fn close_all(&self) {
         let clients = std::mem::take(&mut *self.clients.lock().unwrap());
-        for c in clients.values() {
+        for c in &clients {
             c.client.shutdown();
         }
     }

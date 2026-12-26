@@ -4,6 +4,7 @@ import { useEffect, useState, type KeyboardEvent } from "react";
 import { errorMessage } from "../lib/api";
 import { buildCommand, defaultImageName, parseBuildArgs, validImage, validTag, type BuildArg } from "../lib/dockerfile";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { useToast } from "../lib/store";
 import type { FileEntry, FilePreview } from "../lib/types";
 import { Button, Dialog, Field, IconButton, Input } from "./ui";
@@ -90,7 +91,7 @@ function BuildForm({ entry, name, production, sudo, read, onRun, onClose }: Prop
     else setRunError(true);
   };
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Enter" && e.target instanceof HTMLInputElement) {
+    if (isEnter(e) && e.target instanceof HTMLInputElement) {
       e.preventDefault();
       submit();
     }

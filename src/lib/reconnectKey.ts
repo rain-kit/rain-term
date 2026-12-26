@@ -1,16 +1,23 @@
-// 断开后按回车重新连接，终端、远程桌面和 SFTP 侧栏共用的判断。
+// 回车键的判断；断开后按回车重新连接的部分由终端、远程桌面和 SFTP 侧栏共用。
+
+/**
+ * 真正按下的回车，不是输入法用来上屏的那一下。
+ * macOS 上组字刚结束时那次回车的 isComposing 已经是 false，只能从 keyCode 229 看出来。
+ */
+export function isEnter(e: KeyboardEvent | { nativeEvent: KeyboardEvent }) {
+  const k = "nativeEvent" in e ? e.nativeEvent : e;
+  return k.key === "Enter" && !k.isComposing && k.keyCode !== 229;
+}
 
 /** 单独按下的回车：没有修饰键，不是按住不放的重复，不在输入法组字中，页面上也没有打开的对话框。 */
 export function isReconnectEnter(e: KeyboardEvent) {
   return (
-    e.key === "Enter" &&
+    isEnter(e) &&
     !e.ctrlKey &&
     !e.altKey &&
     !e.shiftKey &&
     !e.metaKey &&
     !e.repeat &&
-    !e.isComposing &&
-    e.keyCode !== 229 &&
     !document.querySelector('[role="dialog"]')
   );
 }

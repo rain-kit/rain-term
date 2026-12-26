@@ -5,6 +5,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type Keybo
 import { parseAnsi, spanStyle, type AnsiSpan } from "../lib/ansi";
 import { errorMessage } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { useSettings, useToast } from "../lib/store";
 import { terminalTheme } from "../lib/terminalThemes";
 import type { LogLine } from "../lib/types";
@@ -304,7 +305,7 @@ export default function LogDock({
   };
 
   const onSearchKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter") {
+    if (isEnter(e)) {
       e.preventDefault();
       step(e.shiftKey ? -1 : 1);
     } else if (e.key === "Escape") {

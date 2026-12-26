@@ -1,13 +1,15 @@
 import { ShieldAlert, ShieldQuestion } from "lucide-react";
 import { useI18n } from "../lib/i18n";
 import { useHostKeys } from "../lib/store";
-import { Button, Dialog } from "./ui";
+import { Button, Dialog, useGuard } from "./ui";
 
 /** 首次连接服务器时确认主机指纹或远程桌面证书；多个请求依次处理。 */
 export default function HostKeyDialog() {
   const { t, tx } = useI18n();
   const { prompts, answer } = useHostKeys();
   const p = prompts[0];
+  // 刚弹出或刚换成下一个请求时鼠标可能正好在按钮上，双击或连点不能算作对新请求的回答。
+  const guard = useGuard(p?.requestId);
   if (!p) return null;
   const rdp = p.kind === "rdp";
   const changed = rdp && !!p.previous;
@@ -26,8 +28,10 @@ export default function HostKeyDialog() {
       }
       footer={
         <>
-          <Button onClick={() => answer(p, false)}>{t("hostKey.reject")}</Button>
-          <Button variant={changed ? "danger" : "primary"} onClick={() => answer(p, true)}>
+          <Button onKeyDown={guard.onKeyDown} onClick={(e) => !guard.early(e) && answer(p, false)}>
+            {t("hostKey.reject")}
+          </Button>
+          <Button variant={changed ? "danger" : "primary"} onKeyDown={guard.onKeyDown} onClick={(e) => !guard.early(e) && answer(p, true)}>
             {t(changed ? "rdpCert.update" : "hostKey.trust")}
           </Button>
         </>

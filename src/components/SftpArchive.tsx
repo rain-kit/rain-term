@@ -3,6 +3,7 @@ import { useEffect, useState, type KeyboardEvent } from "react";
 import { COMPRESS_FORMATS, detectArchive, FORMAT_EXT, installCommand, isSingleFile, isWithin, resolvePath } from "../lib/archive";
 import { errorMessage } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { useToast } from "../lib/store";
 import type { ArchiveFormat, ArchiveTools, FileEntry } from "../lib/types";
 import type { MessageKey } from "../locales/zh-CN";
@@ -43,7 +44,7 @@ function useTools(load: () => Promise<ArchiveTools>) {
 
 /** 回车提交；只响应输入框里的回车，下拉框里的回车留给它自己。 */
 const enterSubmit = (submit: () => void) => (e: KeyboardEvent) => {
-  if (e.key === "Enter" && e.target instanceof HTMLInputElement) {
+  if (isEnter(e) && e.target instanceof HTMLInputElement) {
     e.preventDefault();
     submit();
   }

@@ -278,10 +278,14 @@ function ComposeForm({ target, container, connId, connName, production, sudo, on
   const anyRunning = changes.length ? running.length > 0 : plan.services.some((s) => s.state !== "stopped");
   const sudoPrefix = sudo ? "sudo " : "";
   const compose = `${sudoPrefix}${plan.command.map(shellQuote).join(" ")}`;
+  const upWords = (services: string[]) => [
+    ...plan.services.flatMap((s) => (s.scale && services.includes(s.service) ? ["--scale", `${s.service}=${s.scale}`] : [])),
+    ...services,
+  ];
   const preview = [
     ...[...new Set(changes.map((c) => c.image))].map((i) => `${sudoPrefix}docker pull ${shellQuote(i)}`),
-    ...(running.length ? [`${compose} up -d --no-deps ${running.map(shellQuote).join(" ")}`] : []),
-    ...(stopped.length ? [`${compose} up --no-start --no-deps ${stopped.map(shellQuote).join(" ")}`] : []),
+    ...(running.length ? [`${compose} up -d --no-deps ${joinWords(upWords(running))}`] : []),
+    ...(stopped.length ? [`${compose} up --no-start --no-deps ${joinWords(upWords(stopped))}`] : []),
   ].join("\n");
   const firstEditable = editable[0]?.service;
 
@@ -320,6 +324,7 @@ function ComposeForm({ target, container, connId, connName, production, sudo, on
       <div className="flex flex-col gap-4">
         <p className="text-xs leading-relaxed text-muted">{t("composeRecreate.notice")}</p>
         {plan.blocked && <Banner tone="error">{tm(plan.blocked)}</Banner>}
+        {plan.warning && !plan.blocked && <Banner tone="warn">{tm(plan.warning)}</Banner>}
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-sm">
           <dt className="text-muted">{t("composeRecreate.dir")}</dt>
           <dd className="min-w-0 font-mono text-[13px] break-all select-text">{plan.dir}</dd>
@@ -361,7 +366,29 @@ function ComposeForm({ target, container, connId, connName, production, sudo, on
 }
 
 let rowSeq = 0;
-const toRows = (options: string[][]) => options.map((o) => ({ key: ++rowSeq, text: joinWords(o) }));
+/** multiline 在还原参数时定下来，编辑中不变：单行输入框会去掉换行符，值里有换行时要用多行的。 */
+const hasBreak = (s: string) => /[\r\n]/.test(s);
+const toRow = (text: string) => ({ key: ++rowSeq, text, multiline: hasBreak(text) });
+const toRows = (options: string[][]) => options.map((o) => toRow(joinWords(o)));
+
+/** 一项参数的输入框，外观和 Input 一样。 */
+function WordsInput({ multiline, invalid, value, placeholder, onChange }: { multiline: boolean; invalid: boolean; value: string; placeholder?: string; onChange: (v: string) => void }) {
+  if (!multiline) return <Input mono invalid={invalid} value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />;
+  return (
+    <textarea
+      spellCheck={false}
+      autoComplete="off"
+      rows={Math.min(8, Math.max(2, value.split("\n").length))}
+      value={value}
+      placeholder={placeholder}
+      onChange={(e) => onChange(e.target.value)}
+      className={cx(
+        "w-full resize-y rounded-lg border bg-surface px-2.5 py-1.5 font-mono text-[13px] text-ink outline-none transition-colors placeholder:text-muted/60 focus:border-accent focus:ring-3 focus:ring-accent/15",
+        invalid ? "border-red-500 focus:border-red-500 focus:ring-red-500/15" : "border-line",
+      )}
+    />
+  );
+}
 
 /** 镜像的可用版本；error 是查询镜像仓库失败的原因，服务器已有的版本照常列出。 */
 export type TagList = { local: string[]; remote: string[]; error?: unknown };
@@ -540,7 +567,7 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
   const [loadError, setLoadError] = useState<string>();
   const [repo, setRepo] = useState("");
   const [tag, setTag] = useState("");
-  const [rows, setRows] = useState<{ key: number; text: string }[]>([]);
+  const [rows, setRows] = useState<ReturnType<typeof toRow>[]>([]);
   const [command, setCommand] = useState("");
   const [networks, setNetworks] = useState<NetworkRow[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -660,7 +687,7 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
             {rows.map((r, i) => (
               <div key={r.key}>
                 <div className="flex items-center gap-1.5">
-                  <Input mono invalid={!!rowErrors[i]} value={r.text} placeholder="-e KEY=value" onChange={(e) => setRow(r.key, e.target.value)} />
+                  <WordsInput multiline={r.multiline} invalid={!!rowErrors[i]} value={r.text} placeholder="-e KEY=value" onChange={(v) => setRow(r.key, v)} />
                   <IconButton label={t("recreate.removeOption")} size="sm" tone="danger" onClick={() => setRows((l) => l.filter((x) => x.key !== r.key))}>
                     <Trash2 size={14} />
                   </IconButton>
@@ -668,7 +695,7 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
                 {rowErrors[i] && <div className="mt-0.5 text-xs text-red-600 dark:text-red-400">{t(ROW_ERROR[rowErrors[i]])}</div>}
               </div>
             ))}
-            <Button size="sm" variant="ghost" className="self-start" icon={<Plus size={13} />} onClick={() => setRows((l) => [...l, { key: ++rowSeq, text: "" }])}>
+            <Button size="sm" variant="ghost" className="self-start" icon={<Plus size={13} />} onClick={() => setRows((l) => [...l, toRow("")])}>
               {t("recreate.addOption")}
             </Button>
           </div>
@@ -679,7 +706,7 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
           hint={t("recreate.commandHint")}
           error={commandWords ? undefined : t("recreate.errQuote")}
         >
-          <Input mono invalid={!commandWords} value={command} placeholder={t("recreate.commandPlaceholder")} onChange={(e) => setCommand(e.target.value)} />
+          <WordsInput multiline={plan.command.some(hasBreak)} invalid={!commandWords} value={command} placeholder={t("recreate.commandPlaceholder")} onChange={setCommand} />
         </Field>
 
         {networks.length > 0 && (

@@ -65,7 +65,8 @@ export const formatLatency = (ms: number) => t("status.latency", { ms: ms < 1 ? 
 export function formatBytes(n: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"];
   let i = 0;
-  while (n >= 1024 && i < units.length - 1) {
+  // 按保留一位小数后的值判断，避免显示成 1024.0 KB。
+  while (Number(n.toFixed(1)) >= 1024 && i < units.length - 1) {
     n /= 1024;
     i++;
   }

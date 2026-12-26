@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -87,6 +88,9 @@ const SECRETS_FILE: &str = "secrets.json";
 const KEY_FILE: &str = "secret.key";
 const KEY_LEN: usize = 32;
 const FILE_VERSION: u32 = 1;
+/// 读取文件失败时最多试几次，避开备份、杀毒软件短暂占用文件。
+const READ_ATTEMPTS: u32 = 4;
+const READ_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// 加密文件：密码保存在数据目录的 secrets.json，用同目录 secret.key 里的随机密钥做 AES-256-GCM 加密。
 /// 密钥和密码放在一起，只是不让人直接看到明文，能读取数据目录的人都能解出密码。
@@ -95,6 +99,20 @@ pub struct FileBackend {
     key_path: PathBuf,
     key: LessSafeKey,
     state: Mutex<FileState>,
+    /// 启动时有文件读不出来。这次运行不读也不写密码，免得覆盖原来的文件。
+    unreadable: Option<Unreadable>,
+}
+
+struct Unreadable {
+    file: PathBuf,
+    err: String,
+}
+
+enum ReadError {
+    /// 文件被占用、没有权限等，内容可能是好的。
+    Io(String),
+    /// 内容损坏或解不开。
+    Invalid(String),
 }
 
 struct FileState {
@@ -119,13 +137,14 @@ struct Envelope {
 }
 
 impl FileBackend {
-    /// 读取数据目录下的密码文件。密钥或密码文件损坏时改名留在原处并从空白开始，不影响启动。
+    /// 读取数据目录下的密码文件。密钥或密码文件损坏时改名留在原处并从空白开始；
+    /// 文件读不出来时不动它们，之后读写密码都报错。两种情况都不影响启动。
     pub fn open(dir: &Path) -> Result<Self, String> {
         let path = dir.join(SECRETS_FILE);
         let key_path = dir.join(KEY_FILE);
+        let mut unreadable = None;
         let stored = read_key(&key_path).unwrap_or_else(|e| {
-            error!(err = %e, "密钥文件无效");
-            move_aside(&key_path);
+            unreadable = put_aside(&key_path, e);
             None
         });
         let (key_bytes, unsaved_key) = match stored {
@@ -138,16 +157,17 @@ impl FileBackend {
         let key = LessSafeKey::new(
             UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| "密钥长度错误".to_string())?,
         );
-        let data = if unsaved_key.is_some() {
+        let data = if unreadable.is_some() {
+            SecretData::default()
+        } else if unsaved_key.is_some() {
             if path.exists() {
-                error!("找不到密钥，无法解开已保存的密码");
-                move_aside(&path);
+                let e = ReadError::Invalid("找不到密钥，无法解开已保存的密码".into());
+                unreadable = put_aside(&path, e);
             }
             SecretData::default()
         } else {
             read_data(&path, &key).unwrap_or_else(|e| {
-                error!(err = %e, "读取密码文件失败");
-                move_aside(&path);
+                unreadable = put_aside(&path, e);
                 SecretData::default()
             })
         };
@@ -156,11 +176,26 @@ impl FileBackend {
             key_path,
             key,
             state: Mutex::new(FileState { data, unsaved_key }),
+            unreadable,
         })
+    }
+
+    /// 启动时没能读出文件时报错，原文直接显示给用户。
+    fn check_readable(&self) -> Result<(), String> {
+        let Some(Unreadable { file, err }) = &self.unreadable else {
+            return Ok(());
+        };
+        let file = file.display();
+        Err(tr!(
+            "启动时无法读取 {file}（{err}）。为避免覆盖已保存的密码，这次运行不能读取和保存密码，请检查文件是否被占用或没有权限，然后重新启动程序",
+            "啟動時無法讀取 {file}（{err}）。為避免覆寫已儲存的密碼，這次執行不能讀取和儲存密碼，請檢查檔案是否被佔用或沒有權限，然後重新啟動程式",
+            "{file} could not be read at startup ({err}). To avoid overwriting saved passwords, passwords cannot be read or saved until you restart. Check whether the file is locked or you lack permission, then restart the app"
+        ))
     }
 
     /// 修改一份副本并写入文件，写入成功后才替换内存里的数据。
     fn update(&self, f: impl FnOnce(&mut SecretData)) -> Result<(), String> {
+        self.check_readable()?;
         let mut st = self.state.lock().unwrap();
         let mut next = st.data.clone();
         f(&mut next);
@@ -181,6 +216,7 @@ impl FileBackend {
 
 impl SecretBackend for FileBackend {
     fn get(&self, conn_id: &str, kind: &str) -> Result<String, String> {
+        self.check_readable()?;
         let st = self.state.lock().unwrap();
         Ok(st
             .data
@@ -201,6 +237,7 @@ impl SecretBackend for FileBackend {
     }
 
     fn delete(&self, conn_id: &str, kind: &str) -> Result<(), String> {
+        self.check_readable()?;
         let exists = {
             let st = self.state.lock().unwrap();
             st.data
@@ -230,27 +267,43 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N], String> {
     Ok(buf)
 }
 
+/// 读取文件，暂时读不出来时稍等再试。文件不存在时返回 None。
+fn read_file(path: &Path) -> Result<Option<Vec<u8>>, ReadError> {
+    let mut attempt = 1;
+    loop {
+        match std::fs::read(path) {
+            Ok(d) => return Ok(Some(d)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if attempt >= READ_ATTEMPTS => return Err(ReadError::Io(e.to_string())),
+            Err(_) => std::thread::sleep(READ_RETRY_DELAY),
+        }
+        attempt += 1;
+    }
+}
+
 /// 文件不存在时返回 None。
-fn read_key(path: &Path) -> Result<Option<[u8; KEY_LEN]>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("读取 {} 失败: {e}", path.display())),
+fn read_key(path: &Path) -> Result<Option<[u8; KEY_LEN]>, ReadError> {
+    let Some(text) = read_file(path)? else {
+        return Ok(None);
     };
-    let bytes = B64.decode(text.trim()).map_err(|e| e.to_string())?;
+    let bytes = B64
+        .decode(text.trim_ascii())
+        .map_err(|e| ReadError::Invalid(e.to_string()))?;
     let key: [u8; KEY_LEN] = bytes
         .try_into()
-        .map_err(|_| format!("{} 长度不对", path.display()))?;
+        .map_err(|_| ReadError::Invalid("密钥长度不对".into()))?;
     Ok(Some(key))
 }
 
-fn read_data(path: &Path, key: &LessSafeKey) -> Result<SecretData, String> {
-    let text = match std::fs::read(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SecretData::default()),
-        Err(e) => return Err(format!("读取 {} 失败: {e}", path.display())),
+fn read_data(path: &Path, key: &LessSafeKey) -> Result<SecretData, ReadError> {
+    let Some(text) = read_file(path)? else {
+        return Ok(SecretData::default());
     };
-    let env: Envelope = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    decode_data(&text, key).map_err(ReadError::Invalid)
+}
+
+fn decode_data(text: &[u8], key: &LessSafeKey) -> Result<SecretData, String> {
+    let env: Envelope = serde_json::from_slice(text).map_err(|e| e.to_string())?;
     if env.version != FILE_VERSION {
         return Err(format!("不支持的密码文件版本 {}", env.version));
     }
@@ -282,18 +335,31 @@ fn open_sealed(key: &LessSafeKey, env: &Envelope) -> Result<Vec<u8>, String> {
     Ok(plain.to_vec())
 }
 
+/// 处理没能使用的文件：内容损坏的改名保留，读不出来的不动。文件还留在原处时返回原因，之后不能覆盖它。
+fn put_aside(path: &Path, e: ReadError) -> Option<Unreadable> {
+    let file = path.display();
+    let err = match e {
+        ReadError::Io(err) => {
+            error!(%file, %err, "读取密码文件失败，这次运行不读写密码");
+            err
+        }
+        ReadError::Invalid(err) => {
+            error!(%file, %err, "密码文件无效");
+            move_aside(path).err()?.to_string()
+        }
+    };
+    Some(Unreadable { file: path.to_path_buf(), err })
+}
+
 /// 把无法使用的文件改名为 "原名.broken-时间"，留给用户自己处理。
-fn move_aside(path: &Path) {
-    if !path.exists() {
-        return;
-    }
+fn move_aside(path: &Path) -> std::io::Result<()> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
     let target = path.with_file_name(format!("{name}.broken-{stamp}"));
-    match std::fs::rename(path, &target) {
-        Ok(()) => warn!(file = %target.display(), "无法使用的文件已改名保留"),
-        Err(e) => error!(file = %path.display(), err = %e, "改名失败"),
-    }
+    std::fs::rename(path, &target)
+        .inspect_err(|e| error!(file = %path.display(), err = %e, "改名失败"))?;
+    warn!(file = %target.display(), "无法使用的文件已改名保留");
+    Ok(())
 }
 
 #[derive(Default)]
@@ -371,6 +437,55 @@ mod tests {
         assert_eq!(b.get("c1", PASSWORD).unwrap(), "s3cret-pw");
         assert_eq!(b.get("c1", KEY_PASSPHRASE).unwrap(), "phrase");
         assert_eq!(b.get("c2", PASSWORD).unwrap(), "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 用同名目录模拟读不出来的文件：各平台都是“不存在”以外的读取错误。
+    #[test]
+    fn unreadable_files_are_left_alone() {
+        for name in [KEY_FILE, SECRETS_FILE] {
+            let dir = temp_dir();
+            FileBackend::open(&dir).unwrap().set("c1", PASSWORD, "pw").unwrap();
+            let kept = dir.join("kept");
+            std::fs::rename(dir.join(name), &kept).unwrap();
+            std::fs::create_dir(dir.join(name)).unwrap();
+            let other = dir.join(if name == KEY_FILE { SECRETS_FILE } else { KEY_FILE });
+            let before = std::fs::read(&other).unwrap();
+
+            let b = FileBackend::open(&dir).unwrap();
+            for r in [b.get("c1", PASSWORD).map(drop), b.set("c1", PASSWORD, "new"), b.delete("c1", PASSWORD)] {
+                assert!(r.unwrap_err().contains(name), "{name}：读写都报错，不当作没有密码");
+            }
+            assert!(dir.join(name).is_dir(), "{name} 没有被改名或覆盖");
+            assert_eq!(std::fs::read(&other).unwrap(), before, "另一个文件不变");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "没有多出文件");
+
+            std::fs::remove_dir(dir.join(name)).unwrap();
+            std::fs::rename(&kept, dir.join(name)).unwrap();
+            assert_eq!(FileBackend::open(&dir).unwrap().get("c1", PASSWORD).unwrap(), "pw", "恢复后重启照常使用");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// 占用很快结束时重试能读到。
+    #[cfg(windows)]
+    #[test]
+    fn briefly_locked_file_is_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir();
+        FileBackend::open(&dir).unwrap().set("c1", PASSWORD, "pw").unwrap();
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join(KEY_FILE))
+            .unwrap();
+        assert!(std::fs::read(dir.join(KEY_FILE)).is_err());
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(READ_RETRY_DELAY / 2);
+            drop(lock);
+        });
+        assert_eq!(FileBackend::open(&dir).unwrap().get("c1", PASSWORD).unwrap(), "pw");
+        t.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

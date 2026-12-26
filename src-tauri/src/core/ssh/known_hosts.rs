@@ -21,7 +21,7 @@ pub enum Check {
 pub struct HostKeyStore {
     path: PathBuf,
     extra: Vec<PathBuf>,
-    /// 校验和询问用户期间持有，避免多个会话同时连接同一台新主机时重复询问。
+    /// 询问用户期间持有，避免多个会话同时连接同一台新主机时重复询问；已记录的主机不用等它。
     lock: Mutex<()>,
 }
 
@@ -166,10 +166,10 @@ fn parse_matching(text: &str, name: &str) -> Vec<PublicKey> {
 }
 
 fn hosts_match(field: &str, name: &str) -> bool {
-    if let Some(hashed) = field.strip_prefix("|1|") {
-        return hashed_match(hashed, name);
-    }
     let name = name.to_ascii_lowercase();
+    if let Some(hashed) = field.strip_prefix("|1|") {
+        return hashed_match(hashed, &name);
+    }
     let mut matched = false;
     for pat in field.split(',') {
         let pat = pat.to_ascii_lowercase();
@@ -255,6 +255,7 @@ mod tests {
         let hash = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
         let field = format!("|1|{salt}|{hash}");
         assert!(hosts_match(&field, "example.com"));
+        assert!(hosts_match(&field, "EXAMPLE.com"));
         assert!(!hosts_match(&field, "other.com"));
     }
 

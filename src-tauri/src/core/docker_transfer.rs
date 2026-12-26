@@ -22,6 +22,8 @@ pub enum Update {
     Progress { done: u32, total: u32 },
     /// 拉取时本机已有最新的镜像。
     UpToDate,
+    /// 要求停止时被服务器拒绝，命令还在运行。
+    StopRefused,
 }
 
 /// 按层统计进度：出现过的层都计入总层数。拉取时 `Pull complete`、`Already exists` 算完成，
@@ -48,6 +50,10 @@ impl Layers {
         }
         let (id, status) = line.split_once(": ")?;
         if !(12..=64).contains(&id.len()) || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        // 版本号是提交哈希时，`版本: Pulling from ...` 和 `版本: digest: ...` 看起来也像一层。
+        if status.starts_with("Pulling from ") || status.starts_with("digest: ") {
             return None;
         }
         let done: &[&str] = match self.dir {
@@ -79,6 +85,7 @@ pub struct TransferParser {
     err: Vec<u8>,
     layers: Layers,
     reason: VecDeque<String>,
+    refused: bool,
 }
 
 impl TransferParser {
@@ -127,11 +134,19 @@ impl TransferParser {
         self.reason.iter().cloned().collect()
     }
 
+    /// 要求停止时被拒绝过，之后的失败不是取消造成的。
+    pub fn stop_refused(&self) -> bool {
+        self.refused
+    }
+
     fn line(&mut self, stderr: bool, line: &str, out: &mut Vec<Update>) {
         if stderr {
             if !line.trim().is_empty() {
                 push_limited(&mut self.reason, clip(line), MAX_REASON);
             }
+        } else if line == STOP_REFUSED {
+            self.refused = true;
+            out.push(Update::StopRefused);
         } else if let Some(u) = self.layers.line(line) {
             out.push(u);
         }
@@ -142,20 +157,35 @@ fn docker(sudo: bool) -> &'static str {
     if sudo { "sudo -n docker" } else { "docker" }
 }
 
-/// 在后台执行 run 并等它结束。标准输入在 channel 关闭时被服务器关闭，后台的 cat 读到结尾就结束 run，
-/// 取消或连接断开后不会继续留在服务器上。before 在前台先执行，失败时直接退出。用 sh -c 执行，不受用户登录 shell 语法的影响。
-fn cancellable(before: &str, run: &str) -> String {
+/// 停止被拒绝时脚本输出的一行。
+const STOP_REFUSED: &str = "#rt-stop-refused";
+
+/// 定义 shell 函数 `stop PID`，结束后台执行的 docker 命令；返回非 0 表示没有权限，命令还在运行。
+/// 旧版 sudo 以 root 身份运行，当前用户不能给它发信号，它也不转发同一个进程组发来的信号，所以用 sudo 结束它下面的 docker；
+/// sudo 只允许执行 docker 时退回普通的 kill，新版 sudo 接受。写在一行里并且没有单引号，可以放进 sh -c '...'。
+pub(crate) fn stop_fn(sudo: bool) -> &'static str {
+    if sudo {
+        r#"kids() { for f in $(grep -ls "^PPid:[[:space:]]*$1\$" /proc/[0-9]*/status); do f=${f#/proc/}; echo ${f%/status}; kids ${f%/status}; done; }; stop() { sudo -n kill $(kids $1) $1 2>/dev/null || kill $1 2>/dev/null || sudo -n kill -0 $1 2>/dev/null || [ ! -d /proc/$1 ]; }; "#
+    } else {
+        "stop() { kill $1 2>/dev/null || [ ! -d /proc/$1 ]; }; "
+    }
+}
+
+/// 在后台执行 run 并等它结束。标准输入收到一行（取消）或被关闭（连接断开、程序退出）时结束 run，不会继续留在服务器上；
+/// 取消时不关闭 channel，结束被拒绝时输出 [`STOP_REFUSED`]。before 在前台先执行，失败时直接退出。
+/// 用 sh -c 执行，不受用户登录 shell 语法的影响。
+fn cancellable(sudo: bool, before: &str, run: &str) -> String {
+    let stop = stop_fn(sudo);
     format!(
-        "sh -c 'exec 3<&0; {before}{run} & p=$!; \
-         {{ cat <&3 >/dev/null 2>&1; kill $p 2>/dev/null; }} & w=$!; \
+        "sh -c 'exec 3<&0; {stop}{before}{run} & p=$!; \
+         {{ read -r x <&3; stop $p || echo \"{STOP_REFUSED}\"; }} & w=$!; \
          wait $p; s=$?; kill $w 2>/dev/null; exit $s'"
     )
 }
-
 /// 拉取镜像的命令。image 必须先用 [`super::docker_run::valid_image`] 检查过，
 /// 里面没有引号和空格，可以直接写进单引号里的脚本。
 pub fn pull_command(sudo: bool, image: &str) -> String {
-    cancellable("", &format!("{} pull -- {image}", docker(sudo)))
+    cancellable(sudo, "", &format!("{} pull -- {image}", docker(sudo)))
 }
 
 /// 推送镜像的命令：target 和 source 不同时先用 docker tag 打上新名称。镜像名的要求同 [`pull_command`]。
@@ -166,7 +196,7 @@ pub fn push_command(sudo: bool, source: &str, target: &str) -> String {
     } else {
         format!("{d} tag -- {source} {target} || exit $?; ")
     };
-    cancellable(&before, &format!("{d} push -- {target}"))
+    cancellable(sudo, &before, &format!("{d} push -- {target}"))
 }
 
 #[cfg(test)]
@@ -222,6 +252,27 @@ mod tests {
     }
 
     #[test]
+    fn hex_tags_are_not_layers() {
+        let mut p = TransferParser::new(Direction::Pull);
+        let got = p.feed(false, b"0123456789abcdef: Pulling from team/app\na2abf6c4d29d: Pulling fs layer\na2abf6c4d29d: Pull complete\n");
+        assert_eq!(got, vec![Update::Progress { done: 0, total: 1 }, Update::Progress { done: 1, total: 1 }]);
+
+        let mut p = TransferParser::new(Direction::Push);
+        let got = p.feed(false, b"5f70bf18a086: Pushed\n0123456789abcdef: digest: sha256:0123 size: 1570\n");
+        assert_eq!(got, vec![Update::Progress { done: 1, total: 1 }]);
+    }
+
+    #[test]
+    fn reports_refused_stop() {
+        let mut p = TransferParser::new(Direction::Pull);
+        assert_eq!(p.feed(false, b"#rt-stop-refused\n"), vec![Update::StopRefused]);
+        assert!(p.stop_refused());
+        let mut p = TransferParser::new(Direction::Pull);
+        assert!(p.feed(true, b"#rt-stop-refused\n").is_empty(), "只认标准输出");
+        assert!(!p.stop_refused());
+    }
+
+    #[test]
     fn keeps_last_error_lines() {
         let mut p = TransferParser::new(Direction::Pull);
         p.feed(true, b"Error response from daemon: manifest for nginx:1.99 not found: manifest unknown");
@@ -238,17 +289,20 @@ mod tests {
     #[test]
     fn commands() {
         let cmd = pull_command(true, "registry.example.com:5000/team/app:v1");
-        assert!(cmd.contains("exec 3<&0; sudo -n docker pull -- registry.example.com:5000/team/app:v1 &"));
+        assert!(cmd.starts_with("sh -c 'exec 3<&0; kids() {"));
+        assert!(cmd.contains("sudo -n kill $(kids $1) $1 2>/dev/null"), "sudo 不转发信号，要结束它下面的 docker");
+        assert!(cmd.contains("}; sudo -n docker pull -- registry.example.com:5000/team/app:v1 &"));
         assert_eq!(cmd.matches('\'').count(), 2, "整个脚本在一对单引号里");
-        assert!(pull_command(false, "nginx").contains("exec 3<&0; docker pull -- nginx &"));
+        let cmd = pull_command(false, "nginx");
+        assert!(cmd.contains("}; docker pull -- nginx &") && !cmd.contains("sudo"));
 
         let cmd = push_command(false, "app:v1", "registry.example.com/team/app:v1");
         assert!(cmd.contains(
-            "exec 3<&0; docker tag -- app:v1 registry.example.com/team/app:v1 || exit $?; docker push -- registry.example.com/team/app:v1 &"
+            "}; docker tag -- app:v1 registry.example.com/team/app:v1 || exit $?; docker push -- registry.example.com/team/app:v1 &"
         ));
         assert_eq!(cmd.matches('\'').count(), 2);
         let cmd = push_command(true, "team/app:v1", "team/app:v1");
         assert!(!cmd.contains(" tag "), "名称相同时不打新名称");
-        assert!(cmd.contains("exec 3<&0; sudo -n docker push -- team/app:v1 &"));
+        assert!(cmd.contains("}; sudo -n docker push -- team/app:v1 &"));
     }
 }

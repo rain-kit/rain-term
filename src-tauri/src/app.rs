@@ -5,7 +5,7 @@ use std::time::Duration;
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
 use tracing::{error, info, warn};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ConfigFile};
 use crate::core::rdp::cert::CertStore;
 use crate::core::ssh::known_hosts::HostKeyStore;
 use crate::events::{self, EventSink};
@@ -33,7 +33,9 @@ const USAGE_SAVE_SECS: u64 = 60;
 
 pub struct AppState {
     pub data_dir: PathBuf,
+    /// 运行时生效的配置，含环境变量的覆盖。
     pub config: Mutex<AppConfig>,
+    pub config_file: Mutex<ConfigFile>,
     pub conns: Arc<ConnService>,
     pub keys: Arc<KeyService>,
     pub accounts: Arc<AccountService>,
@@ -88,6 +90,7 @@ pub fn setup(
     app: &mut App,
     data_dir: PathBuf,
     cfg: AppConfig,
+    config_file: ConfigFile,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     let sink: Arc<dyn EventSink> = Arc::new(TauriSink(handle.clone()));
@@ -127,6 +130,7 @@ pub fn setup(
     app.manage(AppState {
         data_dir,
         config: Mutex::new(cfg),
+        config_file: Mutex::new(config_file),
         conns,
         keys,
         accounts,

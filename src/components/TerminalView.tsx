@@ -14,13 +14,13 @@ import { devTimer } from "../lib/devTimer";
 import { terminalFont } from "../lib/fonts";
 import { formatBytes, formatLatency } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
+import { inSftpPanel, isEditable, isEnter, isReconnectEnter } from "../lib/reconnectKey";
 import { useSettings, useToast } from "../lib/store";
 import { isLightScheme, terminalTheme } from "../lib/terminalThemes";
 import type { SessionClosed, TerminalSettings } from "../lib/types";
 import { usePageVisible } from "../lib/visible";
 import { ConnStatus } from "./StatusBar";
-import { Confirm, ContextMenu, cx, IconButton } from "./ui";
+import { Confirm, ContextMenu, cx, focusBehindDialogs, IconButton } from "./ui";
 
 export type TermStatus = "connecting" | "connected" | "closed";
 
@@ -39,8 +39,11 @@ const RESIZE_DELAY = 80;
 /** 标签正在显示时测延迟的间隔，上一次有结果后才开始计时。 */
 const PING_INTERVAL = 5000;
 const isMac = navigator.platform.toUpperCase().includes("MAC");
-/** 重新连接前恢复上一个会话可能留下的状态：鼠标上报、括号粘贴、隐藏光标、颜色。 */
-const RESET_MODES = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m";
+/**
+ * 重新连接前恢复上一个会话可能留下的状态：先关掉鼠标上报，其余交给软重置（DECSTR），
+ * 包括焦点上报、方向键模式、括号粘贴、滚动区域、字符集、隐藏光标和颜色；不清屏，也不移动光标。
+ */
+const RESET_MODES = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[!p";
 
 /** 搜索高亮，浅色和深色配色各一套，保证文字看得清。 */
 const searchDecorations = (light: boolean): ISearchOptions["decorations"] =>
@@ -452,8 +455,18 @@ function TerminalView({
       send(d);
     });
     xt.onBinary((d) => send(Uint8Array.from(d, (c) => c.charCodeAt(0))));
+    // 在这个终端里按下、还没松开的键。
+    const held = new Set<string>();
+    xt.textarea?.addEventListener("blur", () => held.clear());
     xt.attachCustomKeyEventHandler((e) => {
+      if (e.type === "keyup") held.delete(e.code);
       if (e.type !== "keydown") return true;
+      // 按住回车或 Esc 关掉粘贴确认后焦点回到终端，后面的自动重复不能发给 shell。
+      if (e.repeat && !held.has(e.code)) {
+        e.preventDefault();
+        return false;
+      }
+      held.add(e.code);
       // 会话已经结束，回车写不出去；吃掉这次按键，改为重新连接。
       if (statusRef.current === "closed" && e.key === "Enter") {
         e.preventDefault();
@@ -544,7 +557,7 @@ function TerminalView({
     const id = requestAnimationFrame(() => {
       if (box.current && box.current.clientWidth > 0) fit.current?.fit();
       drain.current?.();
-      term.current?.focus();
+      focusBehindDialogs(term.current?.textarea);
     });
     return () => cancelAnimationFrame(id);
   }, [active]);
@@ -624,6 +637,7 @@ function TerminalView({
         open={pasting !== null}
         title={t(production ? "terminal.pasteProdTitle" : "terminal.pasteTitle")}
         danger={production}
+        enterConfirms={!production}
         message={
           <>
             <div>{pasteMessage(t, pasting ?? "", production, name)}</div>
@@ -678,7 +692,7 @@ function SearchBar({ addon, light, onClose }: { addon: SearchAddon | null; light
         onChange={(e) => setQ(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Escape") onClose();
-          else if (e.key === "Enter") {
+          else if (isEnter(e)) {
             e.preventDefault();
             if (e.shiftKey) prev();
             else next();

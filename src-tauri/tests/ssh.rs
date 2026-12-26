@@ -18,6 +18,7 @@ use rain_term::service::hostkey::HostKeyService;
 use rain_term::store::ConnStore;
 use russh::Pty;
 use russh::keys::ssh_key::LineEnding;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use common::{PASSWORD, TestServer, USER, random_key, temp_dir};
@@ -294,6 +295,103 @@ async fn host_key_trust_reject_and_mismatch() {
         .unwrap();
     let e = expect_err(dial(&password_target(&changed, PASSWORD), &env.trusting(&count)).await);
     assert!(matches!(e, SshError::HostKeyMismatch { .. }) && e.is_permanent());
+}
+
+/// 有主机在等用户确认指纹时，已信任的主机照常连接，其他未知主机排队且不算超时。
+#[tokio::test]
+async fn pending_prompt_does_not_block_others() {
+    const TIMEOUT: Duration = Duration::from_millis(1500);
+    let (known, new_a, new_b) = (
+        TestServer::start().await,
+        TestServer::start().await,
+        TestServer::start().await,
+    );
+    let env = Env::new();
+    env.store
+        .add("127.0.0.1", known.addr.port(), known.key.public_key())
+        .unwrap();
+
+    // 记下询问次数，gate 放行后才回答信任。
+    let (asked, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(Semaphore::new(0)));
+    let trust: TrustFn = Arc::new({
+        let (asked, gate) = (asked.clone(), gate.clone());
+        move |_q| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            let gate = gate.clone();
+            Box::pin(async move { gate.acquire().await.is_ok() })
+        }
+    });
+    let spawn = |srv: &TestServer, cancel: &CancellationToken| {
+        let (t, cancel) = (password_target(srv, PASSWORD), cancel.clone());
+        let opts = DialOptions {
+            timeout: TIMEOUT,
+            ..env.opts(Some(trust.clone()))
+        };
+        tokio::spawn(async move { ssh::connect(&t, &opts, &cancel).await })
+    };
+    let never = CancellationToken::new();
+
+    let first = spawn(&new_a, &never);
+    tokio::time::timeout(WAIT, async {
+        while asked.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("应询问指纹");
+
+    spawn(&known, &never).await.unwrap().expect("已信任的主机不用等");
+
+    // 排队的：同一台、另一台，还有一台中途取消。
+    let cancel = CancellationToken::new();
+    let (same, other, cancelled) = (
+        spawn(&new_a, &never),
+        spawn(&new_b, &never),
+        spawn(&new_b, &cancel),
+    );
+    tokio::time::sleep(TIMEOUT + Duration::from_millis(500)).await;
+    cancel.cancel();
+    let e = expect_err(cancelled.await.unwrap());
+    assert!(matches!(e, SshError::Cancelled), "{e:?}");
+    assert!(!same.is_finished() && !other.is_finished(), "排队时间不计入超时");
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "同一时间只询问一个");
+
+    gate.close();
+    // close 之后 acquire 返回错误，相当于拒绝；第一台被拒绝后，排队的继续各自询问。
+    assert!(matches!(
+        expect_err(first.await.unwrap()),
+        SshError::HostKeyRejected
+    ));
+    for task in [same, other] {
+        assert!(matches!(
+            expect_err(task.await.unwrap()),
+            SshError::HostKeyRejected
+        ));
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
+/// 同一台新主机同时连两次，确认一次两个都连上。
+#[tokio::test]
+async fn same_new_host_asked_once() {
+    let srv = TestServer::start().await;
+    let env = Env::new();
+    let count = Arc::new(AtomicUsize::new(0));
+    let trust: TrustFn = Arc::new({
+        let count = count.clone();
+        move |_q| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                true
+            })
+        }
+    });
+    let (t, opts) = (password_target(&srv, PASSWORD), env.opts(Some(trust)));
+    let (a, b) = tokio::join!(dial(&t, &opts), dial(&t, &opts));
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

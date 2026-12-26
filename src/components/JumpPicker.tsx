@@ -3,8 +3,9 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { createPortal } from "react-dom";
 import { colorClass, connAddress, isIncognito } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { useConns } from "../lib/store";
-import { cx, IconButton, IncognitoBadge, ProdBadge } from "./ui";
+import { Backdrop, cx, IconButton, IncognitoBadge, ProdBadge, useModal } from "./ui";
 
 /** 选择经哪台服务器访问 GitHub：列出全部 SSH 连接，可搜索，最近选过的排在最前。 */
 export default function JumpPicker({
@@ -24,24 +25,14 @@ export default function JumpPicker({
   const [q, setQ] = useState("");
   const [index, setIndex] = useState(0);
   const list = useRef<HTMLDivElement>(null);
+  // 可能叠在更新窗口上面，Esc 只关闭这个框。
+  const box = useModal(open, onClose);
 
   useEffect(() => {
     if (!open) return;
     setQ("");
     setIndex(0);
   }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    // 可能叠在更新窗口上面，在捕获阶段拦下 Esc，只关闭这个框。
-    const fn = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.stopPropagation();
-      onClose();
-    };
-    window.addEventListener("keydown", fn, true);
-    return () => window.removeEventListener("keydown", fn, true);
-  }, [open, onClose]);
 
   const items = useMemo(() => {
     const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -71,7 +62,7 @@ export default function JumpPicker({
       if (!items.length) return;
       const step = e.key === "ArrowDown" ? 1 : -1;
       setIndex((i) => (i + step + items.length) % items.length);
-    } else if (e.key === "Enter") {
+    } else if (isEnter(e)) {
       e.preventDefault();
       pick(items[index]?.id);
     }
@@ -79,8 +70,9 @@ export default function JumpPicker({
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex justify-center px-6 pt-[12vh]">
-      <div className="absolute inset-0 animate-fade bg-black/40 dark:bg-black/60" onMouseDown={onClose} />
+      <Backdrop onClose={onClose} />
       <div
+        ref={box}
         role="dialog"
         aria-modal="true"
         className="relative flex max-h-[60vh] w-full max-w-lg animate-pop flex-col self-start overflow-hidden rounded-2xl border border-line bg-surface shadow-2xl"

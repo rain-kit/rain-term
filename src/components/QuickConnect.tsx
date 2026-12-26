@@ -3,9 +3,10 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNod
 import { createPortal } from "react-dom";
 import { colorClass, connAddress, isIncognito } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { useConns } from "../lib/store";
 import type { ConnView } from "../lib/types";
-import { cx, IncognitoBadge, ProdBadge } from "./ui";
+import { Backdrop, cx, IncognitoBadge, ProdBadge, useModal } from "./ui";
 
 const Kbd = ({ children }: { children: ReactNode }) => (
   <kbd className="rounded border border-line bg-subtle px-1 py-px font-sans text-[10px] text-ink">{children}</kbd>
@@ -29,6 +30,8 @@ export default function QuickConnect({
   const [q, setQ] = useState("");
   const [index, setIndex] = useState(0);
   const list = useRef<HTMLDivElement>(null);
+  // 可能叠在编辑连接等对话框上面，Esc 只关闭这个框。
+  const box = useModal(open, onClose);
 
   useEffect(() => {
     if (!open) return;
@@ -61,15 +64,12 @@ export default function QuickConnect({
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!items.length) return;
       const step = e.key === "ArrowDown" ? 1 : -1;
       setIndex((i) => (i + step + items.length) % items.length);
-    } else if (e.key === "Enter") {
+    } else if (isEnter(e)) {
       e.preventDefault();
       pick(items[index]);
     }
@@ -77,8 +77,13 @@ export default function QuickConnect({
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex justify-center px-6 pt-[12vh]">
-      <div className="absolute inset-0 animate-fade bg-black/40 dark:bg-black/60" onMouseDown={onClose} />
-      <div className="relative flex max-h-[60vh] w-full max-w-lg animate-pop flex-col self-start overflow-hidden rounded-2xl border border-line bg-surface shadow-2xl">
+      <Backdrop onClose={onClose} />
+      <div
+        ref={box}
+        role="dialog"
+        aria-modal="true"
+        className="relative flex max-h-[60vh] w-full max-w-lg animate-pop flex-col self-start overflow-hidden rounded-2xl border border-line bg-surface shadow-2xl"
+      >
         <div className="flex items-center gap-2.5 border-b border-line px-4">
           <Search size={16} className="shrink-0 text-muted" />
           <input

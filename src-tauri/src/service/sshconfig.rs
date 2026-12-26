@@ -113,6 +113,7 @@ impl Parser {
 }
 
 /// 拆出关键字（小写）和参数。关键字和参数之间可以是空白或 =，参数可以用双引号括起来。
+/// 参数开头的 # 到行尾是注释，参数中间和引号里的 # 照常保留。
 fn split_line(line: &str) -> Option<(String, Vec<String>)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -127,6 +128,7 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
     let (mut quoted, mut has) = (false, false);
     for c in rest.chars() {
         match c {
+            '#' if !quoted && !has => break,
             '"' => {
                 quoted = !quoted;
                 has = true;
@@ -590,6 +592,31 @@ Host legacy
         assert_eq!(jump_of("app"), id("inner"), "已有连接的跳板对得上时直接用");
         assert_eq!(jump_of("legacy"), "", "ProxyCommand 表达不了，跳板留空");
         assert_eq!(conns.len(), 6);
+    }
+
+    #[test]
+    fn trailing_comments_are_ignored() {
+        let text = "\
+Host bastion # 跳板
+    HostName 1.1.1.1
+Host web #production
+    HostName 10.0.0.2 # 主站
+    User a#b
+    IdentityFile \"~/.ssh/key #1\" # 私钥
+    ProxyJump bastion # via office
+";
+        let mut tried = Vec::new();
+        let conns = parse_str(text, &mut |p: &str| {
+            tried.push(p.to_string());
+            None
+        })
+        .unwrap();
+        let names: Vec<_> = conns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["bastion", "web"]);
+        let web = ssh_of(by_name(&conns, "web"));
+        assert_eq!((web.host.as_str(), web.user.as_str()), ("10.0.0.2", "a#b"));
+        assert_eq!(web.jump_id, by_name(&conns, "bastion").id);
+        assert_eq!(tried, ["~/.ssh/key #1"]);
     }
 
     #[test]

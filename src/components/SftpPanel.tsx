@@ -35,7 +35,7 @@ import { formatBytes, formatTime } from "../lib/format";
 import { isDockerfile } from "../lib/dockerfile";
 import { useI18n } from "../lib/i18n";
 import { isLogFile } from "../lib/logfile";
-import { inSftpPanel, isEditable, isReconnectEnter } from "../lib/reconnectKey";
+import { inSftpPanel, isEditable, isEnter, isReconnectEnter } from "../lib/reconnectKey";
 import { isShellScript } from "../lib/script";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { AutoSizeEnd, DirSize, FileEntry, I18nMsg, SftpEvent, SftpOpenOptions, Transfer } from "../lib/types";
@@ -181,6 +181,10 @@ function SftpPanel({
   /** 每次连接加一，旧连接迟到的消息据此丢弃。 */
   const gen = useRef(0);
   const loadSeq = useRef(0);
+  /** 正在进入另一个目录；这时不刷新当前目录，否则会顶掉用户的跳转。 */
+  const navigating = useRef(false);
+  /** 跳转期间跳过了刷新，跳转失败留在原目录时要补上。 */
+  const stale = useRef(false);
   const [status, setStatus] = useState<{ s: TabStatus; message?: string; fix?: DirectFix }>({ s: "connecting" });
   const [home, setHome] = useState("");
   const [cwd, setCwd] = useState("");
@@ -201,7 +205,7 @@ function SftpPanel({
   /** 用户手动刷新时加一，重新自动统计。 */
   const [autoKey, setAutoKey] = useState(0);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
-  const [naming, setNaming] = useState<{ entry?: FileEntry; value: string } | null>(null);
+  const [naming, setNaming] = useState<{ entry?: FileEntry; dir: string; value: string } | null>(null);
   const [deleting, setDeleting] = useState<FileEntry[] | null>(null);
   /** 正在预览的文件；edit 是打开时“编辑文本文件”开关的状态，之后改开关不影响已经打开的窗口。 */
   const [previewing, setPreviewing] = useState<{ entry: FileEntry; edit: boolean } | null>(null);
@@ -321,11 +325,18 @@ function SftpPanel({
     const id = panel.current;
     if (!id) return false;
     const my = ++loadSeq.current;
+    navigating.current = !keep;
     setLoading(true);
     try {
       const l = await sftpApi.list(id, path);
-      if (my !== loadSeq.current) return true;
+      if (my !== loadSeq.current) {
+        if (keep && navigating.current) stale.current = true;
+        return true;
+      }
+      navigating.current = false;
+      stale.current = false;
       if (l.path !== cwdRef.current) clearSizes(true);
+      cwdRef.current = l.path;
       setCwd(l.path);
       setPathInput(l.path);
       setEntries(l.entries);
@@ -338,8 +349,10 @@ function SftpPanel({
       return true;
     } catch (e) {
       if (my === loadSeq.current) {
+        navigating.current = false;
         if (!quiet) toast.error(e);
         setPathInput(cwdRef.current);
+        if (!keep && stale.current) refresh();
       }
       return false;
     } finally {
@@ -347,7 +360,12 @@ function SftpPanel({
     }
   };
 
-  const refresh = () => load(cwdRef.current, true);
+  /** 刷新当前目录；正在进入另一个目录时先不刷新。 */
+  const refresh = () => {
+    if (!navigating.current) return load(cwdRef.current, true);
+    stale.current = true;
+    return Promise.resolve(true);
+  };
 
   /** 用户手动刷新：目录大小也重新计算。 */
   const reload = async () => {
@@ -557,19 +575,25 @@ function SftpPanel({
   const copyPath = (list: FileEntry[]) =>
     writeText(list.map((e) => e.path).join("\n")).then(() => toast.success(t("sftp.pathCopied")), toast.error);
 
+  // 记下打开对话框时的目录：确认前当前目录可能已经变了（如跟随终端）。
+  const startRename = (e: FileEntry) => setNaming({ entry: e, dir: parentOf(e.path), value: e.name });
+  const startMkdir = () => setNaming({ dir: cwdRef.current, value: "" });
+
   const submitName = () => {
     if (!naming) return;
     const value = naming.value.trim();
     if (!validName(value)) return;
-    const { entry } = naming;
+    const { entry, dir } = naming;
     setNaming(null);
     run(async (id) => {
-      const to = join(cwdRef.current, value);
+      const to = join(dir, value);
       if (entry) {
         if (entry.name === value) return;
         await sftpApi.rename(id, entry.path, to);
       } else await sftpApi.mkdir(id, to);
-      await load(cwdRef.current);
+      await refresh();
+      if (cwdRef.current !== dir) return;
+      anchor.current = -1;
       setSel(new Set([to]));
     });
   };
@@ -673,7 +697,7 @@ function SftpPanel({
         label: t("sftp.rename"),
         icon: <Pencil size={14} />,
         disabled: list.length !== 1,
-        onClick: () => setNaming({ entry: list[0], value: list[0].name }),
+        onClick: () => startRename(list[0]),
       },
       // 自动统计会给出子目录大小，这时只对还没有大小的目录（如指向目录的符号链接）提供手动计算。
       ...(list.some(isDir) && (!autoSize || duOk === false || list.some((e) => isDir(e) && !sizes.has(e.path)))
@@ -685,7 +709,7 @@ function SftpPanel({
   };
 
   const dirMenu: MenuItem[] = [
-    { label: t("sftp.newFolder"), icon: <FolderPlus size={14} />, onClick: () => setNaming({ value: "" }) },
+    { label: t("sftp.newFolder"), icon: <FolderPlus size={14} />, onClick: startMkdir },
     { label: t("sftp.upload"), icon: <Upload size={14} />, onClick: () => upload() },
     { label: t("sftp.refresh"), icon: <RotateCw size={14} />, onClick: reload },
   ];
@@ -698,10 +722,10 @@ function SftpPanel({
       if (!entries.length) return;
       const n = i < 0 ? 0 : Math.max(0, Math.min(entries.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)));
       select(n);
-    } else if (e.key === "Enter" && selected.length === 1) open(selected[0]);
+    } else if (isEnter(e) && selected.length === 1) open(selected[0]);
     else if (e.key === "Backspace") up();
     else if (e.key === "Delete" && selected.length) setDeleting(selected);
-    else if (e.key === "F2" && selected.length === 1) setNaming({ entry: selected[0], value: selected[0].name });
+    else if (e.key === "F2" && selected.length === 1) startRename(selected[0]);
     else if (e.key === "F5") reload();
     else if (mod && e.key.toLowerCase() === "a") setSel(new Set(entries.map((x) => x.path)));
     else if (mod && e.key.toLowerCase() === "c" && selected.length) copyPath(selected);
@@ -750,7 +774,7 @@ function SftpPanel({
             <RotateCw size={15} className={cx(loading && "animate-spin")} />
           </IconButton>
           <span className="flex-1" />
-          <IconButton label={t("sftp.newFolder")} size="sm" disabled={!connected} onClick={() => setNaming({ value: "" })}>
+          <IconButton label={t("sftp.newFolder")} size="sm" disabled={!connected} onClick={startMkdir}>
             <FolderPlus size={16} />
           </IconButton>
           <IconButton label={t("sftp.upload")} size="sm" disabled={!connected} onClick={() => upload()}>
@@ -778,7 +802,7 @@ function SftpPanel({
           value={pathInput}
           onChange={(e) => setPathInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && pathInput.trim()) load(pathInput.trim());
+            if (isEnter(e) && pathInput.trim()) load(pathInput.trim());
             else if (e.key === "Escape") setPathInput(cwd);
           }}
           onBlur={() => setPathInput(cwdRef.current)}
@@ -913,7 +937,7 @@ function SftpPanel({
         entry={previewing?.entry ?? null}
         editable={!!previewing?.edit}
         read={(path) => sftpApi.preview(panel.current ?? "", path)}
-        save={(path, text, size, mtime) => sftpApi.save(panel.current ?? "", path, text, size, mtime)}
+        save={(path, text, size, mtime, retry) => sftpApi.save(panel.current ?? "", path, text, size, mtime, retry)}
         saveConfirm={saveConfirm(previewing?.entry.path ?? "")}
         onSaved={refresh}
         onDownload={(e) => download([e])}
@@ -993,7 +1017,7 @@ function SftpPanel({
           placeholder={t("sftp.namePlaceholder")}
           value={naming?.value ?? ""}
           onChange={(e) => setNaming((n) => n && { ...n, value: e.target.value })}
-          onKeyDown={(e) => e.key === "Enter" && submitName()}
+          onKeyDown={(e) => isEnter(e) && submitName()}
         />
         <div className="mt-1.5 mb-1 text-xs text-muted">{t("sftp.nameHint")}</div>
       </Dialog>
@@ -1076,7 +1100,7 @@ function SftpPanel({
           invalid={!!asking?.error}
           value={asking?.value ?? ""}
           onChange={(e) => setAsking((a) => a && { ...a, value: e.target.value, error: undefined })}
-          onKeyDown={(e) => e.key === "Enter" && submitSudoPassword()}
+          onKeyDown={(e) => isEnter(e) && submitSudoPassword()}
         />
         <div className={cx("mt-1.5 mb-1 text-xs", asking?.error ? "text-red-600 dark:text-red-400" : "text-muted")}>
           {asking?.error ?? t("sftp.sudoPasswordHint")}

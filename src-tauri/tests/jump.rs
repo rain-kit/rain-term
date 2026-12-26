@@ -195,6 +195,43 @@ async fn one_jump() {
 }
 
 #[tokio::test]
+async fn edited_jump_opens_new_connection() {
+    let (j1, j2, target) = (
+        TestServer::start().await,
+        TestServer::start().await,
+        TestServer::start().await,
+    );
+    let f = fixture(&[&j1, &j2, &target]);
+    let j = f.add("跳板", j1.addr.port(), PASSWORD, "");
+    let t = f.add("内网", target.addr.port(), PASSWORD, &j);
+    let (a, _rx) = f.open_and_echo(&t).await;
+
+    // 只改跳板机，目标连接本身没有动。
+    let mut conn = f.conns.get(&j).unwrap().conn;
+    if let ConnParams::Ssh(p) = &mut conn.params {
+        p.port = j2.addr.port() as i32;
+    }
+    f.conns
+        .save(SaveConnReq {
+            conn,
+            ..Default::default()
+        })
+        .unwrap();
+    f.open_and_echo(&t).await;
+    assert_eq!(
+        (
+            j1.accepted.load(Ordering::SeqCst),
+            j2.accepted.load(Ordering::SeqCst),
+            target.accepted.load(Ordering::SeqCst)
+        ),
+        (1, 1, 2),
+        "新标签经新的跳板机"
+    );
+    f.svc.write(&a, b"echo old\r").await.unwrap();
+    assert_eq!(f.pool.count(), 2);
+}
+
+#[tokio::test]
 async fn two_jumps_verify_every_host_key() {
     let (j1, j2, target) = (
         TestServer::start().await,

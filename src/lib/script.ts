@@ -333,7 +333,9 @@ export interface RunOptions {
 /** 在子 shell 里切换到执行目录再运行脚本，不改变终端当前的目录。 */
 export function scriptCommand(o: RunOptions) {
   const dir = o.dir.trim().replace(/(.)\/+$/, "$1");
-  const target = dir && parentOf(o.path) === dir ? o.path.slice(o.path.lastIndexOf("/") + 1) : o.path;
+  const name = o.path.slice(o.path.lastIndexOf("/") + 1);
+  // 以 - 开头的文件名会被解释器当成选项。
+  const target = dir && parentOf(o.path) === dir ? (name.startsWith("-") ? `./${name}` : name) : o.path;
   const run = [o.sudo ? "sudo" : "", o.interpreter.trim(), shellQuote(target), ...o.args.map(shellQuote), o.extra.trim()].filter(Boolean).join(" ");
   return dir ? `(cd ${shellQuote(dir)} && ${run})` : run;
 }

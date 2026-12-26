@@ -259,8 +259,9 @@ fn parse_tools(out: &str) -> Tools {
 
 /// 生成执行 job 的 sh 脚本。命令在后台执行，前台读标准输入：SSH channel 关闭（取消）时
 /// 标准输入结束，结束命令。压缩失败或被取消时删掉没写完的压缩包。
+/// settle 在命令结束后执行，可以修改退出码 $s；最后 $s 不为 0 时执行 cleanup。
 fn script(job: &Job) -> String {
-    let (prepare, command, cleanup) = match job {
+    let (prepare, command, settle, cleanup) = match job {
         Job::Compress {
             dir,
             names,
@@ -290,7 +291,13 @@ fn script(job: &Job) -> String {
                 quote(dest),
                 quote(dir)
             );
-            (prepare, command, format!("rm -f -- {out}"))
+            // GNU tar 退出码 1 只表示有文件在打包时变了（如正在写的日志），压缩包是完整的；
+            // 压缩程序出错时是 2。其他 tar 的 1 是真的失败。
+            let settle = match format {
+                Zip => "",
+                _ => "[ $s -eq 1 ] && case $(tar --version 2>/dev/null) in *'GNU tar'*) s=0 ;; esac\n",
+            };
+            (prepare, command, settle.to_string(), format!("rm -f -- {out}"))
         }
         Job::Extract {
             archive,
@@ -304,19 +311,26 @@ fn script(job: &Job) -> String {
                 d = quote(dest)
             );
             match format {
-                Zip => (prepare, format!("unzip -o -q {a}"), ":".to_string()),
+                Zip => (prepare, format!("unzip -o -q {a}"), String::new(), ":".to_string()),
+                // 先解压到同目录的临时文件，成功后再换上去：失败或取消时已有的同名文件不受影响。
+                // set -C 让 > 只新建文件，不会写进别人事先放好的链接。
                 f if f.single() => {
                     let out = quote(file);
                     let tool = f.needs(true)[0];
                     (
-                        prepare,
-                        format!("{tool} -dc -- {a} > {out}"),
-                        format!("rm -f -- {out}"),
+                        format!(
+                            "{prepare}[ -d {out} ] && {{ printf '%s: Is a directory\\n' {out} >&2; exit 1; }}\n\
+                             t=.rain-term.$$.tmp\nset -C\n"
+                        ),
+                        format!("{tool} -dc -- {a} > \"$t\""),
+                        format!("[ $s -eq 0 ] && {{ mv -f -- \"$t\" {out} || s=$?; }}\n"),
+                        "rm -f -- \"$t\"".to_string(),
                     )
                 }
                 f => (
                     prepare,
                     format!("tar {}-xf {a}", f.tar_flag()),
+                    String::new(),
                     ":".to_string(),
                 ),
             }
@@ -332,6 +346,7 @@ fn script(job: &Job) -> String {
          w=$!\n\
          wait $p; s=$?\n\
          kill $w 2>/dev/null\n\
+         {settle}\
          [ $s -eq 0 ] || {cleanup}\n\
          exit $s\n"
     )
@@ -477,6 +492,10 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("exit 97"), "{s}");
+        assert!(
+            s.contains("[ $s -eq 1 ] && case $(tar --version 2>/dev/null) in *'GNU tar'*) s=0 ;; esac\n[ $s -eq 0 ] ||"),
+            "只有 GNU tar 的退出码 1 算成功: {s}"
+        );
 
         let Job::Compress {
             dir,
@@ -498,6 +517,7 @@ mod tests {
         assert!(
             script(&zip).contains("(exec zip -r -q -y '/backup/out.tar.gz' 'it'\\''s' './-x')")
         );
+        assert!(!script(&zip).contains("GNU tar"), "zip 的退出码 1 仍算失败");
     }
 
     #[test]
@@ -514,8 +534,13 @@ mod tests {
         assert!(s.contains("[ $s -eq 0 ] || :"), "解压失败不删已解出的文件");
         assert!(script(&job(Zip, "")).contains("(exec unzip -o -q '/d/a.x')"));
         let gz = script(&job(Gz, "a.log"));
-        assert!(gz.contains("(exec gzip -dc -- '/d/a.x' > 'a.log')"), "{gz}");
-        assert!(gz.contains("|| rm -f -- 'a.log'"), "{gz}");
+        assert!(gz.contains("(exec gzip -dc -- '/d/a.x' > \"$t\")"), "{gz}");
+        assert!(
+            gz.contains("[ $s -eq 0 ] && { mv -f -- \"$t\" 'a.log' || s=$?; }\n[ $s -eq 0 ] || rm -f -- \"$t\"\n"),
+            "{gz}"
+        );
+        assert!(!gz.contains("rm -f -- 'a.log'"), "失败时不能删已有的同名文件");
+        assert!(!s.contains("GNU tar"), "解压时退出码 1 仍算失败");
     }
 
     #[test]

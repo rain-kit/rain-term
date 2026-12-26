@@ -18,12 +18,13 @@ use rain_term::service::hostkey::HostKeyService;
 use rain_term::service::pool::ClientPool;
 use rain_term::service::session::{SessionEvent, SessionService};
 use rain_term::service::sftp::{
-    AutoSizeEnd, Direction, FileKind, OpenOptions, PREVIEW_LIMIT, SftpEvent, SftpService, Transfer,
+    AutoSizeEnd, Direction, FileKind, OpenOptions, PREVIEW_LIMIT, SaveRetry, SftpEvent, SftpService,
+    Transfer,
 };
 use rain_term::store::ConnStore;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use common::sftp_fs::HOME;
+use common::sftp_fs::{HOME, SetSize, faults};
 use common::{PASSWORD, TestServer, USER, assert_same_tree, pattern, temp_dir, write};
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -331,7 +332,7 @@ async fn save_edited_text() {
     assert!(v.mtime.is_some());
     let saved = f
         .sftp
-        .save(&p.id, path, "port=8080\n", v.size, v.mtime)
+        .save(&p.id, path, "port=8080\n", v.size, v.mtime, None)
         .await
         .unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"port=8080\n");
@@ -339,14 +340,14 @@ async fn save_edited_text() {
     let again = f.sftp.preview(&p.id, path).await.unwrap();
     assert_eq!((again.size, again.mtime), (saved.size, saved.mtime));
     f.sftp
-        .save(&p.id, path, "port=9090\n", saved.size, saved.mtime)
+        .save(&p.id, path, "port=9090\n", saved.size, saved.mtime, None)
         .await
         .expect("用保存返回的大小和时间可以继续保存");
 
     // 打开之后远程被改过：大小或修改时间不一致都拒绝，内容不变。
     let v = f.sftp.preview(&p.id, path).await.unwrap();
     write(&file, b"port=1\n");
-    let err = f.sftp.save(&p.id, path, "mine\n", v.size, v.mtime).await.unwrap_err();
+    let err = f.sftp.save(&p.id, path, "mine\n", v.size, v.mtime, None).await.unwrap_err();
     assert_eq!(err.code, error::SFTP_FILE_CHANGED.0);
     assert_eq!(std::fs::read(&file).unwrap(), b"port=1\n");
     let v = f.sftp.preview(&p.id, path).await.unwrap();
@@ -358,10 +359,10 @@ async fn save_edited_text() {
         .unwrap()
         .set_modified(later)
         .unwrap();
-    let err = f.sftp.save(&p.id, path, "mine\n", v.size, v.mtime).await.unwrap_err();
+    let err = f.sftp.save(&p.id, path, "mine\n", v.size, v.mtime, None).await.unwrap_err();
     assert_eq!(err.code, error::SFTP_FILE_CHANGED.0, "大小相同但修改时间变了");
     let v = f.sftp.preview(&p.id, path).await.unwrap();
-    f.sftp.save(&p.id, path, "mine\n", v.size, v.mtime).await.expect("重新读取后可以再改");
+    f.sftp.save(&p.id, path, "mine\n", v.size, v.mtime, None).await.expect("重新读取后可以再改");
     assert_eq!(std::fs::read(&file).unwrap(), b"mine\n");
 
     // 超过 1 MB 的文件不能改，远程内容不变。
@@ -372,7 +373,7 @@ async fn save_edited_text() {
     assert!(v.truncated);
     let err = f
         .sftp
-        .save(&p.id, "/home/tester/big.log", "x", v.size, v.mtime)
+        .save(&p.id, "/home/tester/big.log", "x", v.size, v.mtime, None)
         .await
         .unwrap_err();
     assert_eq!(err.code, error::SFTP_FAILED.0);
@@ -383,11 +384,11 @@ async fn save_edited_text() {
     let bin = srv.remote_file(&format!("{HOME}/bin"));
     write(&bin, b"\x7fELF\0\0");
     let mtime = f.sftp.list(&p.id, HOME).await.unwrap().entries.into_iter().find(|e| e.name == "bin").unwrap().mtime;
-    let err = f.sftp.save(&p.id, "/home/tester/bin", "x", 6, mtime).await.unwrap_err();
+    let err = f.sftp.save(&p.id, "/home/tester/bin", "x", 6, mtime, None).await.unwrap_err();
     assert!(err.msg.text().contains("不是文本文件"), "{}", err.msg.text());
     assert_eq!(std::fs::read(&bin).unwrap(), b"\x7fELF\0\0");
 
-    let err = f.sftp.save(&p.id, "/home/tester/nope", "x", 0, None).await.unwrap_err();
+    let err = f.sftp.save(&p.id, "/home/tester/nope", "x", 0, None, None).await.unwrap_err();
     assert_eq!(err.code, error::SFTP_FAILED.0);
     assert!(err.msg.text().contains("文件或目录不存在"), "{}", err.msg.text());
 }
@@ -406,8 +407,137 @@ async fn save_keeps_crlf() {
     assert_eq!(v.text, "[a]\r\nx=1\r\n");
     let edited = v.text.replace("\r\n", "\n").replace("x=1", "x=2\ny=3");
     let out = edited.replace('\n', "\r\n");
-    f.sftp.save(&p.id, path, &out, v.size, v.mtime).await.unwrap();
+    f.sftp.save(&p.id, path, &out, v.size, v.mtime, None).await.unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"[a]\r\nx=2\r\ny=3\r\n");
+}
+
+/// 不是 UTF-8 的文件存回去会把认不出的字节换成替换字符，只能看不能改。
+#[tokio::test]
+async fn save_refuses_non_utf8() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let file = srv.remote_file(&format!("{HOME}/gbk.conf"));
+    write(&file, b"name=\xd6\xd0\n");
+    let p = f.open(&id).await;
+    let path = "/home/tester/gbk.conf";
+
+    let v = f.sftp.preview(&p.id, path).await.unwrap();
+    assert!(v.lossy && !v.bom && !v.truncated);
+    let err = f.sftp.save(&p.id, path, &v.text, v.size, v.mtime, None).await.unwrap_err();
+    assert_eq!(err.code, error::SFTP_FAILED.0);
+    assert!(err.msg.text().contains("不是 UTF-8"), "{}", err.msg.text());
+    assert_eq!(std::fs::read(&file).unwrap(), b"name=\xd6\xd0\n");
+
+    // 超过 1 MB 的文件末尾被截断的半个字符不算。
+    let mut big = vec![b'x'; PREVIEW_LIMIT - 1];
+    big.extend_from_slice("中文".as_bytes());
+    write(&srv.remote_file(&format!("{HOME}/big.txt")), &big);
+    let v = f.sftp.preview(&p.id, "/home/tester/big.txt").await.unwrap();
+    assert!(v.truncated && !v.lossy);
+}
+
+/// BOM 不出现在 text 里，由前端保存时加回去。
+#[tokio::test]
+async fn preview_reports_bom() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let file = srv.remote_file(&format!("{HOME}/bom.txt"));
+    write(&file, "\u{feff}a=1\n".as_bytes());
+    let p = f.open(&id).await;
+    let path = "/home/tester/bom.txt";
+    let v = f.sftp.preview(&p.id, path).await.unwrap();
+    assert_eq!((v.text.as_str(), v.bom, v.lossy), ("a=1\n", true, false));
+    f.sftp.save(&p.id, path, "\u{feff}a=2\n", v.size, v.mtime, None).await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), "\u{feff}a=2\n".as_bytes());
+}
+
+/// 服务器不能修改文件大小时，内容变短也要保存正确。
+#[tokio::test]
+async fn save_shorter_text() {
+    for mode in [SetSize::Works, SetSize::Fails, SetSize::Ignored] {
+        let srv = TestServer::start().await;
+        *faults(&srv.sftp_root).set_size.lock().unwrap() = mode;
+        let f = fixture(&srv);
+        let id = f.add_conn(&srv, "");
+        let file = srv.remote_file(&format!("{HOME}/a.conf"));
+        write(&file, b"a long first line\nsecond\n");
+        let p = f.open(&id).await;
+        let path = "/home/tester/a.conf";
+        let v = f.sftp.preview(&p.id, path).await.unwrap();
+        let saved = f.sftp.save(&p.id, path, "short\n", v.size, v.mtime, None).await.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"short\n", "{mode:?}");
+        assert_eq!(saved.size, 6);
+        f.sftp.save(&p.id, path, "", saved.size, saved.mtime, None).await.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"", "{mode:?}");
+    }
+}
+
+/// 保存写到一半失败：恢复原来的内容，恢复不了时留下的半截内容不影响再次保存；别人改过的仍然拒绝。
+#[tokio::test]
+async fn interrupted_save_can_be_retried() {
+    let srv = TestServer::start().await;
+    let faults = faults(&srv.sftp_root);
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let file = srv.remote_file(&format!("{HOME}/a.txt"));
+    let old = "o".repeat(200_000);
+    write(&file, old.as_bytes());
+    let p = f.open(&id).await;
+    let path = "/home/tester/a.txt";
+    let v = f.sftp.preview(&p.id, path).await.unwrap();
+
+    // 新内容分两个写请求，第二个失败。
+    let text = "n".repeat(100_000);
+    *faults.fail_writes.lock().unwrap() = vec![false, true];
+    let err = f.sftp.save(&p.id, path, &text, v.size, v.mtime, None).await.unwrap_err();
+    assert_eq!(err.code, error::SFTP_SAVE_INTERRUPTED.0);
+    assert_eq!(std::fs::read(&file).unwrap(), old.as_bytes(), "连接还在时恢复原来的内容");
+
+    // 恢复也失败，留下写了一半的内容。
+    let v = f.sftp.preview(&p.id, path).await.unwrap();
+    *faults.fail_writes.lock().unwrap() = vec![false, true, true, true, true, true];
+    f.sftp.save(&p.id, path, &text, v.size, v.mtime, None).await.unwrap_err();
+    // 服务器按顺序处理请求，等前面发出的写请求都处理完。
+    f.sftp.preview(&p.id, path).await.unwrap();
+    let half = std::fs::read(&file).unwrap();
+    assert!(half.len() == old.len() && half[0] == b'n' && half[199_999] == b'o');
+    faults.fail_writes.lock().unwrap().clear();
+
+    let retry = SaveRetry { base: old.clone(), tried: vec![text.clone()] };
+    // 这时别人又改了文件：拒绝，内容不变。
+    let mut other = half.clone();
+    other.extend_from_slice(b"appended\n");
+    write(&file, &other);
+    let err = f.sftp.save(&p.id, path, &text, v.size, v.mtime, Some(&retry)).await.unwrap_err();
+    assert_eq!(err.code, error::SFTP_FILE_CHANGED.0);
+    assert_eq!(std::fs::read(&file).unwrap(), other);
+
+    // 只有自己写了一半的内容：重新连接后也能接着保存，草稿可以又改过。
+    write(&file, &half);
+    let q = f.open(&id).await;
+    let draft = "m".repeat(150_000);
+    let saved = f.sftp.save(&q.id, path, &draft, v.size, v.mtime, Some(&retry)).await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), draft.as_bytes());
+    f.sftp.save(&q.id, path, "done\n", saved.size, saved.mtime, None).await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"done\n");
+}
+
+#[tokio::test]
+async fn save_denied_keeps_content() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let file = srv.remote_file(&format!("{HOME}/ro.conf"));
+    write(&file, b"keep\n");
+    let p = f.open(&id).await;
+    let path = "/home/tester/ro.conf";
+    let v = f.sftp.preview(&p.id, path).await.unwrap();
+    *faults(&srv.sftp_root).deny_open.lock().unwrap() = Some("ro.conf".into());
+    let err = f.sftp.save(&p.id, path, "x\n", v.size, v.mtime, None).await.unwrap_err();
+    assert_eq!(err.code, error::SFTP_FAILED.0, "没有开始写，不算保存中断");
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep\n");
 }
 
 #[tokio::test]
@@ -755,6 +885,157 @@ async fn cancel_tree_leaves_no_partial_files() {
     f.sftp.cancel(&p.id, &t.id).unwrap();
     assert_eq!(p.finish(&t.id).await.end, SftpEvent::Cancelled { id: t.id.clone() });
     complete_or_absent(&dl.join("many"));
+}
+
+/// 取消时打开文件的请求已经发出、还没有回复：服务器随后仍会新建或清空文件，也要删掉。
+#[tokio::test]
+async fn cancel_removes_files_still_opening() {
+    let srv = TestServer::start().await;
+    faults(&srv.sftp_root).open_delay_ms.store(100, Ordering::SeqCst);
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+    let src = f.local("many");
+    for i in 0..8 {
+        write(&src.join(format!("f{i}.txt")), b"new content");
+    }
+
+    let t = single(f.sftp.upload(&p.id, &[src.display().to_string()], HOME).unwrap());
+    // 开始后先建目录，再发出打开请求；这时第一个还在等。
+    let dir = srv.remote_file("/home/tester/many");
+    while !dir.exists() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    f.sftp.cancel(&p.id, &t.id).unwrap();
+    assert_eq!(p.finish(&t.id).await.end, SftpEvent::Cancelled { id: t.id.clone() });
+    // 即使服务器晚些才处理，也不能再冒出文件。
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(faults(&srv.sftp_root).open_files.load(Ordering::SeqCst), 0, "句柄都已关闭");
+}
+
+/// 打开失败的文件没有动过，传输中断时不能删。
+#[tokio::test]
+async fn failed_open_is_not_deleted() {
+    let srv = TestServer::start().await;
+    *faults(&srv.sftp_root).deny_open.lock().unwrap() = Some("f0.txt".into());
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+    let src = f.local("many");
+    write(&src.join("f0.txt"), b"new");
+    write(&srv.remote_file("/home/tester/many/f0.txt"), b"keep");
+    let t = single(f.sftp.upload(&p.id, &[src.display().to_string()], HOME).unwrap());
+    let ev = p.finish(&t.id).await.end;
+    assert!(matches!(ev, SftpEvent::Failed { .. }), "{ev:?}");
+    assert_eq!(std::fs::read(srv.remote_file("/home/tester/many/f0.txt")).unwrap(), b"keep");
+
+    // 下载：本地目标是同名目录，打不开，目录和里面的内容都还在。
+    write(&srv.remote_file("/home/tester/one.txt"), b"x");
+    let dl = f.local("dl");
+    write(&dl.join("one.txt/inside"), b"keep");
+    let t = single(
+        f.sftp
+            .download(&p.id, &["/home/tester/one.txt".into()], &dl.display().to_string())
+            .unwrap(),
+    );
+    let ev = p.finish(&t.id).await.end;
+    assert!(matches!(ev, SftpEvent::Failed { .. }), "{ev:?}");
+    assert_eq!(std::fs::read(dl.join("one.txt/inside")).unwrap(), b"keep");
+}
+
+/// 在不同时刻取消小文件的下载，本地都不留下不完整的文件。
+#[tokio::test]
+async fn cancel_download_at_any_moment() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+    for i in 0..40 {
+        write(&srv.remote_file(&format!("/home/tester/many/f{i}.bin")), &pattern(10_000, i));
+    }
+    let mut cancelled = 0;
+    for round in 0..30u64 {
+        let dl = f.local(&format!("dl{round}"));
+        std::fs::create_dir_all(&dl).unwrap();
+        let t = single(
+            f.sftp
+                .download(&p.id, &["/home/tester/many".into()], &dl.display().to_string())
+                .unwrap(),
+        );
+        while !matches!(p.next().await, SftpEvent::Started { .. }) {}
+        tokio::time::sleep(Duration::from_micros(round * 700)).await;
+        f.sftp.cancel(&p.id, &t.id).unwrap();
+        if matches!(p.finish(&t.id).await.end, SftpEvent::Cancelled { .. }) {
+            cancelled += 1;
+        }
+        // 晚到的新建也要能看到。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for i in 0..40 {
+            let path = dl.join("many").join(format!("f{i}.bin"));
+            if path.exists() {
+                assert_eq!(std::fs::read(&path).unwrap(), pattern(10_000, i), "{path:?} 不完整");
+            }
+        }
+    }
+    assert!(cancelled > 0, "至少有几次是传到一半取消的");
+}
+
+/// 几个大文件合计的在途数据有上限：下载时一次只传一个大文件，小文件仍然几个一起传。
+#[tokio::test]
+async fn big_files_share_flight_limit() {
+    let srv = TestServer::start().await;
+    srv.sftp_delay_ms.store(1, Ordering::SeqCst);
+    let faults = faults(&srv.sftp_root);
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+    let (big, small) = (f.local("big"), f.local("small"));
+    for i in 0..4 {
+        write(&big.join(format!("f{i}.bin")), &pattern(3 * 1024 * 1024, i));
+        write(&small.join(format!("f{i}.bin")), &pattern(200_000, i));
+    }
+    let dl = f.local("dl");
+    std::fs::create_dir_all(&dl).unwrap();
+    for (dir, up, down) in [(&big, 2, 1), (&small, 4, 4)] {
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        faults.max_open_files.store(0, Ordering::SeqCst);
+        let t = single(f.sftp.upload(&p.id, &[dir.display().to_string()], HOME).unwrap());
+        assert_eq!(p.finish(&t.id).await.end, SftpEvent::Done { id: t.id.clone() });
+        let n = faults.max_open_files.swap(0, Ordering::SeqCst);
+        assert!(n <= up, "上传 {name} 同时打开 {n} 个");
+        let t = single(
+            f.sftp
+                .download(&p.id, &[format!("{HOME}/{name}")], &dl.display().to_string())
+                .unwrap(),
+        );
+        assert_eq!(p.finish(&t.id).await.end, SftpEvent::Done { id: t.id.clone() });
+        let n = faults.max_open_files.load(Ordering::SeqCst);
+        assert!(n <= down, "下载 {name} 同时打开 {n} 个");
+        assert!(name == "big" || n > 1, "小文件仍然几个一起传: {n}");
+        assert_same_tree(dir, &dl.join(name));
+    }
+}
+
+/// 服务器不再回复时，取消也要在有限的时间内结束。耗时约一分钟，用 cargo test --test sftp -- --ignored 运行。
+#[tokio::test]
+#[ignore]
+async fn cancel_does_not_hang_on_silent_server() {
+    let srv = TestServer::start().await;
+    faults(&srv.sftp_root).open_delay_ms.store(600_000, Ordering::SeqCst);
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+    let src = f.local("a.txt");
+    write(&src, b"x");
+    let t = single(f.sftp.upload(&p.id, &[src.display().to_string()], HOME).unwrap());
+    while !matches!(p.next().await, SftpEvent::Started { .. }) {}
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.sftp.cancel(&p.id, &t.id).unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(70), p.rx.recv()).await.expect("取消一直没有结束");
+    assert_eq!(ev, Some(SftpEvent::Cancelled { id: t.id.clone() }));
 }
 
 #[tokio::test]

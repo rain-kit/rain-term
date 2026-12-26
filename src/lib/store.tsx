@@ -71,7 +71,8 @@ interface SettingsCtx {
   dark: boolean;
   save: (patch: Partial<SettingsInput>) => Promise<void>;
   setAutoLaunch: (enable: boolean) => Promise<void>;
-  saveProxy: (input: ProxyInput) => Promise<void>;
+  /** 返回保存后的设置。 */
+  saveProxy: (input: ProxyInput) => Promise<Settings>;
 }
 
 const SettingsContext = createContext<SettingsCtx>(null!);
@@ -137,7 +138,9 @@ function SettingsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const saveProxy = useCallback(async (input: ProxyInput) => {
-    setSettings(await settingsApi.saveProxy(input));
+    const next = await settingsApi.saveProxy(input);
+    setSettings(next);
+    return next;
   }, []);
 
   const value = useMemo(

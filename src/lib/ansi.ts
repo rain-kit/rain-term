@@ -20,8 +20,8 @@ export interface AnsiSpan extends AnsiStyle {
   text: string;
 }
 
-/** 终端控制序列和其他控制字符；第 1、2 组是 CSI 序列的参数和结尾字符。 */
-const CONTROL = /\u001b\[([0-?]*)[ -/]*([@-~])|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-_]|[\u0000-\u0008\u000b-\u001f\u007f]/g;
+/** 终端控制序列（包括 ESC ( B 这类切换字符集的）和其他控制字符；第 1、2 组是 CSI 序列的参数和结尾字符。 */
+const CONTROL = /\u001b\[([0-?]*)[ -/]*([@-~])|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[ -/]+[0-~]|\u001b[0-~]|[\u0000-\u0008\u000b-\u001f\u007f]/g;
 
 const hex = (n: number) => n.toString(16).padStart(2, "0");
 

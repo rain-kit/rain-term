@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { accountApi } from "../lib/api";
 import { formatTime, KIND_LABEL, keyTypeLabel } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { useAccounts, useConns, useKeys, useToast } from "../lib/store";
 import type { AccountAuth, AccountScope, AccountView, ConnKind, ConnView, SshKey } from "../lib/types";
 import KeyImportDialog from "./KeyImportDialog";
@@ -145,7 +146,7 @@ export function AccountEditor({
             placeholder={t("accounts.namePlaceholder")}
             value={f.name}
             onChange={(e) => set("name", e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && submit()}
+            onKeyDown={(e) => isEnter(e) && submit()}
           />
         </Field>
         <Field label={t("editor.user")} error={errors.user}>
@@ -153,7 +154,7 @@ export function AccountEditor({
             value={f.user}
             invalid={!!errors.user}
             onChange={(e) => set("user", e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && submit()}
+            onKeyDown={(e) => isEnter(e) && submit()}
           />
         </Field>
         <p className="-mt-2 text-xs text-muted">{t("accounts.userHint")}</p>
@@ -192,7 +193,7 @@ export function AccountEditor({
               value={f.password}
               placeholder={saved ? "••••••••" : undefined}
               onChange={(e) => set("password", e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && submit()}
+              onKeyDown={(e) => isEnter(e) && submit()}
             />
           </Field>
         ) : (

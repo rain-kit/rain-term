@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ironrdp_cliprdr::pdu::{
@@ -276,6 +276,15 @@ impl Upload {
         self.files.clone()
     }
 
+    /// 远程接受了文件列表。只有文件夹时远程粘贴不会再来读取，这时就算完成；返回状态有没有变。
+    pub fn accepted(&mut self) -> bool {
+        if self.state() != State::Waiting || !self.entries.iter().all(|e| e.dir) {
+            return false;
+        }
+        self.started = true;
+        true
+    }
+
     pub fn cancel(&mut self) {
         self.cancelled = true;
         self.open = None;
@@ -403,31 +412,129 @@ pub struct Download {
     error: Option<Msg>,
 }
 
+/// Windows 保留的设备名，带扩展名、扩展名前有空格时也算。
+#[cfg(windows)]
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    let port = stem
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("COM") || p.eq_ignore_ascii_case("LPT"));
+    ironrdp_cliprdr::is_windows_device_name(stem)
+        || ["CONIN$", "CONOUT$", "CLOCK$"].iter().any(|n| stem.eq_ignore_ascii_case(n))
+        || port && matches!(&stem[3..], "¹" | "²" | "³")
+}
+
 /// 把远程给的一段路径变成本机可以安全使用的文件名。
+/// Windows 上冒号会变成盘符或备用数据流，结尾的点和空格会被系统去掉，都要先处理再判断设备名。
 fn local_component(c: &str) -> String {
-    if c.is_empty() || c == "." || c == ".." {
+    let bad = |c: char| c.is_control() || matches!(c, '/' | '\\') || cfg!(windows) && INVALID_CHARS.contains(&c);
+    let mut s: String = c.chars().map(|c| if bad(c) { '_' } else { c }).collect();
+    if cfg!(windows) {
+        s.truncate(s.trim_end_matches([' ', '.']).len());
+    }
+    if s.is_empty() || s == "." || s == ".." {
         return "_".into();
     }
     #[cfg(windows)]
-    if ironrdp_cliprdr::is_windows_device_name(c) {
-        return format!("_{c}");
+    if is_device_name(&s) {
+        s.insert(0, '_');
     }
-    c.replace(['/', '\0'], "_")
+    s
+}
+
+/// path 是不是 dir 里面的路径，不含 `..`、盘符等会跳出去的部分。
+fn is_inside(dir: &Path, path: &Path) -> bool {
+    path != dir
+        && path
+            .strip_prefix(dir)
+            .is_ok_and(|r| r.components().all(|c| matches!(c, Component::Normal(_))))
+}
+
+/// 给一次下载的每一项分配本机路径。不同的远程名字处理后可能变得相同，后来的加上序号，不互相覆盖。
+#[derive(Default)]
+struct LocalPaths {
+    /// 远程文件夹路径对应的本机文件夹，里面的内容跟着文件夹一起改名。
+    dirs: HashMap<String, PathBuf>,
+    /// 已经分配的路径，以及再次重名时从几开始编号。
+    used: HashMap<String, u32>,
+}
+
+impl LocalPaths {
+    fn key(path: &Path) -> String {
+        let s = path.to_string_lossy();
+        // Windows 和 macOS 的文件名默认不分大小写。
+        if cfg!(any(windows, target_os = "macos")) {
+            s.to_lowercase()
+        } else {
+            s.into_owned()
+        }
+    }
+
+    fn claim(&mut self, parent: &Path, remote: &str) -> PathBuf {
+        let name = local_component(remote);
+        let path = parent.join(&name);
+        let key = Self::key(&path);
+        let Some(mut n) = self.used.get(&key).copied() else {
+            self.used.insert(key, 2);
+            return path;
+        };
+        let (stem, ext) = match name.rfind('.') {
+            Some(i) if i > 0 => name.split_at(i),
+            _ => (name.as_str(), ""),
+        };
+        loop {
+            let path = parent.join(format!("{stem} ({n}){ext}"));
+            n += 1;
+            let k = Self::key(&path);
+            if !self.used.contains_key(&k) {
+                self.used.insert(k, 2);
+                self.used.insert(key, n);
+                return path;
+            }
+        }
+    }
+
+    fn assign(&mut self, root: &Path, f: &FileDescriptor) -> PathBuf {
+        let mut remote = String::new();
+        let mut parent = root.to_path_buf();
+        for c in f.relative_path.iter().flat_map(|r| r.split(['\\', '/'])) {
+            if !c.is_empty() {
+                parent = self.dir(&mut remote, &parent, c);
+            }
+        }
+        let path = if is_dir(f) {
+            self.dir(&mut remote, &parent, &f.name)
+        } else {
+            self.claim(&parent, &f.name)
+        };
+        if is_inside(root, &path) {
+            path
+        } else {
+            self.claim(root, "_")
+        }
+    }
+
+    /// remote 是上层的远程路径，返回时已接上 name。
+    fn dir(&mut self, remote: &mut String, parent: &Path, name: &str) -> PathBuf {
+        remote.push('\\');
+        remote.push_str(name);
+        if let Some(p) = self.dirs.get(remote) {
+            return p.clone();
+        }
+        let path = self.claim(parent, name);
+        self.dirs.insert(remote.clone(), path.clone());
+        path
+    }
 }
 
 impl Download {
     /// files 是远程复制的文件列表，lock 是对应的剪贴板锁，下载期间远程换了剪贴板也能继续。
     pub fn new(id: u32, dir: PathBuf, files: &[FileDescriptor], lock: Option<u32>) -> Self {
+        let mut paths = LocalPaths::default();
         let items: Vec<Item> = files
             .iter()
             .map(|f| {
-                let mut path = dir.clone();
-                for c in f.relative_path.iter().flat_map(|r| r.split(['\\', '/'])) {
-                    if !c.is_empty() {
-                        path.push(local_component(c));
-                    }
-                }
-                path.push(local_component(&f.name));
+                let path = paths.assign(&dir, f);
                 let dir = is_dir(f);
                 Item {
                     path,
@@ -836,5 +943,85 @@ mod tests {
         let d = Download::new(1, PathBuf::from("base"), &files, None);
         assert_eq!(d.items[0].path, Path::new("base").join("a").join("_").join("b").join("x"));
         assert_eq!(RemoteFiles::of(&files).items, 0, "没有顶层项");
+    }
+
+    #[test]
+    fn unsafe_names_are_cleaned() {
+        assert_eq!(local_component("报告 v2.txt"), "报告 v2.txt");
+        assert_eq!(local_component(".gitignore"), ".gitignore");
+        assert_eq!(local_component("a\\b/c\0d"), "a_b_c_d");
+        #[cfg(windows)]
+        for (remote, local) in [
+            ("C:x.dll", "C_x.dll"),
+            ("C:", "C_"),
+            ("a.txt:hidden", "a.txt_hidden"),
+            ("10:30 log.txt", "10_30 log.txt"),
+            ("name. .", "name"),
+            (".. ", "_"),
+            ("...", "_"),
+            ("NUL.", "_NUL"),
+            ("con .txt", "_con .txt"),
+            ("Com1.log", "_Com1.log"),
+            ("COM¹", "_COM¹"),
+            ("conin$", "_conin$"),
+            ("COMMON", "COMMON"),
+            ("日志", "日志"),
+        ] {
+            assert_eq!(local_component(remote), local, "{remote:?}");
+        }
+
+        let base = Path::new("base");
+        let evil = ["C:x.dll", "..", "C:\\x", "\\\\srv\\share", "a/../../x", "NUL"];
+        let files: Vec<_> = evil
+            .iter()
+            .flat_map(|n| [FileDescriptor::new(*n), FileDescriptor::new("f").with_relative_path(*n)])
+            .collect();
+        let d = Download::new(1, base.into(), &files, None);
+        assert!(d.items.iter().all(|i| is_inside(base, &i.path)), "{:?}", d.items);
+        assert!(!is_inside(base, base));
+        assert!(!is_inside(base, &base.join("..").join("x")));
+        assert!(!is_inside(base, Path::new("other")));
+    }
+
+    #[test]
+    fn same_local_names_do_not_overwrite() {
+        let folder = |n: &str| FileDescriptor::new(n).with_attributes(ClipboardFileAttributes::DIRECTORY);
+        let files = [
+            FileDescriptor::new("a\u{1}b.txt"),
+            FileDescriptor::new("a\u{2}b.txt"),
+            FileDescriptor::new("a_b (2).txt"),
+            folder("d\u{1}"),
+            FileDescriptor::new("x").with_relative_path("d\u{1}"),
+            folder("d\u{2}"),
+            FileDescriptor::new("x").with_relative_path("d\u{2}"),
+            FileDescriptor::new("y").with_relative_path("d\u{1}"),
+        ];
+        let d = Download::new(1, PathBuf::from("base"), &files, None);
+        let paths: Vec<_> = d
+            .items
+            .iter()
+            .map(|i| i.path.strip_prefix("base").unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(
+            paths,
+            ["a_b.txt", "a_b (2).txt", "a_b (2) (2).txt", "d_", "d_/x", "d_ (2)", "d_ (2)/x", "d_/y"]
+        );
+    }
+
+    #[test]
+    fn folder_only_upload_finishes_when_accepted() {
+        let dir = temp("folders");
+        fs::create_dir_all(dir.join("empty/sub")).unwrap();
+        let mut up = Upload::scan(&[dir.join("empty")]).unwrap();
+        assert_eq!(up.state(), State::Waiting);
+        assert!(up.accepted());
+        assert_eq!(up.state(), State::Done);
+        assert!(!up.accepted());
+
+        fs::write(dir.join("empty/sub/f.txt"), b"").unwrap();
+        let mut up = Upload::scan(&[dir.join("empty")]).unwrap();
+        assert!(!up.accepted());
+        assert_eq!(up.state(), State::Waiting, "有文件时等远程来读");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

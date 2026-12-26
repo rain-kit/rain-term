@@ -9,7 +9,8 @@ use russh_sftp::protocol::StatusCode;
 use super::{SshClient, SshError};
 use crate::i18n::Msg;
 
-/// 单个请求等待回复的最长时间。同时在途的写入约 1MB、读取约 2MB，慢速链路上排在后面的请求也要等前面的传完。
+/// 单个请求等待回复的最长时间。一个文件同时在途的写入约 1MB、读取约 2MB，慢速链路上排在后面的请求也要等前面的传完；
+/// 同时传几个文件时，合计的在途数据由 service/sftp.rs 的 FLIGHT_LIMIT 限制。
 const REQUEST_TIMEOUT_SECS: u64 = 60;
 /// 检查 sudo 权限的最长时间。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);

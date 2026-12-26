@@ -16,7 +16,7 @@ use super::hostkey::HostKeyService;
 use super::pool::{Client, ClientPool};
 use crate::core::rdp::input::InputEvent;
 use crate::core::rdp::transfer::{RemoteFiles, TransferStatus, Upload};
-use crate::core::rdp::{self, BoxStream, Command, Event, Frames, RdpTarget, Reply, drive};
+use crate::core::rdp::{self, BoxStream, Command, Event, Frames, RdpError, RdpTarget, Reply, drive};
 use crate::error::{self, ApiError, ApiResult};
 use crate::i18n::Msg;
 use crate::model::{ConnParams, Connection, RdpParams, RdpResolution};
@@ -85,6 +85,20 @@ pub struct RdpService {
     pool: Arc<ClientPool>,
     host_keys: Arc<HostKeyService>,
     sessions: Mutex<HashMap<String, Session>>,
+    /// 正在连接、还没有放进 sessions 的会话，关闭全部会话时一起取消。
+    connecting: Mutex<HashMap<String, CancellationToken>>,
+}
+
+/// 连接结束时（无论成败）从 connecting 里移除。
+struct Connecting<'a> {
+    svc: &'a RdpService,
+    id: &'a str,
+}
+
+impl Drop for Connecting<'_> {
+    fn drop(&mut self) {
+        self.svc.connecting.lock().unwrap().remove(self.id);
+    }
 }
 
 /// 远程桌面的参数，其他类型的连接返回错误。
@@ -106,6 +120,7 @@ impl RdpService {
             pool,
             host_keys,
             sessions: Mutex::default(),
+            connecting: Mutex::default(),
         })
     }
 
@@ -128,6 +143,9 @@ impl RdpService {
         let target = RdpTarget::from_params(p, w, h, scale);
         let opts = self.host_keys.rdp_options(&conn.id, &conn.name);
         let cancel = CancellationToken::new();
+        let id = new_id();
+        self.connecting.lock().unwrap().insert(id.clone(), cancel.clone());
+        let connecting = Connecting { svc: self, id: &id };
 
         let (stream, jump) = self.stream(&conn, p, &cancel).await?;
         let begin = Instant::now();
@@ -142,19 +160,30 @@ impl RdpService {
             }
         };
 
-        let id = new_id();
         let (tx, rx) = mpsc::unbounded_channel();
         let frames = Arc::new(Frames::default());
         let done = cancel.child_token();
-        self.sessions.lock().unwrap().insert(
-            id.clone(),
-            Session {
-                commands: tx,
-                frames: frames.clone(),
-                cancel: cancel.clone(),
-                done: done.clone(),
-            },
-        );
+        {
+            // 刚连上就被 close_all 取消时不再放进去；它先取消再清空 sessions，在锁里检查不会漏掉。
+            let mut sessions = self.sessions.lock().unwrap();
+            if cancel.is_cancelled() {
+                drop(sessions);
+                if let Some(j) = &jump {
+                    self.pool.release(j);
+                }
+                return Err(RdpError::Cancelled.into());
+            }
+            sessions.insert(
+                id.clone(),
+                Session {
+                    commands: tx,
+                    frames: frames.clone(),
+                    cancel: cancel.clone(),
+                    done: done.clone(),
+                },
+            );
+        }
+        drop(connecting);
         info!(conn = %conn.name, session = %id, elapsed_ms = connected.elapsed.as_millis() as u64, "远程桌面已连接");
         if target.share_dir.is_some() {
             let share = connected.share.clone();
@@ -234,6 +263,10 @@ impl RdpService {
         let mut retry = true;
         loop {
             let (client, reused) = self.pool.acquire(&jump, jp).await?;
+            if cancel.is_cancelled() {
+                self.pool.release(&client);
+                return Err(RdpError::Cancelled.into());
+            }
             match client
                 .ssh
                 .open_tunnel(&jump.name, &p.host, port, rdp::DEFAULT_TIMEOUT, cancel)
@@ -369,8 +402,11 @@ impl RdpService {
         }
     }
 
-    /// 关闭全部会话：程序退出、前端页面重新加载时调用，之后应再关闭连接池。
+    /// 关闭全部会话，包括还在连接的：程序退出、前端页面重新加载时调用，之后应再关闭连接池。
     pub fn close_all(&self) {
+        for c in self.connecting.lock().unwrap().values() {
+            c.cancel();
+        }
         let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
         for s in sessions.values() {
             s.cancel.cancel();
@@ -378,5 +414,61 @@ impl RdpService {
         if !sessions.is_empty() {
             info!(count = sessions.len(), "已关闭全部远程桌面");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::rdp::cert::CertStore;
+    use crate::core::ssh::known_hosts::HostKeyStore;
+    use crate::events::{EventSink, NoopSink};
+    use crate::model::SaveConnReq;
+    use crate::secrets::{MemoryBackend, Secrets};
+    use crate::store::ConnStore;
+
+    #[tokio::test]
+    async fn close_all_cancels_connecting() {
+        let dir = std::env::temp_dir().join(format!("rd-rdp-{}", new_id()));
+        let events: Arc<dyn EventSink> = Arc::new(NoopSink);
+        let host_keys = HostKeyService::new(
+            HostKeyStore::new(dir.join("known_hosts"), vec![]),
+            CertStore::new(dir.join("rdp_known_hosts")),
+            events.clone(),
+        );
+        let conns = Arc::new(ConnService::new(
+            ConnStore::new(dir.join("connections.json")),
+            Secrets::new(Box::new(MemoryBackend::default())),
+            host_keys.clone(),
+            events,
+        ));
+        // 接受连接但一直不回复，open 停在协议协商。
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut conn = crate::model::tests::rdp("win", "");
+        conn.id.clear();
+        if let ConnParams::Rdp(p) = &mut conn.params {
+            p.host = "127.0.0.1".into();
+            p.port = server.local_addr().unwrap().port().into();
+        }
+        let req = SaveConnReq {
+            conn,
+            ..Default::default()
+        };
+        let conn_id = conns.save(req).unwrap().conn.id;
+        let svc = RdpService::new(conns.clone(), ClientPool::new(conns), host_keys);
+
+        let open = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.open(&conn_id, 800, 600, 100, Box::new(|_| {})).await }
+        });
+        let _peer = server.accept().await.unwrap();
+        assert_eq!(svc.connecting.lock().unwrap().len(), 1);
+        svc.close_all();
+        let r = tokio::time::timeout(Duration::from_secs(5), open).await;
+        let err = r.expect("取消后马上返回").unwrap().unwrap_err();
+        assert_eq!(err.msg.i18n, "err.ssh.cancelled");
+        assert!(svc.connecting.lock().unwrap().is_empty());
+        assert!(svc.sessions.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

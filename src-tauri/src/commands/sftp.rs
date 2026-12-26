@@ -7,8 +7,8 @@ use crate::core::ssh::archive::{Format, Tools};
 use crate::error::ApiResult;
 use crate::i18n::pick;
 use crate::service::sftp::{
-    AutoSizeEnd, DirSize, Listing, OpenOptions, Opened, Preview, Saved, SftpEvent, SftpSink,
-    SizedDir, Transfer,
+    AutoSizeEnd, DirSize, Listing, OpenOptions, Opened, Preview, SaveRetry, Saved, SftpEvent,
+    SftpSink, SizedDir, Transfer,
 };
 use crate::service::sftp_log::{FileLogEvent, FileLogSink};
 
@@ -57,6 +57,7 @@ pub async fn sftp_preview(s: S<'_>, id: String, path: String) -> ApiResult<Previ
 }
 
 /// 把编辑后的文本写回文件；size、mtime 是打开时预览给出的值，文件之后被改过时拒绝。
+/// 上次保存中断后再保存时带上 retry。
 #[tauri::command]
 pub async fn sftp_save(
     s: S<'_>,
@@ -65,8 +66,11 @@ pub async fn sftp_save(
     text: String,
     size: u64,
     mtime: Option<u32>,
+    retry: Option<SaveRetry>,
 ) -> ApiResult<Saved> {
-    s.sftp.save(&id, &path, &text, size, mtime).await
+    s.sftp
+        .save(&id, &path, &text, size, mtime, retry.as_ref())
+        .await
 }
 
 /// 计算目录大小；被取消时返回 null。

@@ -18,6 +18,8 @@ use crate::i18n::Msg;
 use crate::model::{AuthType, ConnParams, Connection, RdpParams, SshParams};
 
 const DEFAULT_GROUP: &str = "default";
+/// 书签有跳板机但还没处理到时先填这个，免得被当成直接连接的跳板复用。
+const PENDING_JUMP: &str = "electerm-pending";
 
 pub(crate) fn load(path: &Path, import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg> {
     let text = sessions::read_text(path).ok_or_else(sessions::invalid_file)?;
@@ -44,7 +46,8 @@ fn parse(text: &str, import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg>
                 .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
                 .filter(Value::is_object)
                 .collect();
-            (lines, Vec::new(), false)
+            let known = lines.iter().any(|b| b.get("host").is_some());
+            (latest_records(lines), Vec::new(), known)
         }
     };
     if !known && !bookmarks.iter().any(|b| b.get("host").is_some()) {
@@ -69,8 +72,10 @@ fn parse(text: &str, import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg>
             "" | "ssh" => {
                 let mut p = ssh(b, &title(b), import_key);
                 p.init_dir = str_of(b, "startDirectoryRemote").to_string();
-                let hops = b.get("connectionHoppings").and_then(Value::as_array).cloned().unwrap_or_default();
+                let mut hops = b.get("connectionHoppings").and_then(Value::as_array).cloned().unwrap_or_default();
+                hops.retain(|h| !str_of(h, "host").is_empty());
                 if !hops.is_empty() {
+                    p.jump_id = PENDING_JUMP.into();
                     hoppings.push((conns.len(), hops));
                 }
                 ConnParams::Ssh(p)
@@ -96,10 +101,12 @@ fn parse(text: &str, import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg>
             ..Connection::default()
         });
     }
+    // 跳数少的先处理，跳数多的才能复用它们。
+    hoppings.sort_by_key(|(_, hops)| hops.len());
     let mut extra = Hops::default();
     for (idx, hops) in hoppings {
         let mut previous = String::new();
-        for h in hops.iter().filter(|h| !str_of(h, "host").is_empty()) {
+        for h in &hops {
             let mut p = ssh(h, &format!("{}@{}", str_of(h, "username"), str_of(h, "host")), import_key);
             p.jump_id = previous.clone();
             let id = extra.id_for(&conns, p);
@@ -109,6 +116,25 @@ fn parse(text: &str, import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg>
     }
     conns.extend(extra.into_inner());
     Ok(sessions::finish(conns, "electerm"))
+}
+
+/// nedb 文件只追加不修改：同一个 `_id` 以最后一条为准，最后一条带 `$$deleted` 的已经删除。
+fn latest_records(lines: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(lines.len());
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for v in lines {
+        let id = str_of(&v, "_id").to_string();
+        if id.is_empty() {
+            out.push(v);
+        } else if let Some(&i) = index.get(&id) {
+            out[i] = v;
+        } else {
+            index.insert(id, out.len());
+            out.push(v);
+        }
+    }
+    out.retain(|v| v.get("$$deleted").and_then(Value::as_bool) != Some(true));
+    out
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -281,6 +307,56 @@ mod tests {
         assert_eq!(win.group, "", "默认分组当作不分组");
         assert_eq!((rdp_of(win).user.as_str(), rdp_of(win).password.as_str()), (r"CORP\admin", "rp"));
         assert_eq!(conns.len(), 5);
+    }
+
+    #[test]
+    fn nedb_keeps_only_latest_records() {
+        let none = &mut |_: &str, _: &str, _: &str| None;
+        let nedb = r#"{"_id":"a","title":"a","host":"10.0.0.1","username":"u","password":"old"}
+{"_id":"b","title":"b","host":"10.0.0.2","username":"u"}
+{"_id":"c","title":"c","host":"10.0.0.3","username":"u"}
+{"_id":"a","title":"a2","host":"10.0.0.9","username":"u","password":"new"}
+{"$$deleted":true,"_id":"b"}
+{"title":"no id","host":"10.0.0.4","username":"u"}
+"#;
+        let conns = parse(nedb, none).unwrap();
+        let got: Vec<_> = conns.iter().map(|c| (c.name.as_str(), ssh_of(c).host.as_str())).collect();
+        assert_eq!(got, [("a2", "10.0.0.9"), ("c", "10.0.0.3"), ("no id", "10.0.0.4")]);
+        assert_eq!(ssh_of(&conns[0]).password, "new");
+
+        let all_deleted = "{\"_id\":\"a\",\"host\":\"h\"}\n{\"_id\":\"a\",\"$$deleted\":true}\n";
+        assert!(parse(all_deleted, none).unwrap().is_empty(), "全部删除时是空的，不是格式不对");
+    }
+
+    #[test]
+    fn saved_bookmark_is_a_hop_only_when_its_route_matches() {
+        let hop = |h: &str| serde_json::json!({ "host": h, "username": "u" });
+        let mark = |t: &str, host: &str, hops: &[&str]| {
+            serde_json::json!({ "title": t, "host": host, "username": "u",
+                "connectionHoppings": hops.iter().map(|h| hop(h)).collect::<Vec<_>>() })
+        };
+        // t1 经 a、b；b 另存为直接连接，inner 经 a 连接，t3 直接连 inner 的地址当跳板。
+        let list = serde_json::json!([
+            mark("t1", "10.0.0.1", &["10.9.0.1", "10.9.0.2"]),
+            mark("t2", "10.0.0.2", &["10.9.0.1", "10.9.0.3"]),
+            mark("t3", "10.0.0.3", &["10.9.0.3"]),
+            mark("a", "10.9.0.1", &[]),
+            mark("b", "10.9.0.2", &[]),
+            mark("inner", "10.9.0.3", &["10.9.0.1"]),
+        ]);
+        let conns = parse(&list.to_string(), &mut |_: &str, _: &str, _: &str| None).unwrap();
+        let by = |n: &str| conns.iter().find(|c| c.name == n).unwrap();
+        let jump = |c: &Connection| c.jump_ref().map(|id| conns.iter().find(|c| c.id == id).unwrap());
+
+        let hop = jump(by("t1")).unwrap();
+        assert_eq!((hop.name.as_str(), ssh_of(hop).host.as_str()), ("u@10.9.0.2", "10.9.0.2"));
+        assert_eq!(jump(hop).unwrap().id, by("a").id, "跳板 b 要经过 a");
+        assert!(by("b").jump_ref().is_none(), "已保存的直接连接不变");
+        assert_eq!(jump(by("t2")).unwrap().id, by("inner").id, "跳板对得上时直接用");
+        let direct = jump(by("t3")).unwrap();
+        assert_ne!(direct.id, by("inner").id);
+        assert!(direct.jump_ref().is_none(), "第一跳是直接连接");
+        assert_eq!(jump(by("inner")).unwrap().id, by("a").id);
     }
 
     #[test]

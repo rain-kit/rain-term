@@ -23,10 +23,8 @@ use tracing::{info, warn};
 pub fn run() {
     let data_dir = config::default_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
-    let (cfg, cfg_err) = match config::load(&data_dir) {
-        Ok(c) => (c, None),
-        Err(e) => (config::AppConfig::default(), Some(e)),
-    };
+    let (config_file, cfg_err) = config::ConfigFile::open(&data_dir);
+    let cfg = config_file.effective();
     i18n::set(&cfg.ui.language);
     logging::init(&data_dir.join("logs"), &cfg.system.log_level);
     if let Some(e) = cfg_err {
@@ -181,7 +179,7 @@ pub fn run() {
             commands::update::open_release_page,
         ])
         .on_window_event(window::on_window_event)
-        .setup(move |app| app::setup(app, data_dir, cfg));
+        .setup(move |app| app::setup(app, data_dir, cfg, config_file));
 
     menu::attach(builder)
         .build(tauri::generate_context!())

@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { errorMessage, monitorApi } from "../lib/api";
 import { formatBytes, formatPercent, formatRate, formatUptime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import type { ProcInfo, ProcSort, ServerStats } from "../lib/types";
 import { usePageVisible } from "../lib/visible";
 import { cx } from "./ui";
@@ -51,7 +52,7 @@ function CountInput({ value, onChange }: { value: number; onChange: (n: number) 
         if (n !== null) onChange(n);
       }}
       onBlur={() => setDraft(String(value))}
-      onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+      onKeyDown={(e) => isEnter(e) && e.currentTarget.blur()}
       className="h-5 w-12 shrink-0 rounded border border-line bg-surface px-1 text-center text-xs font-normal tabular-nums outline-none focus:border-accent"
     />
   );

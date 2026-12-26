@@ -24,8 +24,6 @@ use crate::model::{Account, AuthType, ConnKind, ConnParams, Connection, SshKey, 
 use crate::secrets::random;
 
 const EXPORT_APP: &str = "rain-term";
-/// 改名前导出的文件，导入时仍然接受。
-const LEGACY_EXPORT_APP: &str = "rain-dial";
 const EXPORT_VERSION: u32 = 2;
 const KDF: &str = "pbkdf2-sha256";
 /// debug 构建下 PBKDF2 很慢，测试用很小的次数。
@@ -409,10 +407,10 @@ fn check_import_tunnels(
 }
 
 fn is_our_app(app: &str) -> bool {
-    app == EXPORT_APP || app == LEGACY_EXPORT_APP
+    app == EXPORT_APP
 }
 
-/// 只接受本应用当前的导出格式。改名前的 rain-dial 文件同样可以导入。
+/// 只接受本应用当前的导出格式。
 fn parse(text: &str) -> ApiResult<ExportFile> {
     let text = text.trim_start_matches('\u{feff}');
     let value: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid_file())?;
@@ -583,6 +581,36 @@ mod tests {
     }
 
     #[test]
+    fn lookalike_accounts_keep_their_passwords() {
+        let src = fixture();
+        for (name, password) in [("s1", "pw1"), ("s2", "pw2")] {
+            let a = save_account(
+                &src,
+                Account {
+                    user: "root".into(),
+                    password: password.into(),
+                    ..Default::default()
+                },
+            );
+            let mut c = ssh(name, "");
+            ssh_of_mut(&mut c).account_id = a.id;
+            create(&src.svc, c);
+        }
+        let (text, _) = src.svc.export(&[], &AppConfig::default(), "p", Vec::new()).unwrap();
+
+        let dst = fixture();
+        assert_eq!(dst.svc.import(&text, "p").unwrap().counts.accounts, 2);
+        assert_eq!(dst.svc.import(&text, "p").unwrap().counts.accounts, 0, "再次导入不重复添加");
+        let list = dst.svc.list().unwrap();
+        assert_eq!(list.len(), 4);
+        for v in list {
+            let got = dst.svc.resolve(&v.conn.id).unwrap();
+            let want = if v.conn.name == "s1" { "pw1" } else { "pw2" };
+            assert_eq!(ssh_of(&got).password, want, "{}", v.conn.name);
+        }
+    }
+
+    #[test]
     fn export_selected_takes_what_it_uses() {
         let f = fixture();
         let (a, b, _, _) = sample(&f);
@@ -647,34 +675,18 @@ mod tests {
     #[test]
     fn import_rejects_other_formats() {
         let f = fixture();
-        let old = r#"{"app":"rain-dial","version":1,"connections":[{"kind":"ssh","host":"h","user":"u"}]}"#;
+        let other_app = r#"{"app":"other-app","version":2,"connections":[{"kind":"ssh","host":"h","user":"u"}]}"#;
         let wrong_version = r#"{"app":"rain-term","version":1,"connections":[{"kind":"ssh","host":"h","user":"u"}]}"#;
         let array = r#"[{"kind":"ssh","host":"h","user":"u"}]"#;
         let finalshell = r#"{"id":"h1","name":"db","host":"10.0.0.1","user_name":"root","authentication_type":1,"conection_type":100}"#;
         let moba = "[Bookmarks]\nSubRep=\nbastion=#109#0%10.0.0.1%22%ops%\n";
-        for text in [old, wrong_version, array, finalshell, moba, "{}"] {
+        for text in [other_app, wrong_version, array, finalshell, moba, "{}"] {
             let path = write_file(&f, "other.json", text);
             let err = ConnService::read_import_file(&path).unwrap_err();
             assert_eq!(err.msg.i18n, "err.import.invalidFile", "{text}");
             assert_eq!(f.svc.import(text, "p").unwrap_err().msg.i18n, "err.import.invalidFile");
         }
         assert!(f.svc.list().unwrap().is_empty());
-    }
-
-    #[test]
-    fn import_accepts_legacy_app_name() {
-        let src = fixture();
-        create(&src.svc, ssh("a", ""));
-        let (text, _) = src.svc.export(&[], &AppConfig::default(), "p", Vec::new()).unwrap();
-        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["app"], "rain-term");
-        value["app"] = "rain-dial".into();
-
-        let dst = fixture();
-        let r = dst.svc.import(&value.to_string(), "p").unwrap();
-        assert_eq!(r.counts.connections, 1);
-        let id = dst.svc.list().unwrap().remove(0).conn.id;
-        assert_eq!(ssh_of(&dst.svc.resolve(&id).unwrap()).password, "pw");
     }
 
     #[test]

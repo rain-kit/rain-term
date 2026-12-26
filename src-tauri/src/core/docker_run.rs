@@ -3,12 +3,12 @@
 //! 不依赖 Tauri，方便单独测试。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::docker_transfer::{Direction, Layers, Update};
+use super::docker_transfer::{Direction, Layers, Update, stop_fn};
 use crate::i18n::Msg;
 
 /// 容器原来的运行状态；暂停的按运行中处理，换完是运行状态。
@@ -164,11 +164,11 @@ fn trim_path(p: &str) -> &str {
     if p.len() > 1 { p.trim_end_matches('/') } else { p }
 }
 
-/// 端口映射：80/tcp + 0.0.0.0:8080 写成 8080:80。
+/// 端口映射：80/tcp + 127.0.0.1:8080 写成 127.0.0.1:8080:80，没有地址时写成 8080:80。
 fn port_spec(port: &str, host_ip: &str, host_port: &str) -> String {
     let container = port.strip_suffix("/tcp").unwrap_or(port);
     let ip = match host_ip {
-        "" | "0.0.0.0" => String::new(),
+        "" => String::new(),
         ip if ip.contains(':') => format!("[{ip}]"),
         ip => ip.to_string(),
     };
@@ -183,6 +183,22 @@ fn port_spec(port: &str, host_ip: &str, host_port: &str) -> String {
 fn port_key(p: &str) -> (u32, String) {
     let (n, proto) = p.split_once('/').unwrap_or((p, "tcp"));
     (n.split('-').next().unwrap_or(n).parse().unwrap_or(0), proto.to_string())
+}
+
+/// 接入点上由用户指定的 MAC 地址。新版 Docker 只在接入点上记录 MAC，自动生成的也写在这里，所以只认能确定的：
+/// 没有启动时自动生成的还不存在；自动生成的都是本地管理地址，旧版生成的是 02:42 加 IPv4 地址。
+fn custom_mac(ep: &Value, running: bool) -> Option<&str> {
+    let mac = text(ep, &["MacAddress"]);
+    let bytes: Vec<u8> = mac.split(':').map(|b| u8::from_str_radix(b, 16)).collect::<Result<_, _>>().ok()?;
+    if bytes.len() != 6 {
+        return None;
+    }
+    let ip = text(ep, &["IPAddress"]);
+    let not_from_ip = || ip.parse::<Ipv4Addr>().is_ok_and(|ip| bytes[2..] != ip.octets());
+    let custom = (!running && ip.is_empty())
+        || bytes[0] & 2 == 0
+        || (bytes.starts_with(&[0x02, 0x42]) && not_from_ip());
+    custom.then_some(mac)
 }
 
 /// 从 docker inspect 的容器配置和旧镜像的配置还原创建参数。image 为 None 表示读取镜像配置失败。
@@ -243,11 +259,24 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
             _ => Some("bridge".to_string()),
         },
         m => {
-            o.pair("--network", m);
-            Some(m.to_string())
+            // 创建时写的网络已经不在现在的网络里：写的是网络 ID 时换成名称，断开后改接了别的网络时用现在的。
+            let net = if nets.contains_key(m) {
+                None
+            } else {
+                nets.iter()
+                    .find(|(_, ep)| text(ep, &["NetworkID"]).starts_with(m))
+                    .or_else(|| nets.iter().next())
+                    .map(|(k, _)| k.clone())
+            };
+            let net = net.unwrap_or_else(|| m.to_string());
+            o.pair("--network", net.clone());
+            Some(net)
         }
     };
+    let mut mac = text(cfg, &["MacAddress"]).to_string();
     if let Some(primary) = &primary {
+        let running = flag(c, &["State", "Running"]);
+        let config_mac = !mac.is_empty();
         let aliases = |ep: &Value| -> Vec<String> {
             let mut seen = HashSet::new();
             list(ep, &["Aliases"])
@@ -264,6 +293,37 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
                     "网络 {network} 的本地链路地址（--link-local-ip）",
                     network = net
                 ));
+            }
+            let driver_opts = dict(ep, &["DriverOpts"]);
+            if !driver_opts.is_empty() {
+                let options: Vec<String> = driver_opts.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                lost.push(msg!(
+                    "docker.recreate.lost.driverOpts",
+                    "网络 {network} 的驱动选项（driver-opt）：{options}",
+                    network = net,
+                    options = options.join(", ")
+                ));
+            }
+            let gw = int(ep, &["GwPriority"]);
+            if gw != 0 {
+                lost.push(msg!(
+                    "docker.recreate.lost.gwPriority",
+                    "网络 {network} 的默认网关优先级（gw-priority）：{priority}",
+                    network = net,
+                    priority = gw
+                ));
+            }
+            if let Some(m) = custom_mac(ep, running).filter(|_| !config_mac) {
+                if net == primary {
+                    mac = m.to_string();
+                } else {
+                    lost.push(msg!(
+                        "docker.recreate.lost.mac",
+                        "网络 {network} 的 MAC 地址 {mac}",
+                        network = net,
+                        mac = m
+                    ));
+                }
             }
             if net == primary {
                 if net == "bridge" {
@@ -305,11 +365,16 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
     let mut ports: Vec<&String> = bindings.keys().collect();
     ports.sort_by_key(|p| port_key(p));
     for p in &ports {
-        for b in bindings[p.as_str()].as_array().into_iter().flatten() {
-            o.pair(
-                "-p",
-                port_spec(p, text(b, &["HostIp"]), text(b, &["HostPort"])),
-            );
+        let list: Vec<(&str, &str)> = bindings[p.as_str()]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|b| (text(b, &["HostIp"]), text(b, &["HostPort"])))
+            .collect();
+        for &(ip, port) in &list {
+            // 只写 0.0.0.0 时不监听 IPv6，要保留；另有一条同端口的 :: 时合起来就是全部地址，不用写。
+            let ip = if ip == "0.0.0.0" && list.contains(&("::", port)) { "" } else { ip };
+            o.pair("-p", port_spec(p, ip, port));
         }
     }
     if flag(host, &["PublishAllPorts"]) {
@@ -364,6 +429,15 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
         if kind == "bind" && !propagation.is_empty() && propagation != "rprivate" {
             extra.push(propagation);
         }
+        // --mount 写的子目录和 volume-nocopy 只在创建参数里有。
+        let volume = host_mounts
+            .iter()
+            .find(|h| kind == "volume" && trim_path(text(h, &["Target"])) == dst)
+            .map_or(&NULL, |h| at(h, &["VolumeOptions"]));
+        let subpath = text(volume, &["Subpath"]);
+        if flag(volume, &["NoCopy"]) && !extra.contains(&"nocopy") {
+            extra.push("nocopy");
+        }
         let src = match kind {
             "bind" => text(m, &["Source"]),
             "volume" => text(m, &["Name"]),
@@ -392,7 +466,7 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
                 continue;
             }
         };
-        if src.contains([':', ',']) || dst.contains([':', ',']) {
+        if src.contains([':', ',']) || dst.contains([':', ',']) || !subpath.is_empty() {
             let mut f = vec![
                 format!("type={kind}"),
                 csv(format!("source={src}")),
@@ -403,6 +477,12 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
             }
             if kind == "bind" && !propagation.is_empty() && propagation != "rprivate" {
                 f.push(format!("bind-propagation={propagation}"));
+            }
+            if !subpath.is_empty() {
+                f.push(csv(format!("volume-subpath={subpath}")));
+            }
+            if extra.contains(&"nocopy") {
+                f.push("volume-nocopy".into());
             }
             o.pair("--mount", f.join(","));
         } else if extra.is_empty() {
@@ -470,6 +550,10 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
             _ => o.pair("--entrypoint", ""),
         }
         command.extend(cmd);
+    } else if cmd.is_empty() && !list(img, &["Cmd"]).is_empty() && entry.first().is_some_and(|e| !e.is_empty()) {
+        // 原来写了 --entrypoint 又没有写命令，值刚好和镜像相同：要再写一次，否则会带上镜像的 CMD。
+        o.pair("--entrypoint", entry[0].clone());
+        command.extend(entry[1..].iter().cloned());
     } else if cmd != list(img, &["Cmd"]) {
         command = cmd;
     }
@@ -487,7 +571,6 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
         o.pair("--stop-timeout", t.to_string());
     }
     healthcheck(&mut o, at(cfg, &["Healthcheck"]), at(img, &["Healthcheck"]));
-    let mac = text(cfg, &["MacAddress"]);
     if !mac.is_empty() {
         o.pair("--mac-address", mac);
     }
@@ -506,6 +589,11 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
         for v in list(host, &[key]) {
             o.pair(f, v);
         }
+    }
+    // docker 命令把 systempaths=unconfined 变成两个空的路径列表；没有写时是默认列表或 null。
+    let unmasked = |key: &str| at(host, &[key]).as_array().is_some_and(|a| a.is_empty());
+    if unmasked("MaskedPaths") && unmasked("ReadonlyPaths") && !flag(host, &["Privileged"]) {
+        o.pair("--security-opt", "systempaths=unconfined");
     }
     if flag(host, &["Privileged"]) {
         o.flag("--privileged");
@@ -528,6 +616,9 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
             spec = format!("{spec}:{perm}");
         }
         o.pair("--device", spec);
+    }
+    for r in list(host, &["DeviceCgroupRules"]) {
+        o.pair("--device-cgroup-rule", r);
     }
     for r in at(host, &["DeviceRequests"]).as_array().into_iter().flatten() {
         let gpu = at(r, &["Capabilities"])
@@ -601,12 +692,25 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
         ("CpuShares", "--cpu-shares"),
         ("CpuPeriod", "--cpu-period"),
         ("CpuQuota", "--cpu-quota"),
+        ("CpuRealtimePeriod", "--cpu-rt-period"),
+        ("CpuRealtimeRuntime", "--cpu-rt-runtime"),
         ("BlkioWeight", "--blkio-weight"),
         ("PidsLimit", "--pids-limit"),
     ] {
         let v = int(host, &[key]);
         if v > 0 {
             o.pair(f, v.to_string());
+        }
+    }
+    for (key, field, f) in [
+        ("BlkioWeightDevice", "Weight", "--blkio-weight-device"),
+        ("BlkioDeviceReadBps", "Rate", "--device-read-bps"),
+        ("BlkioDeviceWriteBps", "Rate", "--device-write-bps"),
+        ("BlkioDeviceReadIOps", "Rate", "--device-read-iops"),
+        ("BlkioDeviceWriteIOps", "Rate", "--device-write-iops"),
+    ] {
+        for d in at(host, &[key]).as_array().into_iter().flatten() {
+            o.pair(f, format!("{}:{}", text(d, &["Path"]), int(d, &[field])));
         }
     }
     let oom = int(host, &["OomScoreAdj"]);
@@ -640,7 +744,7 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
     ] {
         let v = text(host, &[key]);
         let default = match key {
-            "IpcMode" => matches!(v, "private" | "shareable"),
+            "IpcMode" => v == "private",
             "CgroupnsMode" => cgroupns_default.is_none_or(|d| d == v),
             "Runtime" => v == "runc",
             _ => false,
@@ -654,6 +758,10 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
     }
     if flag(host, &["ReadonlyRootfs"]) {
         o.flag("--read-only");
+    }
+
+    for (k, v) in dict(host, &["Annotations"]) {
+        o.pair("--annotation", format!("{k}={v}"));
     }
 
     // 日志
@@ -946,6 +1054,27 @@ pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// docker inspect 里自定义的 seccomp 配置是 JSON 内容，docker 命令却只接受文件路径，执行时改成从标准输入读。
+/// 返回换成 /dev/stdin 后的参数和 JSON 内容。
+fn split_seccomp(options: &[Vec<String>]) -> (Vec<Vec<String>>, Option<String>) {
+    let mut options = options.to_vec();
+    let mut json = None;
+    for row in &mut options {
+        for i in 0..row.len() {
+            let prefix = if i > 0 && row[i - 1] == "--security-opt" {
+                "seccomp="
+            } else {
+                "--security-opt=seccomp="
+            };
+            if let Some(v) = row[i].strip_prefix(prefix).filter(|v| v.trim_start().starts_with('{')) {
+                json = Some(v.to_string());
+                row[i] = format!("{prefix}/dev/stdin");
+            }
+        }
+    }
+    (options, json)
+}
+
 /// 生成执行脚本需要的信息；容器名和 ID 由后端按原容器填写，不取前端传来的值。
 pub struct Script<'a> {
     /// 每次随机生成的前缀，后端按它识别步骤，不会和 docker 的输出混淆。
@@ -962,6 +1091,7 @@ pub struct Script<'a> {
 /// 拉取完成后输出 ready，等后端回复 go 才往下走，过了这一步就不能取消了。
 /// 之后 docker 的输出都由 shell 接住，连接断开、输出写不出去时继续执行到成功或回滚。
 /// 更换 compose 服务的镜像也用这一段，img 可以是空格分隔的多个镜像（镜像名里没有空格和通配符），逐个拉取。
+/// 前面要先用 [`stop_fn`] 定义 stop。
 pub const PRELUDE: &str = r#"trap '' HUP PIPE
 LC_ALL=C; export LC_ALL
 say() { printf '%s\n' "$*"; }
@@ -971,7 +1101,7 @@ exec 3<&0
 say "$M step pull"
 for i in $img; do
   $D pull -- "$i" & p=$!
-  ( while read -r x; do :; done; kill "$p" 2>/dev/null ) <&3 & w=$!
+  ( while read -r x; do :; done; stop "$p" ) <&3 & w=$!
   wait "$p"; rc=$?
   kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
   [ "$rc" -eq 0 ] || { say "$M fail pull"; exit 1; }
@@ -1005,9 +1135,20 @@ impl Script<'_> {
             quote(self.backup),
             quote(&i.image),
         );
+        s.push_str(stop_fn(self.sudo));
+        s.push('\n');
         s.push_str(PRELUDE);
 
+        let (options, seccomp) = split_seccomp(&i.options);
         s.push_str("say \"$M step stop\"\n");
+        // 先用这份配置试着创建一个容器，读不了或格式不对时旧容器还没有停。
+        if let Some(json) = &seccomp {
+            s.push_str(&format!(
+                "sec={}\no=$(printf '%s' \"$sec\" | $D create --network none --security-opt seccomp=/dev/stdin -- \"$img\" true 2>&1) || {{ errs \"$o\"; say \"$M fail stop\"; exit 1; }}\n\
+                 $D rm -f -v -- \"$(printf '%s\\n' \"$o\" | tail -n 1)\" >/dev/null 2>&1\n",
+                quote(json)
+            ));
+        }
         if self.state == RunState::Paused {
             s.push_str("$D unpause -- \"$cid\" >/dev/null 2>&1\n");
         }
@@ -1030,8 +1171,9 @@ impl Script<'_> {
              if $D rename -- \"$cid\" \"$name\" >/dev/null 2>&1{restart_old}; then say \"$M restored\"; else say \"$M unrestored\"; fi\n  exit 1\n}}\n"
         ));
 
-        s.push_str("say \"$M step create\"\no=$($D create --name \"$name\"");
-        for row in &i.options {
+        let input = if seccomp.is_some() { "printf '%s' \"$sec\" | " } else { "" };
+        s.push_str(&format!("say \"$M step create\"\no=$({input}$D create --name \"$name\""));
+        for row in &options {
             for w in row {
                 s.push(' ');
                 s.push_str(&quote(w));
@@ -1286,7 +1428,7 @@ impl Parser {
                         out.push(Signal::Event(RunEvent::Progress { done, total }))
                     }
                     Some(Update::UpToDate) => out.push(Signal::Event(RunEvent::UpToDate)),
-                    None => {}
+                    Some(Update::StopRefused) | None => {}
                 }
             }
             return;
@@ -1478,7 +1620,7 @@ mod tests {
                 "--network app-net",
                 "--network-alias www",
                 "--ip 172.20.0.10",
-                "-p 5353:53/udp",
+                "-p 0.0.0.0:5353:53/udp",
                 "-p 80:80",
                 "-p 127.0.0.1:8443:443",
                 "--expose 9100",
@@ -1523,6 +1665,148 @@ mod tests {
         c["Config"]["Entrypoint"] = json!(null);
         let p = plan(&c, Some(&image()), &daemon()).unwrap();
         assert!(opts(&p).contains(&"--entrypoint ".to_string()), "清空了 entrypoint");
+    }
+
+    #[test]
+    fn entrypoint_same_as_image_without_cmd() {
+        let mut c = container();
+        c["Config"]["Cmd"] = json!(null);
+        let p = plan(&c, Some(&image()), &daemon()).unwrap();
+        assert!(opts(&p).contains(&"--entrypoint /docker-entrypoint.sh".to_string()), "不写会带上镜像的 CMD");
+        assert!(p.command.is_empty());
+
+        let mut img = image();
+        img["Config"]["Entrypoint"] = json!(["/bin/sh", "-c"]);
+        c["Config"]["Entrypoint"] = json!(["/bin/sh", "-c"]);
+        let p = plan(&c, Some(&img), &daemon()).unwrap();
+        assert!(opts(&p).contains(&"--entrypoint /bin/sh".to_string()));
+        assert_eq!(p.command, vec!["-c"]);
+
+        img["Config"]["Cmd"] = json!(null);
+        let p = plan(&c, Some(&img), &daemon()).unwrap();
+        assert!(!opts(&p).iter().any(|o| o.starts_with("--entrypoint")), "镜像也没有 CMD 时不用写");
+    }
+
+    #[test]
+    fn port_addresses() {
+        let ports = |list: Value| {
+            let mut c = container();
+            c["HostConfig"]["PortBindings"] = json!({ "80/tcp": list });
+            let p = plan(&c, Some(&image()), &daemon()).unwrap();
+            opts(&p).into_iter().filter(|o| o.starts_with("-p ")).collect::<Vec<_>>()
+        };
+        assert_eq!(ports(json!([{ "HostIp": "", "HostPort": "8080" }])), vec!["-p 8080:80"]);
+        assert_eq!(ports(json!([{ "HostIp": "0.0.0.0", "HostPort": "8080" }])), vec!["-p 0.0.0.0:8080:80"], "只监听 IPv4");
+        assert_eq!(
+            ports(json!([{ "HostIp": "0.0.0.0", "HostPort": "8080" }, { "HostIp": "::", "HostPort": "8080" }])),
+            vec!["-p 8080:80", "-p [::]:8080:80"]
+        );
+        assert_eq!(
+            ports(json!([{ "HostIp": "0.0.0.0", "HostPort": "8080" }, { "HostIp": "::", "HostPort": "9090" }])),
+            vec!["-p 0.0.0.0:8080:80", "-p [::]:9090:80"],
+            "端口不同时不算一对"
+        );
+        assert_eq!(ports(json!([{ "HostIp": "0.0.0.0", "HostPort": "" }])), vec!["-p 0.0.0.0::80"]);
+    }
+
+    #[test]
+    fn moved_network() {
+        let mut c = container();
+        c["NetworkSettings"]["Networks"] = json!({ "new-net": { "NetworkID": "9f8e", "Aliases": ["api"] } });
+        let p = plan(&c, Some(&image()), &daemon()).unwrap();
+        let o = opts(&p);
+        assert!(o.contains(&"--network new-net".to_string()), "用现在的网络");
+        assert!(o.contains(&"--network-alias api".to_string()));
+        assert!(!o.iter().any(|x| x.contains("app-net")));
+        assert!(p.networks.is_empty());
+
+        c["HostConfig"]["NetworkMode"] = json!("9f8e7d6c");
+        c["NetworkSettings"]["Networks"] = json!({ "a-net": { "NetworkID": "1111" }, "b-net": { "NetworkID": "9f8e7d6c5b4a" } });
+        let p = plan(&c, Some(&image()), &daemon()).unwrap();
+        assert!(opts(&p).contains(&"--network b-net".to_string()), "用网络 ID 指定时换成名称");
+        assert_eq!(p.networks.len(), 1);
+        assert_eq!(p.networks[0].name, "a-net");
+
+        c["NetworkSettings"]["Networks"] = json!({});
+        let p = plan(&c, Some(&image()), &daemon()).unwrap();
+        assert!(opts(&p).contains(&"--network 9f8e7d6c".to_string()));
+    }
+
+    #[test]
+    fn mac_and_endpoint_settings() {
+        let run = |running: bool, ep: Value| {
+            let mut c = container();
+            c["State"]["Running"] = json!(running);
+            c["NetworkSettings"]["Networks"] = json!({ "app-net": ep.clone(), "monitor-net": ep });
+            let p = plan(&c, Some(&image()), &daemon()).unwrap();
+            let mac = opts(&p).into_iter().find(|o| o.starts_with("--mac-address"));
+            (mac, p.unsupported.into_iter().map(|m| m.i18n).collect::<Vec<_>>())
+        };
+        let mac = |running, mac: &str, ip: &str| run(running, json!({ "MacAddress": mac, "IPAddress": ip }));
+        let lost = vec!["docker.recreate.lost.mac"];
+
+        assert_eq!(mac(true, "00:16:3e:01:02:03", "172.20.0.2"), (Some("--mac-address 00:16:3e:01:02:03".into()), lost.clone()));
+        assert_eq!(mac(true, "02:42:ac:11:00:99", "172.20.0.2"), (Some("--mac-address 02:42:ac:11:00:99".into()), lost.clone()));
+        assert_eq!(mac(false, "ce:0a:11:22:33:44", ""), (Some("--mac-address ce:0a:11:22:33:44".into()), lost));
+        assert_eq!(mac(true, "02:42:ac:14:00:02", "172.20.0.2"), (None, vec![]), "旧版按 IP 生成的");
+        assert_eq!(mac(true, "ce:0a:11:22:33:44", "172.20.0.2"), (None, vec![]), "新版随机生成的");
+        assert_eq!(mac(false, "", ""), (None, vec![]));
+
+        let (_, l) = run(true, json!({ "DriverOpts": { "com.docker.network.endpoint.ifname": "eth5" }, "GwPriority": 10 }));
+        assert_eq!(l.iter().filter(|k| **k == "docker.recreate.lost.driverOpts").count(), 2);
+        assert_eq!(l.iter().filter(|k| **k == "docker.recreate.lost.gwPriority").count(), 2);
+        assert_eq!(run(true, json!({ "DriverOpts": {}, "GwPriority": 0 })).1, Vec::<String>::new());
+
+        let mut c = container();
+        c["Config"]["MacAddress"] = json!("02:42:ac:11:00:99");
+        c["NetworkSettings"]["Networks"]["app-net"]["MacAddress"] = json!("02:42:ac:11:00:99");
+        let p = plan(&c, Some(&image()), &daemon()).unwrap();
+        assert_eq!(opts(&p).iter().filter(|o| o.starts_with("--mac-address")).count(), 1);
+    }
+
+    #[test]
+    fn restores_uncommon_settings() {
+        let mut c = container();
+        let h = &mut c["HostConfig"];
+        h["IpcMode"] = json!("shareable");
+        h["MaskedPaths"] = json!([]);
+        h["ReadonlyPaths"] = json!([]);
+        h["DeviceCgroupRules"] = json!(["c 188:* rmw"]);
+        h["CpuRealtimePeriod"] = json!(1000000);
+        h["CpuRealtimeRuntime"] = json!(950000);
+        h["BlkioWeightDevice"] = json!([{ "Path": "/dev/sda", "Weight": 200 }]);
+        h["BlkioDeviceReadBps"] = json!([{ "Path": "/dev/sda", "Rate": 1048576 }]);
+        h["BlkioDeviceWriteIOps"] = json!([{ "Path": "/dev/sda", "Rate": 50 }]);
+        h["Annotations"] = json!({ "a.b": "c" });
+        h["Mounts"] = json!([
+            { "Type": "volume", "Source": "data", "Target": "/data", "ReadOnly": true, "VolumeOptions": { "NoCopy": true, "Subpath": "sub" } },
+            { "Type": "volume", "Source": "web-logs", "Target": "/var/log/nginx", "VolumeOptions": { "NoCopy": true } }
+        ]);
+        c["Mounts"].as_array_mut().unwrap().push(json!({ "Type": "volume", "Name": "data", "Destination": "/data", "Mode": "z", "RW": false }));
+        let p = plan(&c, Some(&image()), &daemon()).unwrap();
+        let o = opts(&p);
+        for want in [
+            "--ipc shareable",
+            "--security-opt systempaths=unconfined",
+            "--device-cgroup-rule c 188:* rmw",
+            "--cpu-rt-period 1000000",
+            "--cpu-rt-runtime 950000",
+            "--blkio-weight-device /dev/sda:200",
+            "--device-read-bps /dev/sda:1048576",
+            "--device-write-iops /dev/sda:50",
+            "--annotation a.b=c",
+            "--mount type=volume,source=data,target=/data,readonly,volume-subpath=sub,volume-nocopy",
+            "-v web-logs:/var/log/nginx:nocopy",
+        ] {
+            assert!(o.contains(&want.to_string()), "{want}: {o:?}");
+        }
+
+        for (masked, privileged) in [(json!(null), false), (json!(["/proc/kcore"]), false), (json!([]), true)] {
+            c["HostConfig"]["MaskedPaths"] = masked;
+            c["HostConfig"]["Privileged"] = json!(privileged);
+            let p = plan(&c, Some(&image()), &daemon()).unwrap();
+            assert!(!opts(&p).iter().any(|o| o.contains("systempaths")));
+        }
     }
 
     #[test]
@@ -1657,6 +1941,27 @@ mod tests {
         assert!(s.contains("say \"$M step check\""));
         assert!(s.contains("&& $D start -- \"$cid\" >/dev/null 2>&1; then say \"$M restored\""));
         assert!(s.contains("e=$($D stop -- \"$cid\""));
+    }
+
+    #[test]
+    fn script_reads_seccomp_from_stdin() {
+        let render = |options: Vec<Vec<String>>| {
+            let mut i = input();
+            i.options = options;
+            Script { marker: "#rt-1", sudo: true, id: "abc", name: "web", backup: "b", state: RunState::Running, input: &i }.render()
+        };
+        let s = render(vec![vec!["--security-opt".into(), r#"seccomp={"a":"it's"}"#.into()], vec!["-e".into(), "seccomp={x".into()]]);
+        assert!(s.contains(r#"sec='{"a":"it'\''s"}'"#));
+        assert!(s.contains(
+            r#"o=$(printf '%s' "$sec" | $D create --name "$name" '--security-opt' 'seccomp=/dev/stdin' '-e' 'seccomp={x' -- "$img" 2>&1)"#
+        ));
+        let check = s.find("$D create --network none").unwrap();
+        assert!(check < s.find("$D stop -- ").unwrap() && check < s.find("$D rename -- ").unwrap(), "停止旧容器之前先检查");
+
+        let s = render(vec![vec![r#"--security-opt=seccomp={"a":1}"#.into()]]);
+        assert!(s.contains(r#"'--security-opt=seccomp=/dev/stdin' -- "$img""#));
+        let s = render(vec![vec!["--security-opt".into(), "seccomp=/etc/docker/p.json".into()]]);
+        assert!(s.contains("'seccomp=/etc/docker/p.json'") && !s.contains("sec="), "写文件路径时照原样");
     }
 
     #[test]

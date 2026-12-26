@@ -13,7 +13,7 @@ type SortKey = "start" | "up" | "down" | "target";
 const protoLabel: Record<string, string> = {
   socks5: "SOCKS5",
   http: "HTTP",
-  connect: "HTTPS",
+  "http-connect": "HTTPS",
 };
 
 /** 隧道上的活动连接，每秒刷新，可以断开单个或全部。 */

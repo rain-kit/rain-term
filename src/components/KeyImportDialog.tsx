@@ -3,6 +3,7 @@ import { ClipboardPaste, FileUp, FolderOpen, Loader2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { keyApi } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { useToast } from "../lib/store";
 import type { SshKey } from "../lib/types";
 import { Button, cx, Dialog, Field, Input, PasswordInput } from "./ui";
@@ -52,6 +53,7 @@ export default function KeyImportDialog({ open, onClose, onDone }: { open: boole
   };
 
   const submit = async () => {
+    if (busy) return;
     if (!content.trim()) {
       setError(t("keys.contentRequired"));
       return;
@@ -101,7 +103,7 @@ export default function KeyImportDialog({ open, onClose, onDone }: { open: boole
             placeholder={t("keys.namePlaceholder")}
             value={name}
             onChange={(e) => setName(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && content.trim() && submit()}
+            onKeyDown={(e) => isEnter(e) && content.trim() && submit()}
           />
         </Field>
         <Field
@@ -149,7 +151,7 @@ export default function KeyImportDialog({ open, onClose, onDone }: { open: boole
           <PasswordInput
             value={passphrase}
             onChange={(e) => setPassphrase(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && submit()}
+            onKeyDown={(e) => isEnter(e) && submit()}
           />
         </Field>
       </div>

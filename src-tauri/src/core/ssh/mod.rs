@@ -19,7 +19,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use russh::client::{self, DisconnectReason, Handle, Session};
-use russh::keys::PublicKeyOrCertificate;
+use russh::keys::{PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -120,7 +120,7 @@ pub(crate) fn describe(e: &russh::Error) -> Msg {
 }
 
 /// 建立 SSH 连接需要的信息；终端会话、SFTP 和跳板机共用。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SshTarget {
     pub host: String,
     pub port: u16,
@@ -181,7 +181,7 @@ pub struct Forwarded {
     pub origin: String,
 }
 
-/// 握手超时计时器：等用户确认指纹的时间不计入。
+/// 握手超时计时器：等用户确认指纹（包括排队等别的主机确认完）的时间不计入。
 #[derive(Default)]
 struct PauseClock {
     state: Mutex<(Duration, Option<Instant>)>,
@@ -231,48 +231,68 @@ pub struct ClientHandler {
     forwarded_tx: Option<mpsc::UnboundedSender<Forwarded>>,
 }
 
+impl ClientHandler {
+    /// 指纹已记录且一致时返回 true，没有记录过时返回 false，不一致时报错。
+    fn known(&self, key: &PublicKey) -> Result<bool, SshError> {
+        match self.store.check(&self.host, self.port, key) {
+            Err(e) => Err(SshError::Permanent(
+                msg!("err.ssh.knownHostsReadFailed", "读取 known_hosts 失败").with_cause(e),
+            )),
+            Ok(Check::Known) => Ok(true),
+            Ok(Check::Unknown) => Ok(false),
+            Ok(Check::Mismatch(expected)) => Err(SshError::HostKeyMismatch {
+                host: normalize(&self.host, self.port),
+                got: fingerprint(key),
+                expected: expected.join(", "),
+            }),
+        }
+    }
+
+    /// 询问用户是否信任未知主机，信任后记下指纹；同一时间只询问一个。
+    async fn ask(&self, key: &PublicKey, trust: TrustFn) -> Result<bool, SshError> {
+        let _guard = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(SshError::Cancelled),
+            g = self.store.lock() => g,
+        };
+        // 排队期间别的会话可能已经确认过这台主机。
+        if self.known(key)? {
+            return Ok(true);
+        }
+        let query = HostKeyQuery {
+            host: normalize(&self.host, self.port),
+            key_type: key.algorithm().as_str().to_string(),
+            fingerprint: fingerprint(key),
+            cancel: self.cancel.clone(),
+        };
+        if !trust(query).await {
+            return Err(SshError::HostKeyRejected);
+        }
+        self.store.add(&self.host, self.port, key).map_err(|e| {
+            SshError::Permanent(
+                msg!("err.ssh.knownHostsWriteFailed", "写入 known_hosts 失败").with_cause(e),
+            )
+        })?;
+        Ok(true)
+    }
+}
+
 impl client::Handler for ClientHandler {
     type Error = SshError;
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, SshError> {
         let key = key.public_key();
-        let _guard = self.store.lock().await;
-        let name = normalize(&self.host, self.port);
-        match self.store.check(&self.host, self.port, &key) {
-            Err(e) => Err(SshError::Permanent(
-                msg!("err.ssh.knownHostsReadFailed", "读取 known_hosts 失败").with_cause(e),
-            )),
-            Ok(Check::Known) => Ok(true),
-            Ok(Check::Mismatch(expected)) => Err(SshError::HostKeyMismatch {
-                host: name,
-                got: fingerprint(&key),
-                expected: expected.join(", "),
-            }),
-            Ok(Check::Unknown) => {
-                let Some(trust) = &self.trust else {
-                    return Err(SshError::HostKeyRejected);
-                };
-                let query = HostKeyQuery {
-                    host: name,
-                    key_type: key.algorithm().as_str().to_string(),
-                    fingerprint: fingerprint(&key),
-                    cancel: self.cancel.clone(),
-                };
-                self.clock.pause();
-                let ok = trust(query).await;
-                self.clock.resume();
-                if !ok {
-                    return Err(SshError::HostKeyRejected);
-                }
-                self.store.add(&self.host, self.port, &key).map_err(|e| {
-                    SshError::Permanent(
-                        msg!("err.ssh.knownHostsWriteFailed", "写入 known_hosts 失败")
-                            .with_cause(e),
-                    )
-                })?;
-                Ok(true)
-            }
+        // 已记录的主机不等锁，别的主机正在等用户确认时也能照常连接。
+        if self.known(&key)? {
+            return Ok(true);
         }
+        let Some(trust) = self.trust.clone() else {
+            return Err(SshError::HostKeyRejected);
+        };
+        self.clock.pause();
+        let r = self.ask(&key, trust).await;
+        self.clock.resume();
+        r
     }
 
     async fn server_channel_open_forwarded_tcpip(

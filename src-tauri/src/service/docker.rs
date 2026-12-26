@@ -3,7 +3,7 @@
 //! 只支持 Linux 服务器；当前用户没有权限但可以免密 sudo 时，命令都加 sudo -n。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -188,6 +188,9 @@ pub struct ServicePlan {
     pub containers: Vec<ServiceContainer>,
     /// 有一个容器在运行就算运行中，更换后启动并检查；都没在运行时只重建不启动。
     pub state: RunState,
+    /// 重建时要用 --scale 保持的容器数；按配置文件重建就能得到现在的数量时为空。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<u32>,
     /// 这个服务不能更换的原因。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked: Option<Msg>,
@@ -204,6 +207,9 @@ pub struct ComposePlan {
     pub command: Vec<String>,
     /// 有容器的服务，按名称排序。
     pub services: Vec<ServicePlan>,
+    /// 配置文件里用到的变量没有设置时的提醒，不影响更换。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<Msg>,
     /// 整个项目都不能更换的原因。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked: Option<Msg>,
@@ -235,6 +241,8 @@ pub enum TransferEvent {
     Progress { done: u32, total: u32 },
     /// 拉取时本机已有最新的镜像。
     UpToDate,
+    /// 取消时服务器拒绝停止命令，传输还在继续，之后仍会有结束的事件。
+    CancelRefused { hint: Msg },
     Done,
     /// docker 命令失败，reason 是它报错的最后几行。
     Failed { reason: Vec<String> },
@@ -248,6 +256,12 @@ impl From<Update> for TransferEvent {
         match u {
             Update::Progress { done, total } => TransferEvent::Progress { done, total },
             Update::UpToDate => TransferEvent::UpToDate,
+            Update::StopRefused => TransferEvent::CancelRefused {
+                hint: msg!(
+                    "docker.transfer.cancelRefused",
+                    "没有权限停止服务器上的 docker 命令，无法取消，仍在继续传输"
+                ),
+            },
         }
     }
 }
@@ -261,7 +275,11 @@ pub type TransferSink = Box<dyn Fn(TransferEvent) + Send + Sync>;
 struct TransferTask {
     /// 连接 ID、方向和镜像，同一个镜像同时只允许一个拉取任务和一个推送任务。
     key: String,
+    /// 直接关闭 channel，用在程序退出时。
     cancel: CancellationToken,
+    /// 命令的标准输入，用户取消时写一行让它停止，等它结束后才知道有没有停下来。
+    stop: mpsc::UnboundedSender<Vec<u8>>,
+    asked: Arc<AtomicBool>,
 }
 
 /// 更换镜像的步骤和结果的去处。
@@ -494,6 +512,7 @@ impl DockerService {
         // 按配置文件分组：同一个文件里的几行一起改，一个文件只备份一次。
         let mut running = Vec::new();
         let mut stopped = Vec::new();
+        let mut scales = Vec::new();
         let mut by_file: Vec<(&str, Vec<(&compose::ImageLine, &str)>)> = Vec::new();
         let mut images: Vec<&str> = Vec::new();
         for c in &changes {
@@ -513,6 +532,7 @@ impl DockerService {
             } else {
                 running.push(c.service.as_str());
             }
+            scales.extend(svc.scale.map(|n| (c.service.as_str(), n)));
             if !images.contains(&c.image.as_str()) {
                 images.push(&c.image);
             }
@@ -538,6 +558,7 @@ impl DockerService {
             edits: &edits,
             running: &running,
             stopped: &stopped,
+            scales: &scales,
         }
         .render();
         let summary: Vec<String> = changes.iter().map(|c| format!("{}: {} -> {}", c.service, c.from, c.image)).collect();
@@ -784,6 +805,8 @@ impl DockerService {
         let (lease, conn_name) = self.lease(conn_id)?;
         let id = new_id();
         let cancel = CancellationToken::new();
+        let (stop, rx) = mpsc::unbounded_channel();
+        let asked = Arc::new(AtomicBool::new(false));
         {
             let key = format!("{conn_id}/{dir:?}/{image}");
             let mut tasks = self.transfers.lock().unwrap();
@@ -798,6 +821,8 @@ impl DockerService {
                 TransferTask {
                     key,
                     cancel: cancel.clone(),
+                    stop,
+                    asked: asked.clone(),
                 },
             );
         }
@@ -808,7 +833,7 @@ impl DockerService {
             let client = &lease.client;
             let mut parser = TransferParser::new(dir);
             let result = {
-                let run = client.ssh.exec_stream(&command, &cancel, |out, data| {
+                let run = client.ssh.exec_stream_input(&command, &cancel, rx, |out, data| {
                     for u in parser.feed(out == Output::Stderr, data) {
                         sink(u.into());
                     }
@@ -832,6 +857,7 @@ impl DockerService {
                 Some(Err(e)) => TransferEvent::Disconnected { error: e.msg() },
                 Some(Ok(_)) if client.dead.is_cancelled() => TransferEvent::Disconnected { error: lost() },
                 Some(Ok(Some(0))) => TransferEvent::Done,
+                Some(Ok(_)) if asked.load(Ordering::SeqCst) && !parser.stop_refused() => TransferEvent::Cancelled,
                 Some(Ok(_)) => TransferEvent::Failed {
                     reason: parser.reason(),
                 },
@@ -843,11 +869,13 @@ impl DockerService {
         Ok(id)
     }
 
-    /// 取消拉取或推送，返回任务是否还在进行。
+    /// 取消拉取或推送，返回任务是否还在进行；命令真正结束后才推送结果，停止被拒绝时推送 CancelRefused。
     pub fn transfer_cancel(&self, id: &str) -> bool {
         match self.transfers.lock().unwrap().get(id) {
             Some(t) => {
-                t.cancel.cancel();
+                if !t.asked.swap(true, Ordering::SeqCst) {
+                    let _ = t.stop.send(b"stop\n".to_vec());
+                }
                 true
             }
             None => false,
@@ -892,12 +920,13 @@ async fn exec(client: &Client, script: &str, timeout: Duration) -> ApiResult<Str
 }
 
 /// 读取容器、它当前镜像和守护进程默认设置的脚本；读不到容器时输出 #error 和报错原文。
+/// docker 成功时也可能在标准错误输出警告（如读不了 config.json），不能和 JSON 混在一起，失败时才再执行一次取报错。
 fn plan_script(sudo: bool, container: &str) -> String {
     let d = docker(sudo);
     let c = docker_run::quote(container);
     format!(
         r##"LC_ALL=C; export LC_ALL
-if ! o=$({d} inspect --type container -- {c} 2>&1); then echo '#error'; printf '%s\n' "$o" | head -n 5; exit 0; fi
+if ! o=$({d} inspect --type container -- {c} 2>/dev/null); then echo '#error'; {d} inspect --type container -- {c} 2>&1 >/dev/null | head -n 5; exit 0; fi
 echo '#container'; printf '%s\n' "$o"
 i=$({d} inspect --type container --format '{{{{.Image}}}}' -- {c} 2>/dev/null)
 echo '#image'; [ -n "$i" ] && {d} image inspect -- "$i" 2>/dev/null
@@ -926,21 +955,22 @@ fn labels_script(sudo: bool, container: &str) -> String {
     let c = docker_run::quote(container);
     format!(
         r##"LC_ALL=C; export LC_ALL
-if ! o=$({d} inspect --type container --format '{{{{json .Config.Labels}}}}' -- {c} 2>&1); then echo '#error'; printf '%s\n' "$o" | head -n 5; exit 0; fi
+if ! o=$({d} inspect --type container --format '{{{{json .Config.Labels}}}}' -- {c} 2>/dev/null); then echo '#error'; {d} inspect --type container -- {c} 2>&1 >/dev/null | head -n 5; exit 0; fi
 echo '#labels'; printf '%s\n' "$o"
 "##
     )
 }
 
-/// 检测 compose 命令、列出项目的容器和各自的服务、读取配置文件；配置文件的内容前后用随机的 tag 分隔，不会和内容混淆。
-fn compose_probe_script(sudo: bool, tag: &str, project: &str, files: &[String]) -> String {
+/// 检测 compose 命令、列出项目的容器和各自的服务、读取配置文件，并用 compose config 得到合并后的配置（warn 是它的标准错误）；
+/// 各段内容前后用随机的 tag 分隔，不会和内容混淆。compose config 失败时不影响其他内容。
+fn compose_probe_script(sudo: bool, tag: &str, project: &str, dir: &str, files: &[String], env_files: &[String]) -> String {
     let d = docker(sudo);
     let s = if sudo { "sudo -n " } else { "" };
     let filter = |k: &str, v: &str| format!("--filter {}", docker_run::quote(&format!("label={k}={v}")));
     let mut out = format!(
         r##"LC_ALL=C; export LC_ALL
 echo '{tag} tool'
-if {d} compose version >/dev/null 2>&1; then echo v2; elif command -v docker-compose >/dev/null 2>&1; then echo v1; fi
+t=; if {d} compose version >/dev/null 2>&1; then t=v2; elif command -v docker-compose >/dev/null 2>&1; then t=v1; fi; echo "$t"
 echo '{tag} containers'
 {d} ps -a --no-trunc {} {} --format '{{{{.ID}}}} {{{{.Names}}}} {{{{.State}}}} {{{{.Image}}}} {{{{.Label "{}"}}}}' 2>/dev/null
 "##,
@@ -954,6 +984,15 @@ echo '{tag} containers'
             "if o=$({s}cat -- {f} 2>&1); then echo '{tag} file'; printf '%s\\n' \"$o\"; else echo '{tag} error'; printf '%s\\n' \"$o\" | head -n 3; fi\n"
         ));
     }
+    let args = compose::global_args(project, dir, files, env_files);
+    let args = args.iter().map(|a| docker_run::quote(a)).collect::<Vec<_>>().join(" ");
+    out.push_str(&format!(
+        r##"cfg() {{ case "$t" in v2) {d} compose {args} config ;; v1) {s}docker-compose {args} config ;; esac; }}
+echo '{tag} config'
+{{ e=$(cfg </dev/null 2>&1 >&3 3>&-); }} 3>&1
+echo '{tag} warn'; printf '%s\n' "$e"
+"##
+    ));
     out
 }
 
@@ -970,6 +1009,9 @@ struct Probe {
     tool: Option<Tool>,
     containers: Vec<ProbeContainer>,
     files: Vec<FileText>,
+    /// compose config 的标准输出和标准错误。
+    config: String,
+    warn: String,
 }
 
 fn parse_probe(text: &str, tag: &str) -> Probe {
@@ -977,6 +1019,8 @@ fn parse_probe(text: &str, tag: &str) -> Probe {
         tool: None,
         containers: Vec::new(),
         files: Vec::new(),
+        config: String::new(),
+        warn: String::new(),
     };
     let mut section = "";
     let mut buf = String::new();
@@ -985,11 +1029,13 @@ fn parse_probe(text: &str, tag: &str) -> Probe {
         match section {
             "file" => p.files.push(Ok(s)),
             "error" => p.files.push(Err(s.trim().to_string())),
+            "config" => p.config = s,
+            "warn" => p.warn = s,
             _ => {}
         }
     };
     for line in text.split_inclusive('\n') {
-        if let Some(name @ ("tool" | "containers" | "file" | "error")) =
+        if let Some(name @ ("tool" | "containers" | "file" | "error" | "config" | "warn")) =
             line.trim_end().strip_prefix(tag).and_then(|r| r.strip_prefix(' '))
         {
             flush(section, &mut buf, &mut p);
@@ -1018,7 +1064,7 @@ fn parse_probe(text: &str, tag: &str) -> Probe {
                     });
                 }
             }
-            "file" | "error" => buf.push_str(line),
+            "file" | "error" | "config" | "warn" => buf.push_str(line),
             _ => {}
         }
     }
@@ -1066,6 +1112,7 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
             files: files.clone(),
             command: Vec::new(),
             services: Vec::new(),
+            warning: None,
             blocked: None,
         },
         project: None,
@@ -1088,8 +1135,17 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
     }
 
     let tag = format!("#rc-{}", &new_id()[..8]);
-    let out = exec(client, &compose_probe_script(sudo, &tag, &name, &files), LIST_TIMEOUT).await?;
+    let out = exec(client, &compose_probe_script(sudo, &tag, &name, &dir, &files, &env_files), LIST_TIMEOUT).await?;
     let probe = parse_probe(&out, &tag);
+    let resolved = compose::parse_config(&probe.config);
+    let unset = compose::unset_variables(&probe.warn);
+    if !unset.is_empty() {
+        read.plan.warning = Some(msg!(
+            "docker.composeRecreate.unset",
+            "配置文件里用到的变量 {names} 没有设置，重建后会变成空值。如果当初是在终端里临时设置的，请先取消，把它们写进工作目录的 .env 文件再更换",
+            names = unset.join(", ")
+        ));
+    }
 
     // 按服务分组，服务按名称排序。
     let mut groups: Vec<(String, Vec<ProbeContainer>)> = Vec::new();
@@ -1123,6 +1179,12 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
     }
 
     for (service, containers) in groups {
+        let resolved = resolved.get(&service);
+        // 正在删除的容器不算服务的容器数。
+        let count = containers
+            .iter()
+            .filter(|c| !matches!(c.container.state.as_str(), "removing" | "dead"))
+            .count() as u32;
         let mut s = ServicePlan {
             service: service.clone(),
             file: None,
@@ -1140,10 +1202,12 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
                 RunState::Stopped
             },
             containers: containers.into_iter().map(|c| c.container).collect(),
+            scale: compose::keep_scale(count, resolved),
             blocked: None,
         };
         if read_error.is_none() {
-            match find_service_image(&texts, &files, &service) {
+            let effective = resolved.and_then(|r| r.image.as_deref());
+            match find_service_image(&texts, &files, &service, effective) {
                 Ok((i, line)) => {
                     s.file = Some(files[i].clone());
                     s.line = line.index + 1;
@@ -1182,7 +1246,13 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
 }
 
 /// 在配置文件里找服务的 image 那一行，返回所在文件的序号；不能更换时返回原因。
-fn find_service_image(texts: &[&str], files: &[String], service: &str) -> Result<(usize, compose::ImageLine), Msg> {
+/// effective 是 compose 合并后实际使用的镜像，和找到的那一行不同时改了也不会生效，不能更换。
+fn find_service_image(
+    texts: &[&str],
+    files: &[String],
+    service: &str,
+    effective: Option<&str>,
+) -> Result<(usize, compose::ImageLine), Msg> {
     if !compose::valid_service(service) {
         return Err(msg!(
             "err.composeRecreate.serviceName",
@@ -1193,7 +1263,17 @@ fn find_service_image(texts: &[&str], files: &[String], service: &str) -> Result
     let (i, found) = compose::find_in_files(texts, service);
     let file = &files[i];
     match found {
-        Found::Image(line) => Ok((i, line)),
+        Found::Image(line) => match effective.filter(|e| *e != line.value) {
+            None => Ok((i, line)),
+            Some(effective) => Err(msg!(
+                "err.composeRecreate.overridden",
+                "服务 {service} 实际使用的镜像是 {effective}，不是 {file} 里写的 {image}，可能被其他配置覆盖，请手动编辑",
+                service,
+                effective,
+                file,
+                image = line.value
+            )),
+        },
         Found::Variable(image) => Err(msg!(
             "err.composeRecreate.variable",
             "配置文件 {file} 里的镜像写成了变量（{image}），请修改变量的值后手动执行 docker compose up -d",
@@ -1828,9 +1908,10 @@ fn valid_name(s: &str) -> bool {
 /// 容器长时间没有输出时 docker logs 也不会一直留在服务器上。用 sh -c 执行，不受用户登录 shell 语法的影响。
 fn logs_command(sudo: bool, container: &str, tail: u32) -> String {
     let d = docker(sudo);
+    let stop = docker_transfer::stop_fn(sudo);
     format!(
-        "sh -c 'exec 3<&0; {d} logs --tail {tail} -t -f -- {container} & p=$!; \
-         {{ cat <&3 >/dev/null 2>&1; kill $p 2>/dev/null; }} & w=$!; \
+        "sh -c 'exec 3<&0; {stop}{d} logs --tail {tail} -t -f -- {container} & p=$!; \
+         {{ cat <&3 >/dev/null 2>&1; stop $p; }} & w=$!; \
          wait $p; s=$?; kill $w 2>/dev/null; exit $s'"
     )
 }
@@ -1954,13 +2035,15 @@ mod tests {
     #[test]
     fn parses_compose_probe() {
         let tag = "#rc-1";
-        let s = compose_probe_script(true, tag, "site", &["/srv/a b.yml".into()]);
+        let s = compose_probe_script(true, tag, "site", "/srv", &["/srv/a b.yml".into()], &["/srv/.env".into()]);
         assert!(s.contains("--filter 'label=com.docker.compose.project=site'"));
         assert!(s.contains("{{.Label \"com.docker.compose.service\"}}"));
         assert!(s.contains("if o=$(sudo -n cat -- '/srv/a b.yml' 2>&1); then echo '#rc-1 file'"));
+        let args = "'-p' 'site' '--project-directory' '/srv' '-f' '/srv/a b.yml' '--env-file' '/srv/.env' config ;;";
+        assert!(s.contains(&format!("v2) sudo -n docker compose {args} v1) sudo -n docker-compose {args}")), "参数和 up 相同");
 
         let out = "#rc-1 tool\nv2\n#rc-1 containers\nabc site-web-1 running nginx:1.25 web\ndef site-db-1 exited postgres:16 db\nxyz no-service running x \n\
-#rc-1 file\nservices:\n  web:\n    image: nginx:1.25\r\n#rc-1 file\n#rc-1 file x\n#rc-1 error\ncat: x: Permission denied\n";
+#rc-1 file\nservices:\n  web:\n    image: nginx:1.25\r\n#rc-1 file\n#rc-1 file x\n#rc-1 error\ncat: x: Permission denied\n#rc-1 config\nservices: {}\n#rc-1 warn\nWARNING: x\n";
         let p = parse_probe(out, tag);
         assert_eq!(p.tool, Some(Tool::V2));
         assert_eq!(p.containers.len(), 2, "没有服务标签的容器不算");
@@ -1971,8 +2054,19 @@ mod tests {
         assert_eq!(p.files[0], Ok("services:\n  web:\n    image: nginx:1.25\r\n".to_string()));
         assert_eq!(p.files[1], Ok("#rc-1 file x\n".to_string()), "内容里不是单独一行的标记照常保留");
         assert_eq!(p.files[2], Err("cat: x: Permission denied".to_string()));
+        assert_eq!((p.config.as_str(), p.warn.as_str()), ("services: {}\n", "WARNING: x\n"));
         assert!(valid_project("my_site-1"));
         assert!(!valid_project("-f"));
+    }
+
+    #[test]
+    fn refuses_overridden_image() {
+        let text = "services:\n  web:\n    image: nginx:1.25\n";
+        let files = ["/srv/compose.yaml".to_string()];
+        let find = |effective| find_service_image(&[text], &files, "web", effective);
+        assert!(find(None).is_ok(), "读不到合并后的配置时照常");
+        assert!(find(Some("nginx:1.25")).is_ok());
+        assert_eq!(find(Some("nginx:1.26")).unwrap_err().i18n, "err.composeRecreate.overridden");
     }
 
     #[test]
@@ -2063,6 +2157,9 @@ mod tests {
         let script = plan_script(true, "web");
         assert!(script.contains("sudo -n docker inspect --type container -- 'web'"));
         assert!(script.contains("--format '{{.Image}}'"));
+        assert!(script.contains("-- 'web' 2>/dev/null); then echo '#error'"), "警告不混进 JSON");
+        let script = labels_script(false, "web");
+        assert!(script.contains("{{json .Config.Labels}}' -- 'web' 2>/dev/null); then echo '#error'"));
     }
 
     #[test]
@@ -2137,6 +2234,7 @@ mod tests {
         assert!(!valid_name("a$(id)"));
         let cmd = logs_command(true, "web", 500);
         assert!(cmd.contains("sudo -n docker logs --tail 500 -t -f -- web &"));
+        assert!(cmd.contains("stop() { sudo -n kill $(kids $1) $1") && cmd.contains("stop $p; }"));
         assert_eq!(cmd.matches('\'').count(), 2, "整个脚本在一对单引号里");
     }
 
@@ -2171,6 +2269,9 @@ mod tests {
             serde_json::json!({ "type": "failed", "reason": ["x"] })
         );
         assert_eq!(serde_json::to_value(TransferEvent::UpToDate).unwrap(), serde_json::json!({ "type": "upToDate" }));
+        let refused = serde_json::to_value(TransferEvent::from(Update::StopRefused)).unwrap();
+        assert_eq!(refused["type"], "cancelRefused");
+        assert_eq!(refused["hint"]["i18n"], "docker.transfer.cancelRefused");
         assert!(check_image("registry.example.com/team/app:v1").is_ok());
         assert_eq!(check_image("app;id").unwrap_err().code, error::DOCKER_IMAGE_INVALID.0);
     }

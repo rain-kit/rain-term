@@ -1,9 +1,10 @@
 import { Cable, ChevronRight, CopyPlus, Download, FileInput, FolderInput, FolderPlus, Globe, Import, Monitor, MoreHorizontal, Pencil, Play, Plus, Search, Trash2, Upload, Waypoints, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import { connApi } from "../lib/api";
-import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups } from "../lib/groups";
+import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups, sortGroups } from "../lib/groups";
 import { colorClass, connAddress, isIncognito, isWindows, jumpRef } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { useConns, useToast, useTunnels } from "../lib/store";
 import type { MessageKey } from "../locales/zh-CN";
 import type { ConnView } from "../lib/types";
@@ -184,14 +185,16 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
     setGroupOrder(order);
     saveGroupOrder(order);
   };
-  const namedRows = () => rowsRef.current.map(([g]) => g).filter(Boolean);
+  /** 全部有名字的分组，按界面上的先后；搜索时没显示出来的也在里面，保存顺序时不会丢掉它们的位置。 */
+  const allGroups = useRef<string[]>([]);
+  allGroups.current = sortGroups([...knownGroups], groupOrder);
 
   // 新建的分组放在最后（未分组之前），并滚动到能看见。
   const addGroup = (name: string) => {
     const next = [...storedGroups.filter((g) => g !== name), name];
     setStoredGroups(next);
     saveGroups(next);
-    saveOrder([...namedRows().filter((g) => g !== name), name]);
+    saveOrder([...allGroups.current.filter((g) => g !== name), name]);
     requestAnimationFrame(() =>
       listRef.current?.querySelector(`[data-group-box="${CSS.escape(name)}"]`)?.scrollIntoView({ block: "nearest" }),
     );
@@ -337,7 +340,7 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
       if (!p) return;
       if (!p.order) {
         if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < DRAG_THRESHOLD) return;
-        p.order = namedRows();
+        p.order = allGroups.current;
         setGroupDrag({ name: p.name, order: p.order });
       }
       const over = document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>("[data-group-box]")?.dataset.groupBox;
@@ -621,7 +624,7 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
               if (groupError) setGroupError("");
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter") submitGroup();
+              if (isEnter(e)) submitGroup();
             }}
           />
         </Field>

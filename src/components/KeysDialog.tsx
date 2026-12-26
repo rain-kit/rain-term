@@ -14,6 +14,7 @@ import { useEffect, useMemo, useState } from "react";
 import { keyApi } from "../lib/api";
 import { formatTime, keyTypeLabel } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { useAccounts, useConns, useKeys, useToast } from "../lib/store";
 import type { AccountView, ConnView, SshKey } from "../lib/types";
 import AccountsPanel from "./AccountsPanel";
@@ -339,7 +340,7 @@ export default function KeysDialog({
         }
       >
         <Field label={t("keys.name")} className="pb-2">
-          <Input autoFocus value={newName} onChange={(e) => setNewName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && rename()} />
+          <Input autoFocus value={newName} onChange={(e) => setNewName(e.target.value)} onKeyDown={(e) => isEnter(e) && rename()} />
         </Field>
       </Dialog>
 

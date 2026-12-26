@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { dockerApi } from "./api";
-import type { TransferEvent } from "./types";
+import type { I18nMsg, TransferEvent } from "./types";
 
 export type TransferKind = "pull" | "push";
 
@@ -20,6 +20,8 @@ export interface TransferTask {
   progress?: { done: number; total: number };
   upToDate: boolean;
   cancelling?: boolean;
+  /** 服务器拒绝取消时的说明，传输还在继续，不能再取消。 */
+  cancelRefused?: I18nMsg;
   end?: TransferEnd;
 }
 
@@ -76,6 +78,8 @@ function apply(t: TransferTask, ev: TransferEvent): TransferTask {
       return { ...t, progress: { done: ev.done, total: ev.total } };
     case "upToDate":
       return { ...t, upToDate: true };
+    case "cancelRefused":
+      return { ...t, cancelling: false, cancelRefused: ev.hint };
     default:
       return { ...t, end: ev, cancelling: false };
   }
@@ -127,7 +131,7 @@ export function startPush(o: { tabKey: string; connId: string; sudo: boolean; so
 }
 
 export function cancelTransfer(t: TransferTask) {
-  if (t.end || t.cancelling) return;
+  if (t.end || t.cancelling || t.cancelRefused) return;
   update(t, (x) => ({ ...x, cancelling: true }));
   dockerApi
     .transferCancel(t.id)

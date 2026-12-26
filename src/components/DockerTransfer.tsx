@@ -430,12 +430,13 @@ function TransferRow({ task }: { task: TransferTask }) {
             <X size={14} />
           </IconButton>
         ) : (
-          <IconButton label={t(push ? "push.cancel" : "pull.cancel")} size="xs" tone="danger" disabled={task.cancelling || !task.id} onClick={() => cancelTransfer(task)}>
+          <IconButton label={t(push ? "push.cancel" : "pull.cancel")} size="xs" tone="danger" disabled={task.cancelling || !!task.cancelRefused || !task.id} onClick={() => cancelTransfer(task)}>
             <X size={14} />
           </IconButton>
         )}
       </div>
       {reason && <div className="ml-7 font-mono text-[11px] break-all whitespace-pre-wrap text-red-600 select-text dark:text-red-400">{reason}</div>}
+      {task.cancelRefused && !task.end && <div className="ml-7 text-[11px] text-amber-700 dark:text-amber-400">{tm(task.cancelRefused)}</div>}
       {authFailed(task) && <div className="ml-7 text-[11px] text-amber-700 dark:text-amber-400">{t("push.loginHint", { registry: registryLabel(registryHost(task.image)) })}</div>}
     </div>
   );

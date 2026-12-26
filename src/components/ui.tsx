@@ -8,11 +8,13 @@ import {
   useState,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 
 export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(" ");
 
@@ -265,7 +267,7 @@ export function Select<T extends string>({
         const next = (active + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length;
         setActive(next);
         menu.current?.querySelector(`[data-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
-      } else if (e.key === "Enter") {
+      } else if (isEnter(e)) {
         e.preventDefault();
         e.stopPropagation();
         const picked = shown[active];
@@ -575,7 +577,7 @@ export function SuggestInput({
             } else {
               move(e.key === "ArrowDown" ? 1 : -1);
             }
-          } else if (e.key === "Enter" && shown && current >= 0) {
+          } else if (isEnter(e) && shown && current >= 0) {
             e.preventDefault();
             pick(items[current].value);
           }
@@ -796,8 +798,94 @@ export function Empty({
 
 // ---------- 对话框 ----------
 
-/** 打开着的对话框，按打开顺序排列；对话框里还能再打开对话框，Esc 只关闭最上面的一个。 */
-const openDialogs: symbol[] = [];
+/** 打开着的对话框，按打开顺序排列；对话框里还能再打开对话框，Esc 只关闭最上面的一个。back 是关闭后交还焦点的元素。 */
+const openDialogs: { back: Element | null }[] = [];
+/** 打开着的下拉框和菜单的关闭函数；对话框打开时先关掉它们，不然它们会截走对话框里的 Esc 和回车。 */
+const popups = new Set<() => void>();
+
+/** 让元素得到焦点；有对话框打开时不抢，等对话框都关闭后再交给它。 */
+export function focusBehindDialogs(el: HTMLElement | null | undefined) {
+  if (!el) return;
+  if (openDialogs.length) openDialogs[0].back = el;
+  else el.focus();
+}
+
+/**
+ * 对话框共用的焦点和 Esc 处理，返回的 ref 放在对话框的框上。
+ * 打开时焦点移进框里（里面已有 autoFocus 的不动），不然按键还会发给下面的终端；关闭后交还给原来的元素。
+ */
+export function useModal(open: boolean, onClose?: () => void) {
+  const box = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  const self = useRef<{ back: Element | null }>({ back: null });
+  const wasOpen = useRef(false);
+  // 渲染时就记下原来的焦点，等到 effect 里 autoFocus 已经把它换掉了。
+  if (open && !wasOpen.current) self.current = { back: document.activeElement };
+  wasOpen.current = open;
+
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!open || !el) return;
+    const target = el.contains(document.activeElement) ? (document.activeElement as HTMLElement) : el;
+    popups.forEach((dismiss) => dismiss());
+    openDialogs.push(self.current);
+    if (!el.contains(document.activeElement)) target.focus({ preventScroll: true });
+  }, [open]);
+
+  useEffect(() => {
+    const el = box.current;
+    if (!open || !el) return;
+    const me = self.current;
+    const fn = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || openDialogs.at(-1) !== me || !close.current) return;
+      e.preventDefault();
+      close.current();
+    };
+    window.addEventListener("keydown", fn);
+    return () => {
+      window.removeEventListener("keydown", fn);
+      openDialogs.splice(openDialogs.indexOf(me), 1);
+      // 严格模式会多执行一遍 effect，这时框还在，不算关闭。
+      if (el.isConnected) return;
+      // 从这个框里打开的对话框还开着时，由它关闭后接着交还。
+      for (const d of openDialogs) if (el.contains(d.back)) d.back = me.back;
+      const cur = document.activeElement;
+      if ((!cur || cur === document.body) && me.back instanceof HTMLElement && me.back.isConnected) me.back.focus({ preventScroll: true });
+    };
+  }, [open]);
+
+  return box;
+}
+
+/** 确认框刚出现的这段时间里不接受操作，毫秒。 */
+const GUARD_MS = 500;
+
+/** 避免确认框刚出现就被误触；shown 变化时重新计时。onKeyDown 放在按钮上，按住不放的回车和空格也不算数。 */
+export function useGuard(shown: unknown) {
+  const at = useRef(0);
+  useLayoutEffect(() => {
+    at.current = performance.now();
+  }, [shown]);
+  const early = (e: { timeStamp: number }) => e.timeStamp - at.current < GUARD_MS;
+  const onKeyDown = (e: ReactKeyboardEvent) => {
+    if ((e.key === "Enter" || e.key === " ") && (e.repeat || early(e))) e.preventDefault();
+  };
+  return { early, onKeyDown };
+}
+
+/** 对话框后面的遮罩，按下时关闭；阻止默认行为，不然焦点会落到页面上。 */
+export function Backdrop({ onClose }: { onClose?: () => void }) {
+  return (
+    <div
+      className="absolute inset-0 animate-fade bg-black/40 dark:bg-black/60"
+      onMouseDown={(e) => {
+        e.preventDefault();
+        onClose?.();
+      }}
+    />
+  );
+}
 
 export function Dialog({
   open,
@@ -820,28 +908,18 @@ export function Dialog({
   footer?: ReactNode;
 }) {
   const { t } = useI18n();
-  const close = useRef(onClose);
-  close.current = onClose;
-  useEffect(() => {
-    if (!open) return;
-    const id = Symbol();
-    openDialogs.push(id);
-    const fn = (e: KeyboardEvent) => e.key === "Escape" && openDialogs.at(-1) === id && close.current?.();
-    window.addEventListener("keydown", fn);
-    return () => {
-      openDialogs.splice(openDialogs.indexOf(id), 1);
-      window.removeEventListener("keydown", fn);
-    };
-  }, [open]);
+  const box = useModal(open, onClose);
   if (!open) return null;
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center p-6">
-      <div className="absolute inset-0 animate-fade bg-black/40 dark:bg-black/60" onMouseDown={onClose} />
+      <Backdrop onClose={onClose} />
       <div
+        ref={box}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         className={cx(
-          "relative flex max-h-full w-full animate-pop flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-2xl",
+          "relative flex max-h-full w-full animate-pop flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-2xl outline-none",
           width,
         )}
       >
@@ -871,6 +949,7 @@ export function Confirm({
   message,
   confirmText,
   danger,
+  enterConfirms = !danger,
   onConfirm,
   onClose,
 }: {
@@ -879,10 +958,15 @@ export function Confirm({
   message: ReactNode;
   confirmText?: string;
   danger?: boolean;
+  /** 打开时选中确认按钮，按回车就确认；默认只有危险操作选中取消。 */
+  enterConfirms?: boolean;
   onConfirm: () => void;
   onClose: () => void;
 }) {
   const { t } = useI18n();
+  const guard = useGuard(open);
+  /** 键盘触发的点击（detail 为 0）来得太早时忽略，如打开确认框的那一下回车。 */
+  const ignore = (e: MouseEvent) => e.detail === 0 && guard.early(e);
   return (
     <Dialog
       open={open}
@@ -891,10 +975,15 @@ export function Confirm({
       width="max-w-sm"
       footer={
         <>
-          <Button onClick={onClose}>{t("common.cancel")}</Button>
+          <Button autoFocus={!enterConfirms} onKeyDown={guard.onKeyDown} onClick={(e) => !ignore(e.nativeEvent) && onClose()}>
+            {t("common.cancel")}
+          </Button>
           <Button
             variant={danger ? "danger" : "primary"}
-            onClick={() => {
+            autoFocus={enterConfirms}
+            onKeyDown={guard.onKeyDown}
+            onClick={(e) => {
+              if (ignore(e.nativeEvent)) return;
               onConfirm();
               onClose();
             }}
@@ -977,7 +1066,9 @@ function useDismiss(open: boolean, menu: RefObject<HTMLElement | null>, close: (
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("blur", dismiss);
     window.addEventListener("resize", dismiss);
+    popups.add(dismiss);
     return () => {
+      popups.delete(dismiss);
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("scroll", onScroll, true);

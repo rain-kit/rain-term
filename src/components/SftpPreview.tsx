@@ -1,11 +1,11 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Copy, Download, LoaderCircle, RotateCw, Save } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { errorMessage } from "../lib/api";
+import { ErrorCode, errorCode, errorMessage } from "../lib/api";
 import { formatBytes } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "../lib/store";
-import type { FileEntry, FilePreview, FileSaved } from "../lib/types";
+import type { FileEntry, FilePreview, FileSaved, SaveRetry } from "../lib/types";
 import { Button, Confirm, cx, Dialog, Switch } from "./ui";
 
 const WRAP_KEY = "sftp.previewWrap";
@@ -48,8 +48,8 @@ function countLines(text: string) {
 }
 
 /**
- * 预览 SFTP 上的文本文件，大文件只显示开头部分。editable 时完整读入的文本文件可以修改并保存回服务器；
- * 编辑框会把 \r\n 收成 \n，保存时按打开时的换行还原。
+ * 预览 SFTP 上的文本文件，大文件只显示开头部分。editable 时完整读入的 UTF-8 文件可以修改并保存回服务器；
+ * 编辑框会把 \r\n 收成 \n，保存时按打开时的换行还原。换行符不统一的文件还原不了，只能看。
  */
 export default function SftpPreview({
   entry,
@@ -65,7 +65,7 @@ export default function SftpPreview({
   /** 打开时设置里的“编辑文本文件”是否开着；窗口打开后不再跟着设置变化。 */
   editable: boolean;
   read: (path: string) => Promise<FilePreview>;
-  save: (path: string, text: string, size: number, mtime?: number) => Promise<FileSaved>;
+  save: (path: string, text: string, size: number, mtime?: number, retry?: SaveRetry) => Promise<FileSaved>;
   /** 保存前要用户确认时的说明（生产环境、root 身份），不用确认时为空。 */
   saveConfirm?: string;
   onSaved: () => void;
@@ -85,6 +85,8 @@ export default function SftpPreview({
   const [confirmSave, setConfirmSave] = useState(false);
   const [wrap, setWrap] = useState(() => localStorage.getItem(WRAP_KEY) === "1");
   const seq = useRef(0);
+  /** 打开或上次保存成功之后，保存中断过的内容。 */
+  const tried = useRef<string[]>([]);
   const textEl = useRef<HTMLPreElement>(null);
   const gutterEl = useRef<HTMLPreElement>(null);
 
@@ -95,6 +97,7 @@ export default function SftpPreview({
     read(path)
       .then((d) => {
         if (my !== seq.current) return;
+        tried.current = [];
         setData(d);
         setDraft(d.text.replace(/\r\n/g, "\n"));
       })
@@ -114,9 +117,10 @@ export default function SftpPreview({
     else seq.current++;
   }, [entry?.path]);
 
-  const canEdit = editable && !!data && !data.truncated;
   const crlf = useMemo(() => !!data?.text.includes("\r\n"), [data]);
   const base = useMemo(() => data?.text.replace(/\r\n/g, "\n") ?? "", [data]);
+  const mixedEol = useMemo(() => base.includes("\r") || (crlf && base.replace(/\n/g, "\r\n") !== data?.text), [base, crlf, data]);
+  const canEdit = editable && !!data && !data.truncated && !data.lossy && !mixedEol;
   const dirty = canEdit && draft !== base;
   const shown = canEdit ? draft : (data?.text ?? "");
 
@@ -135,14 +139,22 @@ export default function SftpPreview({
 
   const doSave = async () => {
     if (!entry || !data || saving) return;
+    const my = seq.current;
     const text = crlf ? draft.replace(/\n/g, "\r\n") : draft;
+    const bom = data.bom ? "\uFEFF" : "";
+    const retry = tried.current.length ? { base: bom + data.text, tried: tried.current } : undefined;
     setSaving(true);
     try {
-      const r = await save(entry.path, text, data.size, data.mtime);
-      setData({ ...data, text, size: r.size, mtime: r.mtime });
+      const r = await save(entry.path, bom + text, data.size, data.mtime, retry);
+      // 等结果时可能已经关闭窗口或打开了别的文件。
+      if (my === seq.current) {
+        tried.current = [];
+        setData({ ...data, text, size: r.size, mtime: r.mtime });
+      }
       toast.success(t("sftp.saved"));
       onSaved();
     } catch (e) {
+      if (my === seq.current && errorCode(e) === ErrorCode.sftpSaveInterrupted) tried.current = [...tried.current, bom + text];
       toast.error(e);
     } finally {
       setSaving(false);
@@ -179,6 +191,12 @@ export default function SftpPreview({
                   <span className="text-amber-600 dark:text-amber-400">
                     {" · "}
                     {t(editable ? "sftp.previewTruncatedReadOnly" : "sftp.previewTruncated", { size: formatBytes(PREVIEW_LIMIT) })}
+                  </span>
+                )}
+                {editable && !data.truncated && (data.lossy || mixedEol) && (
+                  <span className="text-amber-600 dark:text-amber-400">
+                    {" · "}
+                    {t(data.lossy ? "sftp.previewNotUtf8ReadOnly" : "sftp.previewMixedEolReadOnly")}
                   </span>
                 )}
               </span>

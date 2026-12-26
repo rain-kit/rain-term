@@ -15,6 +15,7 @@ import {
   type ConnColor,
 } from "../lib/format";
 import { t, useI18n } from "../lib/i18n";
+import { isEnter } from "../lib/reconnectKey";
 import { useAccounts, useConns, useKeys, useSettings, useToast } from "../lib/store";
 import type { AccountAuth, AccountView, ConnKind, ConnView, RdpResolution, SaveConnReq, SftpSudo } from "../lib/types";
 import { accountAllows, AccountEditor } from "./AccountsPanel";
@@ -391,7 +392,7 @@ export default function ConnEditor({
   };
 
   const onEnter = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter") submit();
+    if (isEnter(e)) submit();
   };
 
   return (

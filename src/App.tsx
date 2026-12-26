@@ -24,24 +24,24 @@ export default function App() {
     return () => window.removeEventListener("keydown", fn, true);
   }, []);
 
-  // 设置页按 Esc 回到终端；对话框和快速连接自己处理 Esc。
+  // 设置页按 Esc 回到终端；对话框和快速连接自己处理 Esc，刚被它们用掉的也不算。
   useEffect(() => {
     if (view !== "settings") return;
     const fn = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || quick) return;
+      if (e.key !== "Escape" || e.defaultPrevented) return;
       if (document.querySelector('[role="dialog"]')) return;
       setView("terminal");
     };
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
-  }, [view, quick]);
+  }, [view]);
 
   return (
     <div className="flex h-full flex-col" onContextMenu={(e) => import.meta.env.PROD && e.preventDefault()}>
       <TopBar view={view} onChange={setView} />
       {/* 打开设置时终端只隐藏不卸载，打开的标签页保持不变。 */}
       <div className={cx("flex min-h-0 flex-1", view !== "terminal" && "hidden")}>
-        <Terminal quickConnect={quick} onQuickConnectClose={() => setQuick(false)} onShow={() => setView("terminal")} />
+        <Terminal visible={view === "terminal"} quickConnect={quick} onQuickConnectClose={() => setQuick(false)} onShow={() => setView("terminal")} />
       </div>
       {view === "settings" && (
         <main className="flex min-h-0 flex-1 flex-col">
