@@ -58,4 +58,4 @@ Rain Term：基于 Tauri 2 的 SSH / 远程桌面客户端（多标签终端、R
 ## 改动后的检查
 
 - 前端：`npx tsc --noEmit`
-- 后端：在 `src-tauri` 下运行 `cargo test`，编译不能有警告
+- 后端：在 `src-tauri` 下运行 `cargo fmt` 格式化代码，再运行 `cargo test`，编译不能有警告

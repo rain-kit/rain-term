@@ -93,26 +93,44 @@ impl Proxy {
         let auth = if self.user.is_empty() {
             String::new()
         } else {
-            format!("{}:{}@", encode_userinfo(&self.user), encode_userinfo(&self.pass))
+            format!(
+                "{}:{}@",
+                encode_userinfo(&self.user),
+                encode_userinfo(&self.pass)
+            )
         };
         format!("{scheme}://{auth}{}", self.addr())
     }
 
     /// 连接代理并请求它连到 host:port，返回可以直接收发目标数据的 TCP 连接。timeout 包括连接代理和握手。
-    pub async fn connect(&self, host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Msg> {
+    pub async fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<TcpStream, Msg> {
         let proxy = self.addr();
         let addr = join_host_port(host, port);
         let dial = async {
             let mut tcp = TcpStream::connect((self.host.as_str(), self.port))
                 .await
-                .map_err(|e| msg!("err.proxy.connectFailed", "连接代理 {proxy} 失败", proxy).with_cause(e))?;
+                .map_err(|e| {
+                    msg!("err.proxy.connectFailed", "连接代理 {proxy} 失败", proxy).with_cause(e)
+                })?;
             let _ = tcp.set_nodelay(true);
-            self.handshake(&mut tcp, host, port).await.map_err(|f| self.describe(f, &addr))?;
+            self.handshake(&mut tcp, host, port)
+                .await
+                .map_err(|f| self.describe(f, &addr))?;
             Ok(tcp)
         };
         match tokio::time::timeout(timeout, dial).await {
             Ok(r) => r,
-            Err(_) => Err(msg!("err.proxy.timeout", "经代理 {proxy} 连接 {addr} 超时", proxy, addr)),
+            Err(_) => Err(msg!(
+                "err.proxy.timeout",
+                "经代理 {proxy} 连接 {addr} 超时",
+                proxy,
+                addr
+            )),
         }
     }
 
@@ -129,9 +147,22 @@ impl Proxy {
     fn describe(&self, f: Fail, addr: &str) -> Msg {
         let proxy = self.addr();
         match f {
-            Fail::Io(e) => msg!("err.proxy.handshakeFailed", "与代理 {proxy} 握手失败", proxy).with_cause(e),
-            Fail::AuthRequired => msg!("err.proxy.authRequired", "代理 {proxy} 要求用户名和密码", proxy),
-            Fail::AuthFailed => msg!("err.proxy.authFailed", "代理 {proxy} 认证失败，请检查用户名和密码", proxy),
+            Fail::Io(e) => msg!(
+                "err.proxy.handshakeFailed",
+                "与代理 {proxy} 握手失败",
+                proxy
+            )
+            .with_cause(e),
+            Fail::AuthRequired => msg!(
+                "err.proxy.authRequired",
+                "代理 {proxy} 要求用户名和密码",
+                proxy
+            ),
+            Fail::AuthFailed => msg!(
+                "err.proxy.authFailed",
+                "代理 {proxy} 认证失败，请检查用户名和密码",
+                proxy
+            ),
             Fail::Rejected(reason) => msg!(
                 "err.proxy.rejected",
                 "代理 {proxy} 无法连接到 {addr}：{reason}",
@@ -139,7 +170,11 @@ impl Proxy {
                 addr,
                 reason
             ),
-            Fail::BadResponse => msg!("err.proxy.badResponse", "代理 {proxy} 的响应无法识别", proxy),
+            Fail::BadResponse => msg!(
+                "err.proxy.badResponse",
+                "代理 {proxy} 的响应无法识别",
+                proxy
+            ),
         }
     }
 }
@@ -164,7 +199,8 @@ where
     if user.is_empty() {
         s.write_all(&[VERSION, 1, METHOD_NONE]).await?;
     } else {
-        s.write_all(&[VERSION, 2, METHOD_NONE, METHOD_USER_PASS]).await?;
+        s.write_all(&[VERSION, 2, METHOD_NONE, METHOD_USER_PASS])
+            .await?;
     }
     let mut resp = [0u8; 2];
     s.read_exact(&mut resp).await?;
@@ -253,7 +289,13 @@ fn socks_reason(code: u8) -> Msg {
     }
 }
 
-async fn http_connect<S>(s: &mut S, user: &str, pass: &str, host: &str, port: u16) -> Result<(), Fail>
+async fn http_connect<S>(
+    s: &mut S,
+    user: &str,
+    pass: &str,
+    host: &str,
+    port: u16,
+) -> Result<(), Fail>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -295,7 +337,11 @@ where
         407 => Err(Fail::AuthFailed),
         _ => {
             let status = line[ver.len()..].trim().to_string();
-            Err(Fail::Rejected(msg!("err.proxy.httpStatus", "HTTP {status}", status)))
+            Err(Fail::Rejected(msg!(
+                "err.proxy.httpStatus",
+                "HTTP {status}",
+                status
+            )))
         }
     }
 }
@@ -325,11 +371,23 @@ mod tests {
     async fn socks5_with_password_and_domain() {
         let (mut client, mut server) = tokio::io::duplex(1024);
         let srv = tokio::spawn(async move {
-            assert_eq!(read_n(&mut server, 4).await, [VERSION, 2, METHOD_NONE, METHOD_USER_PASS]);
-            server.write_all(&[VERSION, METHOD_USER_PASS]).await.unwrap();
-            assert_eq!(read_n(&mut server, 5).await, [USER_PASS_VERSION, 1, b'u', 1, b'p']);
+            assert_eq!(
+                read_n(&mut server, 4).await,
+                [VERSION, 2, METHOD_NONE, METHOD_USER_PASS]
+            );
+            server
+                .write_all(&[VERSION, METHOD_USER_PASS])
+                .await
+                .unwrap();
+            assert_eq!(
+                read_n(&mut server, 5).await,
+                [USER_PASS_VERSION, 1, b'u', 1, b'p']
+            );
             server.write_all(&[USER_PASS_VERSION, 0]).await.unwrap();
-            assert_eq!(read_n(&mut server, 5).await, [VERSION, CMD_CONNECT, 0, ATYP_DOMAIN, 8]);
+            assert_eq!(
+                read_n(&mut server, 5).await,
+                [VERSION, CMD_CONNECT, 0, ATYP_DOMAIN, 8]
+            );
             assert_eq!(read_n(&mut server, 8).await, b"host.com");
             assert_eq!(read_n(&mut server, 2).await, 22u16.to_be_bytes());
             server
@@ -340,13 +398,21 @@ mod tests {
         });
         let p = proxy(ProxyKind::Socks5, "u", "p");
         assert!(p.handshake(&mut client, "host.com", 22).await.is_ok());
-        assert_eq!(read_n(&mut client, 14).await, b"SSH-2.0-test\r\n", "握手后的数据原样留给调用方");
+        assert_eq!(
+            read_n(&mut client, 14).await,
+            b"SSH-2.0-test\r\n",
+            "握手后的数据原样留给调用方"
+        );
         srv.await.unwrap();
     }
 
     #[tokio::test]
     async fn socks5_without_auth_and_ip_targets() {
-        for (host, atyp, len) in [("10.1.2.3", ATYP_IPV4, 4), ("::1", ATYP_IPV6, 16), ("[::1]", ATYP_IPV6, 16)] {
+        for (host, atyp, len) in [
+            ("10.1.2.3", ATYP_IPV4, 4),
+            ("::1", ATYP_IPV6, 16),
+            ("[::1]", ATYP_IPV6, 16),
+        ] {
             let (mut client, mut server) = tokio::io::duplex(1024);
             let srv = tokio::spawn(async move {
                 assert_eq!(read_n(&mut server, 3).await, [VERSION, 1, METHOD_NONE]);
@@ -371,21 +437,33 @@ mod tests {
         let (mut client, mut server) = tokio::io::duplex(1024);
         tokio::spawn(async move {
             read_n(&mut server, 3).await;
-            server.write_all(&[VERSION, METHOD_NO_ACCEPTABLE]).await.unwrap();
+            server
+                .write_all(&[VERSION, METHOD_NO_ACCEPTABLE])
+                .await
+                .unwrap();
         });
         let p = proxy(ProxyKind::Socks5, "", "");
-        assert!(matches!(p.handshake(&mut client, "h", 22).await, Err(Fail::AuthRequired)));
+        assert!(matches!(
+            p.handshake(&mut client, "h", 22).await,
+            Err(Fail::AuthRequired)
+        ));
 
         // 密码错误。
         let (mut client, mut server) = tokio::io::duplex(1024);
         tokio::spawn(async move {
             read_n(&mut server, 4).await;
-            server.write_all(&[VERSION, METHOD_USER_PASS]).await.unwrap();
+            server
+                .write_all(&[VERSION, METHOD_USER_PASS])
+                .await
+                .unwrap();
             read_n(&mut server, 5).await;
             server.write_all(&[USER_PASS_VERSION, 1]).await.unwrap();
         });
         let p = proxy(ProxyKind::Socks5, "u", "x");
-        assert!(matches!(p.handshake(&mut client, "h", 22).await, Err(Fail::AuthFailed)));
+        assert!(matches!(
+            p.handshake(&mut client, "h", 22).await,
+            Err(Fail::AuthFailed)
+        ));
 
         // 代理连不上目标。
         let (mut client, mut server) = tokio::io::duplex(1024);
@@ -393,7 +471,10 @@ mod tests {
             read_n(&mut server, 3).await;
             server.write_all(&[VERSION, METHOD_NONE]).await.unwrap();
             read_n(&mut server, 4 + 1 + 1 + 2).await;
-            server.write_all(&[VERSION, 0x05, 0, ATYP_IPV4, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            server
+                .write_all(&[VERSION, 0x05, 0, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
         });
         let p = proxy(ProxyKind::Socks5, "", "");
         match p.handshake(&mut client, "h", 22).await {
@@ -472,7 +553,10 @@ mod tests {
             let _ = server.write_all(&junk).await;
         });
         let p = proxy(ProxyKind::Http, "", "");
-        assert!(matches!(p.handshake(&mut client, "h", 22).await, Err(Fail::BadResponse)));
+        assert!(matches!(
+            p.handshake(&mut client, "h", 22).await,
+            Err(Fail::BadResponse)
+        ));
     }
 
     #[tokio::test]
@@ -484,7 +568,10 @@ mod tests {
         };
         let mut p = proxy(ProxyKind::Socks5, "", "");
         p.port = port;
-        let err = p.connect("h", 22, Duration::from_secs(5)).await.unwrap_err();
+        let err = p
+            .connect("h", 22, Duration::from_secs(5))
+            .await
+            .unwrap_err();
         assert_eq!(err.i18n, "err.proxy.connectFailed");
     }
 
@@ -504,7 +591,10 @@ mod tests {
         });
         let mut p = proxy(ProxyKind::Http, "", "");
         p.port = port;
-        let mut s = p.connect("example.com", 22, Duration::from_secs(5)).await.unwrap();
+        let mut s = p
+            .connect("example.com", 22, Duration::from_secs(5))
+            .await
+            .unwrap();
         assert_eq!(read_n(&mut s, 5).await, b"hello");
     }
 

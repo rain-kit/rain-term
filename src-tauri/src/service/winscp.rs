@@ -36,11 +36,18 @@ pub(crate) fn load_file(path: &Path, import_key: &mut ImportKey) -> Result<Vec<C
 /// 读取本机保存的站点：先读注册表，没有时读 `%APPDATA%\WinSCP.ini`（WinSCP 设置为保存到 INI 文件时的默认位置）。
 #[cfg(windows)]
 pub(crate) fn load_local(import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg> {
-    let keys: Vec<RegKey> = REGISTRY.iter().filter_map(|k| regfile::export(k)).flatten().collect();
+    let keys: Vec<RegKey> = REGISTRY
+        .iter()
+        .filter_map(|k| regfile::export(k))
+        .flatten()
+        .collect();
     if keys.iter().any(|k| k.child_of("Sessions").is_some()) {
         return Ok(from_keys(&keys, import_key));
     }
-    match dirs::config_dir().map(|d| d.join("WinSCP.ini")).filter(|p| p.is_file()) {
+    match dirs::config_dir()
+        .map(|d| d.join("WinSCP.ini"))
+        .filter(|p| p.is_file())
+    {
         Some(ini) => load_file(&ini, import_key),
         None => Err(sessions::no_local()),
     }
@@ -57,7 +64,8 @@ fn ini(text: &str) -> Option<Vec<RegKey>> {
                 values: Vec::new(),
             });
         } else if let (Some((k, v)), Some(key)) = (line.split_once('='), keys.last_mut()) {
-            key.values.push((k.trim().to_string(), regfile::unmunge(v.trim())));
+            key.values
+                .push((k.trim().to_string(), regfile::unmunge(v.trim())));
         }
     }
     (!keys.is_empty()).then_some(keys)
@@ -74,18 +82,30 @@ struct Tunnel {
 
 fn from_keys(keys: &[RegKey], import_key: &mut ImportKey) -> Vec<Connection> {
     let master = keys.iter().any(|k| {
-        k.path.to_ascii_lowercase().ends_with(r"configuration\security") && k.num("UseMasterPassword").unwrap_or(0) != 0
+        k.path
+            .to_ascii_lowercase()
+            .ends_with(r"configuration\security")
+            && k.num("UseMasterPassword").unwrap_or(0) != 0
     });
     let password = |k: &RegKey, name: &str, user: &str, host: &str| {
-        if master { String::new() } else { decrypt_password(k.get(name), &format!("{user}{host}")).unwrap_or_default() }
+        if master {
+            String::new()
+        } else {
+            decrypt_password(k.get(name), &format!("{user}{host}")).unwrap_or_default()
+        }
     };
     let mut conns = Vec::new();
     let mut tunnels = Vec::new();
     for (i, k) in keys.iter().enumerate() {
-        let Some(name) = k.child_of("Sessions") else { continue };
+        let Some(name) = k.child_of("Sessions") else {
+            continue;
+        };
         let full = regfile::unmunge(name);
         let host = k.get("HostName").trim();
-        if full == "Default Settings" || host.is_empty() || !SSH_PROTOCOLS.contains(&k.num("FSProtocol").unwrap_or(1)) {
+        if full == "Default Settings"
+            || host.is_empty()
+            || !SSH_PROTOCOLS.contains(&k.num("FSProtocol").unwrap_or(1))
+        {
             continue;
         }
         let (group, name) = match full.rsplit_once('/') {
@@ -147,7 +167,9 @@ fn decrypt_password(hex: &str, key: &str) -> Option<String> {
         .chars()
         .map(|c| c.to_digit(16).map(|d| d as u8))
         .collect::<Option<_>>()?;
-    let mut bytes = nibbles.chunks_exact(2).map(|p| !(((p[0] << 4) | p[1]) ^ MAGIC));
+    let mut bytes = nibbles
+        .chunks_exact(2)
+        .map(|p| !(((p[0] << 4) | p[1]) ^ MAGIC));
     let flag = bytes.next()?;
     let len = if flag == FLAG {
         bytes.next()?;
@@ -158,7 +180,11 @@ fn decrypt_password(hex: &str, key: &str) -> Option<String> {
     let skip = bytes.next()?;
     let mut bytes = bytes.skip(skip as usize);
     let plain: Vec<u8> = (0..len).map(|_| bytes.next()).collect::<Option<_>>()?;
-    let plain = if flag == FLAG { plain.strip_prefix(key.as_bytes())? } else { &plain[..] };
+    let plain = if flag == FLAG {
+        plain.strip_prefix(key.as_bytes())?
+    } else {
+        &plain[..]
+    };
     Some(String::from_utf8_lossy(plain).into_owned())
 }
 
@@ -180,8 +206,14 @@ pub(super) mod tests {
 
     #[test]
     fn decrypts_passwords() {
-        assert_eq!(decrypt_password(&encrypt("p@ss 中", "rootexample.com"), "rootexample.com").unwrap(), "p@ss 中");
-        assert!(decrypt_password(&encrypt("x", "a"), "b").is_none(), "前缀对不上");
+        assert_eq!(
+            decrypt_password(&encrypt("p@ss 中", "rootexample.com"), "rootexample.com").unwrap(),
+            "p@ss 中"
+        );
+        assert!(
+            decrypt_password(&encrypt("x", "a"), "b").is_none(),
+            "前缀对不上"
+        );
         assert!(decrypt_password("zz", "").is_none());
         assert!(decrypt_password("", "").is_none());
     }
@@ -199,14 +231,22 @@ Tunnel=1\nTunnelHostName=gw.example.com\nTunnelUserName=ops\nTunnelPassword={}\n
             encrypt("gwpass", "opsgw.example.com"),
         );
         let keys = ini(&text).unwrap();
-        let conns = from_keys(&keys, &mut |p: &str| (p == r"C:\keys\id.ppk").then(|| "k1".into()));
+        let conns = from_keys(&keys, &mut |p: &str| {
+            (p == r"C:\keys\id.ppk").then(|| "k1".into())
+        });
         let names: Vec<_> = conns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Web A", "scp", "ops@gw.example.com"]);
         let web = &conns[0];
         assert_eq!((web.group.as_str(), web.note.as_str()), ("Prod", "主站"));
         let p = ssh_of(web);
-        assert_eq!((p.host.as_str(), p.port, p.user.as_str()), ("10.0.0.1", 2222, "root"));
-        assert_eq!((p.auth, p.key_id.as_str(), p.init_dir.as_str()), (AuthType::Key, "k1", "/srv/www"));
+        assert_eq!(
+            (p.host.as_str(), p.port, p.user.as_str()),
+            ("10.0.0.1", 2222, "root")
+        );
+        assert_eq!(
+            (p.auth, p.key_id.as_str(), p.init_dir.as_str()),
+            (AuthType::Key, "k1", "/srv/www")
+        );
         assert_eq!(p.password, "secret");
         let gw = &conns[2];
         assert_eq!(web.jump_ref(), Some(gw.id.as_str()));
@@ -214,7 +254,10 @@ Tunnel=1\nTunnelHostName=gw.example.com\nTunnelUserName=ops\nTunnelPassword={}\n
 
         let master = format!("[Configuration\\Security]\nUseMasterPassword=1\n{text}");
         let conns = from_keys(&ini(&master).unwrap(), &mut |_: &str| None);
-        assert!(conns.iter().all(|c| ssh_of(c).password.is_empty()), "设置了主密码时不导入密码");
+        assert!(
+            conns.iter().all(|c| ssh_of(c).password.is_empty()),
+            "设置了主密码时不导入密码"
+        );
         assert!(ini("hello").is_none());
     }
 
@@ -228,7 +271,9 @@ Tunnel=1\nTunnelHostName=gw.example.com\nTunnelUserName=ops\nTunnelPassword={}\n
             encrypt("pw", "meexample.com")
         );
         let keys: Vec<RegKey> = regfile::parse(&text).unwrap();
-        let conns = from_keys(&keys, &mut |p: &str| (p == r"C:\keys\a%20b.ppk").then(|| "k".into()));
+        let conns = from_keys(&keys, &mut |p: &str| {
+            (p == r"C:\keys\a%20b.ppk").then(|| "k".into())
+        });
         assert_eq!(conns.len(), 1);
         assert_eq!(conns[0].name, "My Site");
         assert_eq!(ssh_of(&conns[0]).key_id, "k", "注册表里的值不转义");

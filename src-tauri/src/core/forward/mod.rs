@@ -137,7 +137,12 @@ pub struct Server {
 impl Server {
     pub fn new(opts: Options) -> Arc<Self> {
         let sem = (opts.max_conns > 0).then(|| Arc::new(Semaphore::new(opts.max_conns)));
-        Arc::new(Server { opts, cancel: CancellationToken::new(), tracker: TaskTracker::new(), sem })
+        Arc::new(Server {
+            opts,
+            cancel: CancellationToken::new(),
+            tracker: TaskTracker::new(),
+            sem,
+        })
     }
 
     /// 在后台接收 listener 上的连接，直到 close。
@@ -158,7 +163,8 @@ impl Server {
                     }
                     Err(e) => {
                         // 句柄耗尽等临时错误：退避后继续，避免空转。
-                        backoff = (backoff * 2).clamp(Duration::from_millis(5), Duration::from_secs(1));
+                        backoff =
+                            (backoff * 2).clamp(Duration::from_millis(5), Duration::from_secs(1));
                         warn!(tunnel = %srv.opts.name, err = %e, "accept 失败");
                         tokio::select! {
                             _ = srv.cancel.cancelled() => return,
@@ -171,7 +177,12 @@ impl Server {
     }
 
     /// 处理一条已建立的连接（本机监听接入的 TCP，或远程转发时服务器开过来的通道）。
-    pub fn handle(self: &Arc<Self>, stream: BoxStream, client: String, client_addr: Option<SocketAddr>) {
+    pub fn handle(
+        self: &Arc<Self>,
+        stream: BoxStream,
+        client: String,
+        client_addr: Option<SocketAddr>,
+    ) {
         if self.cancel.is_cancelled() {
             return;
         }
@@ -204,9 +215,17 @@ impl Server {
         self.tracker.wait().await;
     }
 
-    async fn serve_conn(&self, stream: BoxStream, client: String, addr: Option<SocketAddr>, kill: CancellationToken) {
+    async fn serve_conn(
+        &self,
+        stream: BoxStream,
+        client: String,
+        addr: Option<SocketAddr>,
+        kill: CancellationToken,
+    ) {
         if let Some((host, port)) = self.opts.target.clone() {
-            return self.serve_fixed(stream, client, addr, host, port, kill).await;
+            return self
+                .serve_fixed(stream, client, addr, host, port, kill)
+                .await;
         }
         let mut c = BufReader::new(stream);
         let first = match tokio::time::timeout(self.opts.handshake_timeout, c.fill_buf()).await {
@@ -222,12 +241,30 @@ impl Server {
         }
     }
 
-    fn open_conn(&self, proto: &'static str, client: &str, target: &str, kill: CancellationToken) -> Conn {
-        self.opts.stats.open(proto, client, target, move || kill.cancel())
+    fn open_conn(
+        &self,
+        proto: &'static str,
+        client: &str,
+        target: &str,
+        kill: CancellationToken,
+    ) -> Conn {
+        self.opts
+            .stats
+            .open(proto, client, target, move || kill.cancel())
     }
 
-    async fn dial(&self, host: &str, port: u16, addr: Option<SocketAddr>) -> Result<BoxStream, DialError> {
-        match tokio::time::timeout(self.opts.dial_timeout, (self.opts.dial)(host.to_string(), port, addr)).await {
+    async fn dial(
+        &self,
+        host: &str,
+        port: u16,
+        addr: Option<SocketAddr>,
+    ) -> Result<BoxStream, DialError> {
+        match tokio::time::timeout(
+            self.opts.dial_timeout,
+            (self.opts.dial)(host.to_string(), port, addr),
+        )
+        .await
+        {
             Ok(r) => r,
             Err(_) => Err(DialError::Timeout),
         }
@@ -260,16 +297,30 @@ impl Server {
                 return;
             }
         };
-        let r = relay(stream, dst, &conn, self.opts.idle_timeout, self.opts.ssh_client).await;
+        let r = relay(
+            stream,
+            dst,
+            &conn,
+            self.opts.idle_timeout,
+            self.opts.ssh_client,
+        )
+        .await;
         self.finish(conn, &target, r);
     }
 
-    async fn serve_socks5(&self, mut c: BufReader<BoxStream>, client: String, addr: Option<SocketAddr>, kill: CancellationToken) {
+    async fn serve_socks5(
+        &self,
+        mut c: BufReader<BoxStream>,
+        client: String,
+        addr: Option<SocketAddr>,
+        kill: CancellationToken,
+    ) {
         let handshake = async {
             socks5::negotiate(&mut c, self.opts.auth.as_ref()).await?;
             socks5::read_request(&mut c).await
         };
-        let (host, port) = match tokio::time::timeout(self.opts.handshake_timeout, handshake).await {
+        let (host, port) = match tokio::time::timeout(self.opts.handshake_timeout, handshake).await
+        {
             Ok(Ok(t)) => t,
             Ok(Err(socks5::Socks5Error::Reply { code, msg })) => {
                 let _ = socks5::write_reply(&mut c, code).await;
@@ -302,8 +353,16 @@ impl Server {
         self.finish(conn, &target, r);
     }
 
-    async fn serve_http(&self, mut c: BufReader<BoxStream>, client: String, addr: Option<SocketAddr>, kill: CancellationToken) {
-        let head = match tokio::time::timeout(self.opts.handshake_timeout, http::read_head(&mut c)).await {
+    async fn serve_http(
+        &self,
+        mut c: BufReader<BoxStream>,
+        client: String,
+        addr: Option<SocketAddr>,
+        kill: CancellationToken,
+    ) {
+        let head = match tokio::time::timeout(self.opts.handshake_timeout, http::read_head(&mut c))
+            .await
+        {
             Ok(Ok(h)) => h,
             Ok(Err(e)) => {
                 debug!(tunnel = %self.opts.name, client = %client, err = %e, "HTTP 请求解析失败");
@@ -346,7 +405,8 @@ impl Server {
         // 普通 HTTP 代理请求：每个连接只转发一个请求，并要求上游在响应后关闭连接，
         // 这样不用解析响应就能确定边界；绝大多数 HTTPS 流量走 CONNECT，不受影响。
         let Some((host, port, path, authority)) = http::split_absolute_uri(&head.uri) else {
-            let _ = http::write_error(&mut c, 400, "Bad Request", "只支持绝对地址的 http:// 请求").await;
+            let _ = http::write_error(&mut c, 400, "Bad Request", "只支持绝对地址的 http:// 请求")
+                .await;
             return;
         };
         let target = join_host_port(&host, port);
@@ -376,7 +436,14 @@ impl Server {
             let _ = pipe(&mut cr, &mut dw, |n| conn.add_up(n), &act).await;
             std::future::pending::<()>().await
         };
-        let down = pipe_ahead(&mut dr, &mut cw, |n| conn.add_down(n), &act, &stop, Limits::default());
+        let down = pipe_ahead(
+            &mut dr,
+            &mut cw,
+            |n| conn.add_down(n),
+            &act,
+            &stop,
+            Limits::default(),
+        );
         let r: Result<(), RelayError> = tokio::select! {
             _ = up => Ok(()),
             r = down => r,

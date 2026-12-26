@@ -135,7 +135,10 @@ impl ConnService {
             .list()
             .inspect_err(|e| error!(err = %e, "读取连接列表失败"))?;
         let accounts = self.accounts.list().unwrap_or_default();
-        Ok(list.into_iter().map(|c| self.view_with(c, &accounts)).collect())
+        Ok(list
+            .into_iter()
+            .map(|c| self.view_with(c, &accounts))
+            .collect())
     }
 
     pub fn get(&self, id: &str) -> ApiResult<ConnView> {
@@ -192,10 +195,9 @@ impl ConnService {
             Err(e) => return Err(e),
         };
         if !a.scope.allows(c.kind()) {
-            return Err(error::CONN_INVALID.msg(msg!(
-                "err.conn.accountKind",
-                "所选用户不能用于这种连接"
-            )));
+            return Err(
+                error::CONN_INVALID.msg(msg!("err.conn.accountKind", "所选用户不能用于这种连接"))
+            );
         }
         c.apply_account(&a);
         if with_password {
@@ -226,14 +228,14 @@ impl ConnService {
             return Ok(());
         }
         if p.key_id.is_empty() {
-            return Err(error::CONN_INVALID.msg(msg!("err.conn.keyRequired", "私钥认证需要选择密钥")));
+            return Err(
+                error::CONN_INVALID.msg(msg!("err.conn.keyRequired", "私钥认证需要选择密钥"))
+            );
         }
         match self.keys.get(&p.key_id) {
             Ok(_) => Ok(()),
-            Err(e) if e.code == error::KEY_NOT_FOUND.0 => Err(error::CONN_INVALID.msg(msg!(
-                "err.conn.keyNotFound",
-                "所选密钥不存在，可能已被删除"
-            ))),
+            Err(e) if e.code == error::KEY_NOT_FOUND.0 => Err(error::CONN_INVALID
+                .msg(msg!("err.conn.keyNotFound", "所选密钥不存在，可能已被删除"))),
             Err(e) => Err(e),
         }
     }
@@ -379,7 +381,10 @@ impl ConnService {
         }
         let has_password = self.secrets.has(&c.id, secrets::PASSWORD);
         c.clear_secrets();
-        ConnView { conn: c, has_password }
+        ConnView {
+            conn: c,
+            has_password,
+        }
     }
 
     /// 新建（ID 为空）或修改连接。
@@ -545,7 +550,9 @@ impl ConnService {
         let mut import_key = |name: &str, text: &str, passphrase: &str| {
             self.keys
                 .add(name, text, passphrase)
-                .inspect_err(|e| warn!(key = name, err = %e.msg.text(), "FinalShell 私钥没能导入密钥管理"))
+                .inspect_err(
+                    |e| warn!(key = name, err = %e.msg.text(), "FinalShell 私钥没能导入密钥管理"),
+                )
                 .ok()
                 .map(|(k, _)| k.id)
         };
@@ -616,13 +623,17 @@ impl ConnService {
 
     /// 导入 WinSCP 的站点：path 是 WinSCP.ini 或 .reg 文件，为 None 时读本机保存的站点。没有设置主密码时一并导入密码。
     pub fn import_winscp(&self, path: Option<&Path>) -> ApiResult<usize> {
-        self.import_sessions("WinSCP", ImportSource::SessionsWithPasswords, |k| match path {
-            Some(path) => super::winscp::load_file(path, k),
-            #[cfg(windows)]
-            None => super::winscp::load_local(k),
-            #[cfg(not(windows))]
-            None => Err(super::sessions::no_local()),
-        })
+        self.import_sessions(
+            "WinSCP",
+            ImportSource::SessionsWithPasswords,
+            |k| match path {
+                Some(path) => super::winscp::load_file(path, k),
+                #[cfg(windows)]
+                None => super::winscp::load_local(k),
+                #[cfg(not(windows))]
+                None => Err(super::sessions::no_local()),
+            },
+        )
     }
 
     /// 导入 mRemoteNG 的 confCons.xml；没改过默认主密码时一并导入密码。
@@ -641,7 +652,9 @@ impl ConnService {
 
     /// 导入 WindTerm 的 user.sessions。
     pub fn import_windterm(&self, path: &Path) -> ApiResult<usize> {
-        self.import_sessions("WindTerm", ImportSource::Sessions, |k| super::windterm::load(path, k))
+        self.import_sessions("WindTerm", ImportSource::Sessions, |k| {
+            super::windterm::load(path, k)
+        })
     }
 
     /// 导入 electerm 导出的书签；书签里的私钥直接放进密钥管理。
@@ -649,7 +662,9 @@ impl ConnService {
         let mut import_key = |name: &str, text: &str, passphrase: &str| {
             self.keys
                 .add(name, text, passphrase)
-                .inspect_err(|e| warn!(key = name, err = %e.msg.text(), "electerm 私钥没能导入密钥管理"))
+                .inspect_err(
+                    |e| warn!(key = name, err = %e.msg.text(), "electerm 私钥没能导入密钥管理"),
+                )
                 .ok()
                 .map(|(k, _)| k.id)
         };
@@ -681,7 +696,8 @@ impl ConnService {
     }
 
     fn commit_import(&self, conns: Vec<Connection>, source: ImportSource) -> ApiResult<usize> {
-        self.commit_import_ids(conns, source).map(|(count, _)| count)
+        self.commit_import_ids(conns, source)
+            .map(|(count, _)| count)
     }
 
     /// 每个连接重新生成 ID，文件内的跳板机引用随之改为新 ID；任何一个连接无效时整体不导入。
@@ -787,7 +803,8 @@ impl ConnService {
             None => {
                 let proxy = self.proxy_for(c)?;
                 let begin = Instant::now();
-                let s = rdp::dial_tcp(&p.host, port, proxy.as_deref(), opts.timeout, &cancel).await?;
+                let s =
+                    rdp::dial_tcp(&p.host, port, proxy.as_deref(), opts.timeout, &cancel).await?;
                 (s, None, begin.elapsed())
             }
             Some(id) => {
@@ -805,14 +822,14 @@ impl ConnService {
                 (Box::new(s) as rdp::BoxStream, Some(conn.client), elapsed)
             }
         };
-        let target = RdpTarget::from_params(p, DEFAULT_RDP_WIDTH as u32, DEFAULT_RDP_HEIGHT as u32, 100);
+        let target =
+            RdpTarget::from_params(p, DEFAULT_RDP_WIDTH as u32, DEFAULT_RDP_HEIGHT as u32, 100);
         let r = rdp::probe(stream, &target, &opts, &cancel, Instant::now()).await;
         if let Some(j) = jump {
             j.close();
         }
-        let elapsed = r.inspect_err(
-            |e| warn!(conn = %c.name, err = %e, "测试远程桌面连接失败"),
-        )? + jump_elapsed;
+        let elapsed = r.inspect_err(|e| warn!(conn = %c.name, err = %e, "测试远程桌面连接失败"))?
+            + jump_elapsed;
         let elapsed_ms = elapsed.as_millis() as u64;
         info!(conn = %c.name, elapsed_ms, "测试远程桌面连接成功");
         Ok(TestResult {
@@ -1115,7 +1132,9 @@ mod tests {
         assert_eq!(p.key_data.trim(), text.trim());
         assert_eq!(p.key_passphrase, "pw");
         assert!(
-            !serde_json::to_string(&f.svc.list().unwrap()).unwrap().contains("PRIVATE KEY"),
+            !serde_json::to_string(&f.svc.list().unwrap())
+                .unwrap()
+                .contains("PRIVATE KEY"),
             "连接列表不带私钥"
         );
 
@@ -1168,7 +1187,10 @@ mod tests {
         assert_eq!(ssh_of(&v.conn).user, "ops", "用户名来自登录用户");
         assert!(!v.has_password, "选了登录用户时连接不保存自己的密码");
         let got = f.svc.resolve(&v.conn.id).unwrap();
-        assert_eq!((ssh_of(&got).user.as_str(), ssh_of(&got).password.as_str()), ("ops", "apw"));
+        assert_eq!(
+            (ssh_of(&got).user.as_str(), ssh_of(&got).password.as_str()),
+            ("ops", "apw")
+        );
 
         // 复制时不把登录用户的密码写进连接。
         f.svc.duplicate(&v.conn.id).unwrap();
@@ -1196,14 +1218,21 @@ mod tests {
                 ..Default::default()
             })
             .unwrap_err();
-        assert_eq!((err.code, err.msg.i18n), (error::ACCOUNT_IN_USE.0, "err.accountKindInUse"));
+        assert_eq!(
+            (err.code, err.msg.i18n),
+            (error::ACCOUNT_IN_USE.0, "err.accountKindInUse")
+        );
 
         // 改登录用户的用户名，连接跟着变。
         let mut renamed = ops.clone();
         renamed.user = "ops2".into();
         save_account(&f, renamed);
         assert_eq!(ssh_of(&f.svc.get(&v.conn.id).unwrap().conn).user, "ops2");
-        assert_eq!(ssh_of(&f.svc.resolve(&v.conn.id).unwrap()).password, "apw", "密码留空表示不修改");
+        assert_eq!(
+            ssh_of(&f.svc.resolve(&v.conn.id).unwrap()).password,
+            "apw",
+            "密码留空表示不修改"
+        );
 
         let err = f.svc.delete_account(&ops.id).unwrap_err();
         assert_eq!(err.code, error::ACCOUNT_IN_USE.0);
@@ -1250,10 +1279,17 @@ mod tests {
         let p = ssh_of(&got);
         assert_eq!(p.auth, AuthType::Key);
         assert_eq!(p.key_data.trim(), text.trim());
-        assert_eq!(f.svc.store.get(&v.conn.id).unwrap().key_ref(), None, "密钥跟着登录用户保存");
+        assert_eq!(
+            f.svc.store.get(&v.conn.id).unwrap().key_ref(),
+            None,
+            "密钥跟着登录用户保存"
+        );
 
         let err = f.svc.delete_key(&key.id).unwrap_err();
-        assert_eq!((err.code, err.msg.i18n), (error::KEY_IN_USE.0, "err.keyInUseByAccount"));
+        assert_eq!(
+            (err.code, err.msg.i18n),
+            (error::KEY_IN_USE.0, "err.keyInUseByAccount")
+        );
     }
 
     #[test]
@@ -1356,19 +1392,27 @@ mod tests {
         let plain = create(&f.svc, ssh("plain", "")).conn;
         let hops = |c: &Connection| {
             let c = f.svc.resolve(&c.id).unwrap();
-            f.svc.ssh_hops(&c, c.ssh_params().unwrap(), &DialSpec::default())
+            f.svc
+                .ssh_hops(&c, c.ssh_params().unwrap(), &DialSpec::default())
         };
 
         // 设置里没有启用代理时报错，参数带上设置了代理的那台（跳板机）。
         let err = hops(&b).err().unwrap();
         assert_eq!(err.msg.i18n, "err.conn.proxyNotConfigured");
-        assert_eq!(err.msg.params.get("id").map(|p| p.to_string()), Some(a.id.clone()));
+        assert_eq!(
+            err.msg.params.get("id").map(|p| p.to_string()),
+            Some(a.id.clone())
+        );
         assert!(hops(&plain).is_ok(), "不经代理的连接不受影响");
 
         enable_proxy(&f.svc);
         let h = hops(&b).unwrap();
         assert_eq!(h.len(), 2);
-        assert_eq!(h[0].opts.proxy.as_ref().map(|p| p.port), Some(7890), "跳板机经代理");
+        assert_eq!(
+            h[0].opts.proxy.as_ref().map(|p| p.port),
+            Some(7890),
+            "跳板机经代理"
+        );
         assert!(h[1].opts.proxy.is_none());
         assert!(hops(&a).unwrap()[0].opts.proxy.is_some());
         assert!(hops(&plain).unwrap()[0].opts.proxy.is_none());
@@ -1382,12 +1426,25 @@ mod tests {
         f.svc.use_direct(&a.id).unwrap();
         let got = f.svc.get(&a.id).unwrap();
         assert!(!got.conn.proxy());
-        assert_eq!((got.conn.name.as_str(), got.has_password), ("a", true), "其他设置不变");
-        assert_eq!(f.svc.use_direct("missing").unwrap_err().code, error::CONN_NOT_FOUND.0);
+        assert_eq!(
+            (got.conn.name.as_str(), got.has_password),
+            ("a", true),
+            "其他设置不变"
+        );
+        assert_eq!(
+            f.svc.use_direct("missing").unwrap_err().code,
+            error::CONN_NOT_FOUND.0
+        );
 
         let mut both = with_jump(with_proxy(ssh("x", "")), &a.id);
         both.id.clear();
-        let err = f.svc.save(SaveConnReq { conn: both, ..Default::default() }).unwrap_err();
+        let err = f
+            .svc
+            .save(SaveConnReq {
+                conn: both,
+                ..Default::default()
+            })
+            .unwrap_err();
         assert_eq!(err.msg.i18n, "err.conn.proxyWithJump");
     }
 
@@ -1477,9 +1534,15 @@ win=#91#4%10.0.0.3%3389%admin%
     #[test]
     fn import_mobaxterm_keys() {
         let f = fixture();
-        let key = write_file(&f, "id_moba", &keyfile::generate(KeyKind::Ed25519, "", "").unwrap());
+        let key = write_file(
+            &f,
+            "id_moba",
+            &keyfile::generate(KeyKind::Ed25519, "", "").unwrap(),
+        );
         let missing = f.dir.join("missing").display().to_string();
-        let session = |name: &str, host: &str, key: &str| format!("{name}=#109#0%{host}%22%root%%-1%-1%%%%%0%0%0%{key}\n");
+        let session = |name: &str, host: &str, key: &str| {
+            format!("{name}=#109#0%{host}%22%root%%-1%-1%%%%%0%0%0%{key}\n")
+        };
         let text = format!(
             "[Bookmarks]\n{}{}{}",
             session("a", "10.0.0.1", &key.display().to_string()),
@@ -1489,7 +1552,11 @@ win=#91#4%10.0.0.3%3389%admin%
         let path = write_file(&f, "keys.mxtsessions", &text);
         assert_eq!(f.svc.import_mobaxterm(&path).unwrap(), 3);
         let list = f.svc.list().unwrap();
-        let key_of = |name: &str| ssh_of(&list.iter().find(|v| v.conn.name == name).unwrap().conn).key_id.clone();
+        let key_of = |name: &str| {
+            ssh_of(&list.iter().find(|v| v.conn.name == name).unwrap().conn)
+                .key_id
+                .clone()
+        };
         let keys = f.svc.keys.list().unwrap();
         assert_eq!(keys.len(), 1, "同一个私钥文件只导入一次");
         assert_eq!(keys[0].name, "id_moba");
@@ -1501,8 +1568,16 @@ win=#91#4%10.0.0.3%3389%admin%
     #[test]
     fn import_session_sources_without_passwords() {
         let f = fixture();
-        let key = write_file(&f, "id_test", &keyfile::generate(KeyKind::Ed25519, "", "").unwrap());
-        let locked = write_file(&f, "id_locked", &keyfile::generate(KeyKind::Ed25519, "", "pw").unwrap());
+        let key = write_file(
+            &f,
+            "id_test",
+            &keyfile::generate(KeyKind::Ed25519, "", "").unwrap(),
+        );
+        let locked = write_file(
+            &f,
+            "id_locked",
+            &keyfile::generate(KeyKind::Ed25519, "", "pw").unwrap(),
+        );
         let (key, locked) = (key.display().to_string(), locked.display().to_string());
 
         let config = format!(
@@ -1517,7 +1592,11 @@ win=#91#4%10.0.0.3%3389%admin%
         let xdir = f.dir.join("xshell");
         std::fs::create_dir_all(xdir.join("组")).unwrap();
         std::fs::write(xdir.join("组").join("x1.xsh"), xsh).unwrap();
-        std::fs::write(xdir.join("t.xsh"), "[CONNECTION]\nProtocol=TELNET\nHost=10.0.1.2\n").unwrap();
+        std::fs::write(
+            xdir.join("t.xsh"),
+            "[CONNECTION]\nProtocol=TELNET\nHost=10.0.1.2\n",
+        )
+        .unwrap();
         assert_eq!(f.svc.import_xshell(&xdir).unwrap(), 1);
 
         let crt = "S:\"Protocol Name\"=SSH2\nS:\"Hostname\"=10.0.2.1\nS:\"Username\"=c\nS:\"Password V2\"=02:secret-crt\n";
@@ -1530,33 +1609,65 @@ win=#91#4%10.0.0.3%3389%admin%
         assert!(!raw.contains("secret"), "密码没有写进保存结果");
         let keys = f.svc.keys.list().unwrap();
         assert_eq!(keys.len(), 1, "带密码的私钥不导入，同一个文件只导入一次");
-        let conn = |name: &str| list.iter().find(|v| v.conn.name == name).unwrap().conn.clone();
+        let conn = |name: &str| {
+            list.iter()
+                .find(|v| v.conn.name == name)
+                .unwrap()
+                .conn
+                .clone()
+        };
         assert_eq!(ssh_of(&conn("jump")).key_id, keys[0].id);
         assert_eq!(ssh_of(&conn("x1")).key_id, keys[0].id);
         assert_eq!(conn("x1").group, "组");
         let db = conn("db");
-        assert_eq!((ssh_of(&db).auth, ssh_of(&db).user.as_str()), (AuthType::Password, "root"));
+        assert_eq!(
+            (ssh_of(&db).auth, ssh_of(&db).user.as_str()),
+            (AuthType::Password, "root")
+        );
         assert_eq!(db.jump_ref(), Some(conn("jump").id.as_str()));
 
         let empty = write_file(&f, "empty.ini", "");
-        assert_eq!(f.svc.import_securecrt(&empty).unwrap_err().msg.i18n, "err.import.invalidFile");
+        assert_eq!(
+            f.svc.import_securecrt(&empty).unwrap_err().msg.i18n,
+            "err.import.invalidFile"
+        );
         let only_tel = f.dir.join("tel");
         std::fs::create_dir_all(&only_tel).unwrap();
-        std::fs::write(only_tel.join("t.xsh"), "[CONNECTION]\nProtocol=TELNET\nHost=h\n").unwrap();
-        assert_eq!(f.svc.import_xshell(&only_tel).unwrap_err().msg.i18n, "err.import.empty");
+        std::fs::write(
+            only_tel.join("t.xsh"),
+            "[CONNECTION]\nProtocol=TELNET\nHost=h\n",
+        )
+        .unwrap();
+        assert_eq!(
+            f.svc.import_xshell(&only_tel).unwrap_err().msg.i18n,
+            "err.import.empty"
+        );
         let note = write_file(&f, "note.txt", "hello");
-        assert_eq!(f.svc.import_ssh_config(&note).unwrap_err().msg.i18n, "err.import.invalidFile");
+        assert_eq!(
+            f.svc.import_ssh_config(&note).unwrap_err().msg.i18n,
+            "err.import.invalidFile"
+        );
     }
 
     #[test]
     fn import_other_terminals_keeps_readable_passwords() {
         let f = fixture();
         let reg = "Windows Registry Editor Version 5.00\n\n[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\p1]\n\"HostName\"=\"root@10.0.3.1\"\n\"Protocol\"=\"ssh\"\n";
-        assert_eq!(f.svc.import_putty(Some(&write_file(&f, "putty.reg", reg))).unwrap(), 1);
+        assert_eq!(
+            f.svc
+                .import_putty(Some(&write_file(&f, "putty.reg", reg)))
+                .unwrap(),
+            1
+        );
 
         let pw = super::super::winscp::tests::encrypt("scp-secret", "u10.0.3.2");
         let ini = format!("[Sessions\\w1]\nHostName=10.0.3.2\nUserName=u\nPassword={pw}\n");
-        assert_eq!(f.svc.import_winscp(Some(&write_file(&f, "WinSCP.ini", &ini))).unwrap(), 1);
+        assert_eq!(
+            f.svc
+                .import_winscp(Some(&write_file(&f, "WinSCP.ini", &ini)))
+                .unwrap(),
+            1
+        );
 
         let key = keyfile::generate(KeyKind::Ed25519, "", "").unwrap();
         let bookmarks = serde_json::json!({
@@ -1574,15 +1685,28 @@ win=#91#4%10.0.0.3%3389%admin%
         assert!(!view("p1").has_password, "PuTTY 不保存密码");
         for (name, secret) in [("w1", "scp-secret"), ("e1", "et-secret")] {
             assert!(view(name).has_password, "{name}");
-            assert_eq!(ssh_of(&f.svc.resolve(&view(name).conn.id).unwrap()).password, secret);
+            assert_eq!(
+                ssh_of(&f.svc.resolve(&view(name).conn.id).unwrap()).password,
+                secret
+            );
         }
         let keys = f.svc.keys.list().unwrap();
         assert_eq!(keys.len(), 1);
-        assert_eq!(ssh_of(&view("e2").conn).key_id, keys[0].id, "书签里的私钥放进密钥管理");
+        assert_eq!(
+            ssh_of(&view("e2").conn).key_id,
+            keys[0].id,
+            "书签里的私钥放进密钥管理"
+        );
 
         let bad = write_file(&f, "bad.reg", "hello");
-        assert_eq!(f.svc.import_putty(Some(&bad)).unwrap_err().msg.i18n, "err.import.invalidFile");
-        assert_eq!(f.svc.import_mremoteng(&bad).unwrap_err().msg.i18n, "err.import.invalidFile");
+        assert_eq!(
+            f.svc.import_putty(Some(&bad)).unwrap_err().msg.i18n,
+            "err.import.invalidFile"
+        );
+        assert_eq!(
+            f.svc.import_mremoteng(&bad).unwrap_err().msg.i18n,
+            "err.import.invalidFile"
+        );
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::service::rdp::RdpService;
 use crate::service::session::SessionService;
 use crate::service::sftp::SftpService;
 use crate::service::traffic::{TrafficService, UsageStore};
-use crate::service::tunnel::{TunnelService, Tuning};
+use crate::service::tunnel::{Tuning, TunnelService};
 use crate::service::workspace::WorkspaceService;
 use crate::store::{ConnStore, TunnelStore};
 use crate::update::{self, Updater};

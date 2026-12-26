@@ -63,7 +63,9 @@ pub(super) fn parse(text: &str) -> Option<Vec<RegKey>> {
         let value = if let Some(s) = raw.strip_prefix('"') {
             quoted(s).map(|(v, _)| v)
         } else if let Some(hex) = raw.strip_prefix("dword:") {
-            u32::from_str_radix(hex.trim(), 16).ok().map(|n| n.to_string())
+            u32::from_str_radix(hex.trim(), 16)
+                .ok()
+                .map(|n| n.to_string())
         } else {
             continued = raw.ends_with('\\');
             None

@@ -28,8 +28,8 @@ use super::pool::{Client, ClientPool};
 use super::sftp_log::{FileLogSink, Follower};
 use crate::core::ssh::archive::{ArchiveError, Format, Job as ArchiveJob, Tools};
 use crate::core::ssh::du::DuEnd;
-use crate::core::ssh::{SshClient, SshError};
 use crate::core::ssh::sftp::{SudoError, describe, is_not_found};
+use crate::core::ssh::{SshClient, SshError};
 use crate::error::{self, ApiError, ApiResult};
 use crate::i18n::Msg;
 use crate::model::{AuthType, SshParams};
@@ -324,7 +324,9 @@ impl SftpService {
     ) -> ApiResult<Opened> {
         let conn = self.conns.resolve(conn_id)?;
         let p = conn.ssh_params().map_err(|m| error::CONN_INVALID.msg(m))?;
-        let sudo = opts.sudo.unwrap_or_else(|| p.sftp_sudo.enabled(global_sudo));
+        let sudo = opts
+            .sudo
+            .unwrap_or_else(|| p.sftp_sudo.enabled(global_sudo));
 
         // 复用的连接可能刚断开、还没被发现，这时重新连接再试一次。
         let mut retry = true;
@@ -453,7 +455,14 @@ impl SftpService {
             .filter(|(_, e)| e.kind == FileKind::Symlink)
             .map(|(i, e)| {
                 let (sftp, full) = (p.sftp.clone(), e.path.clone());
-                async move { (i, sftp.metadata(full).await.is_ok_and(|m| m.file_type().is_dir())) }
+                async move {
+                    (
+                        i,
+                        sftp.metadata(full)
+                            .await
+                            .is_ok_and(|m| m.file_type().is_dir()),
+                    )
+                }
             })
             .collect();
         for (i, dir) in concurrent(links, META_CONCURRENCY).await {
@@ -736,10 +745,8 @@ impl SftpService {
                 .await
                 .unwrap_or_else(|_| path.clone());
             if is_within(&dest, path) || is_within(&real_dest, &real) {
-                return Err(error::SFTP_FAILED.msg(msg!(
-                    "err.archive.destInside",
-                    "不能放在要压缩的文件夹里"
-                )));
+                return Err(error::SFTP_FAILED
+                    .msg(msg!("err.archive.destInside", "不能放在要压缩的文件夹里")));
             }
         }
         let file = format!("{name}.{}", format.ext());
@@ -821,7 +828,10 @@ impl SftpService {
         let follower = Follower::open(p.sftp.clone(), path, tail, sink).await?;
         let lid = new_id();
         let cancel = CancellationToken::new();
-        self.logs.lock().unwrap().insert(lid.clone(), cancel.clone());
+        self.logs
+            .lock()
+            .unwrap()
+            .insert(lid.clone(), cancel.clone());
         debug!(conn = %p.conn_name, path, log = %lid, "开始跟随文件日志");
 
         let (svc, log_id, path) = (self.clone(), lid.clone(), path.to_string());
@@ -942,7 +952,11 @@ fn archive_failed(direction: Direction, dst: &str, e: ArchiveError) -> Msg {
             } else {
                 msg!("err.archive.extractFailed", "解压失败")
             };
-            if cause.is_empty() { m } else { m.with_cause(cause) }
+            if cause.is_empty() {
+                m
+            } else {
+                m.with_cause(cause)
+            }
         }
         ArchiveError::Ssh(e) => e.msg(),
     }
@@ -1053,10 +1067,7 @@ struct Head {
 async fn read_head(sftp: &SftpSession, path: &str) -> ApiResult<Head> {
     let meta = sftp.metadata(path).await.map_err(|e| failed(path, &e))?;
     if !meta.file_type().is_file() {
-        return Err(error::SFTP_FAILED.msg(on_path(
-            path,
-            msg!("err.sftp.notFile", "不是普通文件"),
-        )));
+        return Err(error::SFTP_FAILED.msg(on_path(path, msg!("err.sftp.notFile", "不是普通文件"))));
     }
     let mut file = sftp.open(path).await.map_err(|e| failed(path, &e))?;
     let mut buf = Vec::new();
@@ -1137,9 +1148,10 @@ fn own_partial(cur: &[u8], r: &SaveRetry) -> bool {
     r.tried.iter().any(|t| t.as_bytes().starts_with(cur))
         || (!r.tried.is_empty()
             && cur.len() >= base.len()
-            && cur.iter().enumerate().all(|(i, b)| {
-                at(base, i, b) || r.tried.iter().any(|t| at(t.as_bytes(), i, b))
-            }))
+            && cur
+                .iter()
+                .enumerate()
+                .all(|(i, b)| at(base, i, b) || r.tried.iter().any(|t| at(t.as_bytes(), i, b))))
 }
 
 /// 面板打开时进入的目录。
@@ -1343,7 +1355,11 @@ where
 type RemoveErr = Option<(String, SftpError)>;
 
 /// 删除文件或目录（递归），失败时返回出错的路径。符号链接只删链接本身。
-async fn remove_tree(sftp: Arc<SftpSession>, path: String, cancel: CancellationToken) -> Result<(), RemoveErr> {
+async fn remove_tree(
+    sftp: Arc<SftpSession>,
+    path: String,
+    cancel: CancellationToken,
+) -> Result<(), RemoveErr> {
     let meta = sftp
         .symlink_metadata(path.as_str())
         .await
@@ -1612,15 +1628,17 @@ async fn run(ctx: &Arc<Ctx>, job: &Job) -> Result<(), Option<Msg>> {
                 });
                 try_concurrent(mkdirs, META_CONCURRENCY, &job.cancel).await?;
             }
-            let files = batches(plan.files, |d| d.to_lowercase()).into_iter().map(|b| {
-                let ctx = ctx.clone();
-                async move {
-                    for f in b {
-                        upload_file(&ctx, f).await?;
+            let files = batches(plan.files, |d| d.to_lowercase())
+                .into_iter()
+                .map(|b| {
+                    let ctx = ctx.clone();
+                    async move {
+                        for f in b {
+                            upload_file(&ctx, f).await?;
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-            });
+                });
             try_concurrent(files, FILE_CONCURRENCY, &job.cancel).await
         }
         Direction::Download => {
@@ -1690,7 +1708,10 @@ impl<S, D> Plan<S, D> {
 
 /// 按目标路径分组，不撞名的各成一组。本地文件系统不区分大小写时，远程的 README 和 readme
 /// 会写到同一个文件，撞名的放在一组按顺序传，结果和逐个传时一样是后传的覆盖先传的。
-fn batches<S, D>(files: Vec<FileItem<S, D>>, key: impl Fn(&D) -> String) -> Vec<Vec<FileItem<S, D>>> {
+fn batches<S, D>(
+    files: Vec<FileItem<S, D>>,
+    key: impl Fn(&D) -> String,
+) -> Vec<Vec<FileItem<S, D>>> {
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut out: Vec<Vec<FileItem<S, D>>> = Vec::new();
     for f in files {
@@ -1756,7 +1777,11 @@ fn walk_local<'a>(
 }
 
 /// 下载清单：远程 src 下载到本地 dst。并发读取各级子目录；目录里的符号链接只跟随指向文件的。
-async fn plan_download(sftp: Arc<SftpSession>, src: &str, dst: &Path) -> Result<Plan<String, PathBuf>, Msg> {
+async fn plan_download(
+    sftp: Arc<SftpSession>,
+    src: &str,
+    dst: &Path,
+) -> Result<Plan<String, PathBuf>, Msg> {
     let meta = sftp.metadata(src).await.map_err(|e| remote_err(src, &e))?;
     let mut plan = Plan::new();
     if !meta.file_type().is_dir() {
@@ -1962,7 +1987,10 @@ mod tests {
 
     #[test]
     fn archive_paths() {
-        assert_eq!(normalize_remote("/a//b/./c/../d/").as_deref(), Some("/a/b/d"));
+        assert_eq!(
+            normalize_remote("/a//b/./c/../d/").as_deref(),
+            Some("/a/b/d")
+        );
         assert_eq!(normalize_remote("/..").as_deref(), Some("/"));
         assert_eq!(normalize_remote("a/b"), None, "只接受绝对路径");
         assert_eq!(parent_remote("/a/b"), "/a");
@@ -1988,13 +2016,28 @@ mod tests {
 
     #[test]
     fn decode_preview_text() {
-        assert_eq!(decode_text(b"a: 1\n".to_vec(), false).as_deref(), Some("a: 1\n"));
-        assert_eq!(decode_text(b"\xef\xbb\xbfbom".to_vec(), false).as_deref(), Some("bom"));
+        assert_eq!(
+            decode_text(b"a: 1\n".to_vec(), false).as_deref(),
+            Some("a: 1\n")
+        );
+        assert_eq!(
+            decode_text(b"\xef\xbb\xbfbom".to_vec(), false).as_deref(),
+            Some("bom")
+        );
         assert_eq!(decode_text(b"a\0b".to_vec(), false), None);
         // “中”的三个字节被截在第二个字节。
-        assert_eq!(decode_text(b"ab\xe4\xb8".to_vec(), true).as_deref(), Some("ab"));
-        assert_eq!(decode_text(b"ab\xe4\xb8".to_vec(), false).as_deref(), Some("ab\u{fffd}"));
-        assert_eq!(decode_text(b"\xff\xfex".to_vec(), true).as_deref(), Some("\u{fffd}\u{fffd}x"));
+        assert_eq!(
+            decode_text(b"ab\xe4\xb8".to_vec(), true).as_deref(),
+            Some("ab")
+        );
+        assert_eq!(
+            decode_text(b"ab\xe4\xb8".to_vec(), false).as_deref(),
+            Some("ab\u{fffd}")
+        );
+        assert_eq!(
+            decode_text(b"\xff\xfex".to_vec(), true).as_deref(),
+            Some("\u{fffd}\u{fffd}x")
+        );
     }
 
     #[test]
@@ -2018,14 +2061,20 @@ mod tests {
         assert!(own_partial(b"port=90\nold tail\n", &r), "写了一部分");
         assert!(own_partial(b"port=9090\n", &r), "其实已经写完");
         assert!(own_partial(b"port=", &r), "清空后重写时中断");
-        assert!(!own_partial(b"port=80\nold tail\nmore\n", &r), "别人在后面追加了");
+        assert!(
+            !own_partial(b"port=80\nold tail\nmore\n", &r),
+            "别人在后面追加了"
+        );
         assert!(!own_partial(b"port=80\n", &r), "别人删掉了后面的内容");
         assert!(!own_partial(b"port=81\nold tail\n", &r));
 
         let grow = retry("ab", &["xyzw"]);
         assert!(own_partial(b"xyz", &grow), "变长时中断");
         assert!(own_partial(b"abzw", &grow), "恢复原内容时中断");
-        assert!(own_partial(b"1bcd", &retry("abcd", &["1", "123456"])), "几次保存都中断过");
+        assert!(
+            own_partial(b"1bcd", &retry("abcd", &["1", "123456"])),
+            "几次保存都中断过"
+        );
         assert!(!own_partial(b"", &retry("ab", &[])), "没有中断过");
         assert!(!own_partial(b"ab", &retry("ab", &[])));
     }
@@ -2035,7 +2084,10 @@ mod tests {
         assert_eq!(flight_units(0, UPLOAD_FLIGHT), 1);
         assert_eq!(flight_units(FLIGHT_UNIT + 1, UPLOAD_FLIGHT), 2);
         assert_eq!(flight_units(u64::MAX, UPLOAD_FLIGHT), UPLOAD_FLIGHT);
-        assert!(flight_units(u64::MAX, DOWNLOAD_FLIGHT) <= FLIGHT_LIMIT, "不能超过总数，否则一直等不到");
+        assert!(
+            flight_units(u64::MAX, DOWNLOAD_FLIGHT) <= FLIGHT_LIMIT,
+            "不能超过总数，否则一直等不到"
+        );
     }
 
     #[test]
@@ -2066,7 +2118,10 @@ mod tests {
             .into_iter()
             .map(|b| b.into_iter().map(|f| f.dst).collect())
             .collect();
-        assert_eq!(got, [vec!["d/README", "d/readme"], vec!["d/a"], vec!["d/b"]]);
+        assert_eq!(
+            got,
+            [vec!["d/README", "d/readme"], vec!["d/a"], vec!["d/b"]]
+        );
     }
 
     #[tokio::test]
@@ -2083,7 +2138,11 @@ mod tests {
             plan.dirs,
             [vec!["/r/top"], vec!["/r/top/sub"], vec!["/r/top/sub/empty"]]
         );
-        let files: Vec<_> = plan.files.iter().map(|f| (f.dst.as_str(), f.size)).collect();
+        let files: Vec<_> = plan
+            .files
+            .iter()
+            .map(|f| (f.dst.as_str(), f.size))
+            .collect();
         assert_eq!(files, [("/r/top/a.txt", 3), ("/r/top/sub/b.bin", 5)]);
         assert_eq!(plan.files[1].src, top.join("sub").join("b.bin"));
         assert_eq!(plan.total(), 8);
@@ -2167,6 +2226,9 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 0);
 
         let none: Vec<std::future::Ready<Result<(), ()>>> = Vec::new();
-        assert_eq!(try_concurrent(none, 4, &CancellationToken::new()).await, Ok(()));
+        assert_eq!(
+            try_concurrent(none, 4, &CancellationToken::new()).await,
+            Ok(())
+        );
     }
 }

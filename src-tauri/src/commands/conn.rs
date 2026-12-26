@@ -103,11 +103,16 @@ pub async fn conn_export(
         return Ok(None);
     };
     let cfg = s.config.lock().unwrap().clone();
-    let tunnels = if ids.is_empty() { s.tunnels.export()? } else { Vec::new() };
+    let tunnels = if ids.is_empty() {
+        s.tunnels.export()?
+    } else {
+        Vec::new()
+    };
     let conns = s.conns.clone();
-    let (text, counts) = tokio::task::spawn_blocking(move || conns.export(&ids, &cfg, &password, tunnels))
-        .await
-        .map_err(|e| error::SERVICE_ERROR.cause(e))??;
+    let (text, counts) =
+        tokio::task::spawn_blocking(move || conns.export(&ids, &cfg, &password, tunnels))
+            .await
+            .map_err(|e| error::SERVICE_ERROR.cause(e))??;
     crate::util::write_file_atomic(&path, text.as_bytes())
         .map_err(|e| error::EXPORT_FAILED.cause(e))?;
     Ok(Some(ExportResult {
@@ -142,7 +147,12 @@ pub struct ImportResult {
 
 /// 用导出密码导入 conn_import_pick 选好的文件；文件里带有工具配置和系统设置时一并替换。
 #[tauri::command]
-pub async fn conn_import(app: AppHandle, s: S<'_>, path: String, password: String) -> ApiResult<ImportResult> {
+pub async fn conn_import(
+    app: AppHandle,
+    s: S<'_>,
+    path: String,
+    password: String,
+) -> ApiResult<ImportResult> {
     let text = ConnService::read_import_file(Path::new(&path))?;
     let conns = s.conns.clone();
     let r = tokio::task::spawn_blocking(move || conns.import(&text, &password))
@@ -195,7 +205,10 @@ pub async fn conn_import_ssh_config(app: AppHandle, s: S<'_>) -> ApiResult<Optio
         "選擇 OpenSSH 設定檔（通常是 ~/.ssh/config）",
         "Choose an OpenSSH config file (usually ~/.ssh/config)",
     ]));
-    if let Some(dir) = dirs::home_dir().map(|h| h.join(".ssh")).filter(|d| d.is_dir()) {
+    if let Some(dir) = dirs::home_dir()
+        .map(|h| h.join(".ssh"))
+        .filter(|d| d.is_dir())
+    {
         dlg = dlg.set_directory(dir);
     }
     let Some(path) = choose(dlg, false).await else {
@@ -254,7 +267,11 @@ pub async fn conn_import_putty(app: AppHandle, s: S<'_>, file: bool) -> ApiResul
     let dlg = app
         .dialog()
         .file()
-        .set_title(pick(["导入 PuTTY / KiTTY", "匯入 PuTTY / KiTTY", "Import PuTTY / KiTTY"]))
+        .set_title(pick([
+            "导入 PuTTY / KiTTY",
+            "匯入 PuTTY / KiTTY",
+            "Import PuTTY / KiTTY",
+        ]))
         .add_filter(pick(["注册表文件", "登錄檔", "Registry file"]), &["reg"]);
     let Some(path) = choose(dlg, false).await else {
         return Ok(None);
@@ -289,9 +306,16 @@ pub async fn conn_import_mremoteng(app: AppHandle, s: S<'_>) -> ApiResult<Option
     let mut dlg = app
         .dialog()
         .file()
-        .set_title(pick(["导入 mRemoteNG", "匯入 mRemoteNG", "Import mRemoteNG"]))
+        .set_title(pick([
+            "导入 mRemoteNG",
+            "匯入 mRemoteNG",
+            "Import mRemoteNG",
+        ]))
         .add_filter("mRemoteNG", &["xml"]);
-    if let Some(dir) = dirs::config_dir().map(|d| d.join("mRemoteNG")).filter(|d| d.is_dir()) {
+    if let Some(dir) = dirs::config_dir()
+        .map(|d| d.join("mRemoteNG"))
+        .filter(|d| d.is_dir())
+    {
         dlg = dlg.set_directory(dir);
     }
     let Some(path) = choose(dlg, false).await else {
@@ -308,7 +332,10 @@ pub async fn conn_import_tabby(app: AppHandle, s: S<'_>) -> ApiResult<Option<usi
         .file()
         .set_title(pick(["导入 Tabby", "匯入 Tabby", "Import Tabby"]))
         .add_filter("YAML", &["yaml", "yml"]);
-    if let Some(dir) = dirs::config_dir().map(|d| d.join("tabby")).filter(|d| d.is_dir()) {
+    if let Some(dir) = dirs::config_dir()
+        .map(|d| d.join("tabby"))
+        .filter(|d| d.is_dir())
+    {
         dlg = dlg.set_directory(dir);
     }
     let Some(path) = choose(dlg, false).await else {
@@ -325,7 +352,12 @@ pub async fn conn_import_windterm(app: AppHandle, s: S<'_>) -> ApiResult<Option<
         .file()
         .set_title(pick(["导入 WindTerm", "匯入 WindTerm", "Import WindTerm"]))
         .add_filter("WindTerm", &["sessions", "json"]);
-    let default = dirs::home_dir().map(|h| h.join(".wind").join("profiles").join("default.v10").join("terminal"));
+    let default = dirs::home_dir().map(|h| {
+        h.join(".wind")
+            .join("profiles")
+            .join("default.v10")
+            .join("terminal")
+    });
     if let Some(dir) = default.filter(|d| d.is_dir()) {
         dlg = dlg.set_directory(dir);
     }
@@ -350,7 +382,9 @@ pub async fn conn_import_electerm(app: AppHandle, s: S<'_>) -> ApiResult<Option<
 }
 
 /// 读注册表要启动 reg 命令，放到阻塞线程里。
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> ApiResult<T> + Send + 'static) -> ApiResult<T> {
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| error::SERVICE_ERROR.cause(e))?

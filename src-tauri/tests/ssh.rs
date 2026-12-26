@@ -340,7 +340,10 @@ async fn pending_prompt_does_not_block_others() {
     .await
     .expect("应询问指纹");
 
-    spawn(&known, &never).await.unwrap().expect("已信任的主机不用等");
+    spawn(&known, &never)
+        .await
+        .unwrap()
+        .expect("已信任的主机不用等");
 
     // 排队的：同一台、另一台，还有一台中途取消。
     let cancel = CancellationToken::new();
@@ -353,7 +356,10 @@ async fn pending_prompt_does_not_block_others() {
     cancel.cancel();
     let e = expect_err(cancelled.await.unwrap());
     assert!(matches!(e, SshError::Cancelled), "{e:?}");
-    assert!(!same.is_finished() && !other.is_finished(), "排队时间不计入超时");
+    assert!(
+        !same.is_finished() && !other.is_finished(),
+        "排队时间不计入超时"
+    );
     assert_eq!(asked.load(Ordering::SeqCst), 1, "同一时间只询问一个");
 
     gate.close();
@@ -428,12 +434,16 @@ async fn http_proxy_once() -> (u16, tokio::task::JoinHandle<String>) {
         let head = String::from_utf8(head).unwrap();
         // pu:pp 的 base64
         if !head.contains("Proxy-Authorization: Basic cHU6cHA=\r\n") {
-            c.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").await.unwrap();
+            c.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
             return head;
         }
         let target = head.split(' ').nth(1).unwrap().to_string();
         let mut up = tokio::net::TcpStream::connect(&target).await.unwrap();
-        c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+        c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await
+            .unwrap();
         let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
         head
     });
@@ -458,18 +468,39 @@ async fn connect_through_http_proxy() {
     };
 
     let (port, task) = http_proxy_once().await;
-    let opts = DialOptions { proxy: proxy(port, "pp"), ..env.trusting(&count) };
+    let opts = DialOptions {
+        proxy: proxy(port, "pp"),
+        ..env.trusting(&count)
+    };
     let conn = dial(&t, &opts).await.unwrap();
-    assert!(conn.client.server_version().unwrap().starts_with("SSH-2.0-"));
-    let (_w, mut r) = conn.client.open_shell(PtySize { cols: 80, rows: 24 }).await.unwrap();
+    assert!(
+        conn.client
+            .server_version()
+            .unwrap()
+            .starts_with("SSH-2.0-")
+    );
+    let (_w, mut r) = conn
+        .client
+        .open_shell(PtySize { cols: 80, rows: 24 })
+        .await
+        .unwrap();
     read_until(&mut r, "$ ").await;
     conn.client.close();
     let head = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
-    assert!(head.starts_with(&format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n", srv.addr.port())));
+    assert!(head.starts_with(&format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\n",
+        srv.addr.port()
+    )));
 
     let (port, _task) = http_proxy_once().await;
-    let opts = DialOptions { proxy: proxy(port, "wrong"), ..env.trusting(&count) };
-    assert_eq!(expect_err(dial(&t, &opts).await).msg().i18n, "err.proxy.authFailed");
+    let opts = DialOptions {
+        proxy: proxy(port, "wrong"),
+        ..env.trusting(&count)
+    };
+    assert_eq!(
+        expect_err(dial(&t, &opts).await).msg().i18n,
+        "err.proxy.authFailed"
+    );
 }
 
 #[derive(Default)]

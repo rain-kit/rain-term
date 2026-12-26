@@ -295,9 +295,16 @@ fn script(job: &Job) -> String {
             // 压缩程序出错时是 2。其他 tar 的 1 是真的失败。
             let settle = match format {
                 Zip => "",
-                _ => "[ $s -eq 1 ] && case $(tar --version 2>/dev/null) in *'GNU tar'*) s=0 ;; esac\n",
+                _ => {
+                    "[ $s -eq 1 ] && case $(tar --version 2>/dev/null) in *'GNU tar'*) s=0 ;; esac\n"
+                }
             };
-            (prepare, command, settle.to_string(), format!("rm -f -- {out}"))
+            (
+                prepare,
+                command,
+                settle.to_string(),
+                format!("rm -f -- {out}"),
+            )
         }
         Job::Extract {
             archive,
@@ -311,7 +318,12 @@ fn script(job: &Job) -> String {
                 d = quote(dest)
             );
             match format {
-                Zip => (prepare, format!("unzip -o -q {a}"), String::new(), ":".to_string()),
+                Zip => (
+                    prepare,
+                    format!("unzip -o -q {a}"),
+                    String::new(),
+                    ":".to_string(),
+                ),
                 // 先解压到同目录的临时文件，成功后再换上去：失败或取消时已有的同名文件不受影响。
                 // set -C 让 > 只新建文件，不会写进别人事先放好的链接。
                 f if f.single() => {
@@ -457,13 +469,24 @@ mod tests {
 
         let busybox = parse_tools("#rt-archive\ntar\ngzip\nunzip\nzstd\npkg:apk\nuid:0\n");
         assert!(!busybox.can(TarZst, false), "BusyBox tar 不支持 -I");
-        assert_eq!(busybox.compress_missing.get(&TarZst).unwrap(), &["tar"], "要装 GNU tar");
+        assert_eq!(
+            busybox.compress_missing.get(&TarZst).unwrap(),
+            &["tar"],
+            "要装 GNU tar"
+        );
         assert_eq!(busybox.compress_missing.get(&Zip).unwrap(), &["zip"]);
-        assert!(!busybox.extract_missing.contains_key(&Zip), "解压 zip 只要 unzip");
+        assert!(
+            !busybox.extract_missing.contains_key(&Zip),
+            "解压 zip 只要 unzip"
+        );
         assert!(busybox.can(Zst, true));
         assert_eq!(busybox.installer.as_deref(), Some("apk"));
         assert!(busybox.root);
-        assert_eq!(parse_tools("#rt-archive\npkg:brew\n").installer, None, "不认识的包管理器");
+        assert_eq!(
+            parse_tools("#rt-archive\npkg:brew\n").installer,
+            None,
+            "不认识的包管理器"
+        );
         assert_eq!(
             parse_tools("tar\ngzip\n"),
             Tools::default(),
@@ -539,7 +562,10 @@ mod tests {
             gz.contains("[ $s -eq 0 ] && { mv -f -- \"$t\" 'a.log' || s=$?; }\n[ $s -eq 0 ] || rm -f -- \"$t\"\n"),
             "{gz}"
         );
-        assert!(!gz.contains("rm -f -- 'a.log'"), "失败时不能删已有的同名文件");
+        assert!(
+            !gz.contains("rm -f -- 'a.log'"),
+            "失败时不能删已有的同名文件"
+        );
         assert!(!s.contains("GNU tar"), "解压时退出码 1 仍算失败");
     }
 

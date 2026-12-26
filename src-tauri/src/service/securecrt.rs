@@ -27,7 +27,12 @@ pub(crate) fn load(path: &Path, import_key: &mut ImportKey) -> Option<Vec<Connec
 }
 
 /// 解析一个会话文件：不是 SecureCRT 会话时返回 None，不是 SSH2 会话时返回 Some(None)。
-fn parse(text: &str, name: &str, group: &str, import_key: &mut ImportKey) -> Option<Option<Connection>> {
+fn parse(
+    text: &str,
+    name: &str,
+    group: &str,
+    import_key: &mut ImportKey,
+) -> Option<Option<Connection>> {
     let values = Values::parse(text);
     if values.0.is_empty() {
         return None;
@@ -62,7 +67,12 @@ fn parse(text: &str, name: &str, group: &str, import_key: &mut ImportKey) -> Opt
 
 /// 私钥路径后面可能跟着 `::rawkey` 这类格式标记。
 fn key_path(value: &str) -> String {
-    value.split("::").next().unwrap_or_default().trim().to_string()
+    value
+        .split("::")
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 /// 键名不区分大小写；多行文本的各行用换行连接。
@@ -132,26 +142,40 @@ B:\"Color Scheme Overrides\"=00000008
     #[test]
     fn parses_ssh2_session() {
         let text = SSH.replace("KEYPATH", "C:\\keys\\id_rsa::rawkey");
-        let c = parse(&text, "db", "生产", &mut |p: &str| (p == "C:\\keys\\id_rsa").then(|| "k1".into()))
-            .unwrap()
-            .unwrap();
+        let c = parse(&text, "db", "生产", &mut |p: &str| {
+            (p == "C:\\keys\\id_rsa").then(|| "k1".into())
+        })
+        .unwrap()
+        .unwrap();
         assert_eq!((c.name.as_str(), c.group.as_str()), ("db", "生产"));
         assert_eq!(c.note, "主库\n第二行");
         let p = ssh_of(&c);
-        assert_eq!((p.host.as_str(), p.port, p.user.as_str()), ("10.0.0.1", 2222, "deploy"));
+        assert_eq!(
+            (p.host.as_str(), p.port, p.user.as_str()),
+            ("10.0.0.1", 2222, "deploy")
+        );
         assert_eq!((p.auth, p.key_id.as_str()), (AuthType::Key, "k1"));
         assert!(p.password.is_empty(), "SecureCRT 加密的密码不导入");
 
-        let c = parse(&SSH.replace("D:\"[SSH2] Port\"=000008ae\n", ""), "x", "", &mut |_: &str| None)
-            .unwrap()
-            .unwrap();
+        let c = parse(
+            &SSH.replace("D:\"[SSH2] Port\"=000008ae\n", ""),
+            "x",
+            "",
+            &mut |_: &str| None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!((ssh_of(&c).port, ssh_of(&c).auth), (22, AuthType::Password));
     }
 
     #[test]
     fn skips_telnet_and_rejects_other_files() {
         let telnet = "S:\"Protocol Name\"=Telnet\nS:\"Hostname\"=10.0.0.2\n";
-        assert!(parse(telnet, "t", "", &mut |_: &str| None).unwrap().is_none());
+        assert!(
+            parse(telnet, "t", "", &mut |_: &str| None)
+                .unwrap()
+                .is_none()
+        );
         assert!(parse("", "x", "", &mut |_: &str| None).is_none());
         assert!(parse("[CONNECTION]\nHost=1.2.3.4\n", "x", "", &mut |_: &str| None).is_none());
     }
@@ -161,14 +185,31 @@ B:\"Color Scheme Overrides\"=00000008
         let dir = temp_dir();
         let ssh = SSH.replace("KEYPATH", "");
         write(&dir.join("web.ini"), format!("\u{feff}{ssh}").as_bytes());
-        write(&dir.join("生产").join("db.ini"), ssh.replace("10.0.0.1", "10.0.0.3").as_bytes());
-        write(&dir.join("生产").join("__FolderData__.ini"), b"S:\"Protocol Name\"=SSH2\nS:\"Hostname\"=9.9.9.9\n");
-        write(&dir.join("telnet.ini"), b"S:\"Protocol Name\"=Telnet\nS:\"Hostname\"=10.0.0.2\n");
+        write(
+            &dir.join("生产").join("db.ini"),
+            ssh.replace("10.0.0.1", "10.0.0.3").as_bytes(),
+        );
+        write(
+            &dir.join("生产").join("__FolderData__.ini"),
+            b"S:\"Protocol Name\"=SSH2\nS:\"Hostname\"=9.9.9.9\n",
+        );
+        write(
+            &dir.join("telnet.ini"),
+            b"S:\"Protocol Name\"=Telnet\nS:\"Hostname\"=10.0.0.2\n",
+        );
         let conns = load(&dir, &mut |_: &str| None).unwrap();
-        let got: Vec<_> = conns.iter().map(|c| (c.name.as_str(), c.group.as_str(), ssh_of(c).host.as_str())).collect();
+        let got: Vec<_> = conns
+            .iter()
+            .map(|c| (c.name.as_str(), c.group.as_str(), ssh_of(c).host.as_str()))
+            .collect();
         assert_eq!(got, [("web", "", "10.0.0.1"), ("db", "生产", "10.0.0.3")]);
 
-        assert_eq!(load(&dir.join("web.ini"), &mut |_: &str| None).unwrap().len(), 1);
+        assert_eq!(
+            load(&dir.join("web.ini"), &mut |_: &str| None)
+                .unwrap()
+                .len(),
+            1
+        );
         let empty = temp_dir();
         assert!(load(&empty, &mut |_: &str| None).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);

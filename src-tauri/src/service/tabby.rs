@@ -36,18 +36,23 @@ fn parse(text: &str, import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg>
         .and_then(|s| s.get("connections"))
         .and_then(Value::as_sequence);
     if profiles.is_none() && legacy.is_none() {
-        return Err(if doc.get("encrypted").and_then(Value::as_bool) == Some(true) {
-            sessions::encrypted()
-        } else {
-            sessions::invalid_file()
-        });
+        return Err(
+            if doc.get("encrypted").and_then(Value::as_bool) == Some(true) {
+                sessions::encrypted()
+            } else {
+                sessions::invalid_file()
+            },
+        );
     }
     let mut raws = Vec::new();
     for p in profiles.into_iter().flatten() {
-        if str_of(p, "type") != "ssh" || p.get("isTemplate").and_then(Value::as_bool) == Some(true) {
+        if str_of(p, "type") != "ssh" || p.get("isTemplate").and_then(Value::as_bool) == Some(true)
+        {
             continue;
         }
-        let Some(opts) = p.get("options") else { continue };
+        let Some(opts) = p.get("options") else {
+            continue;
+        };
         raws.push(Raw {
             id: str_of(p, "id"),
             name: str_of(p, "name"),
@@ -72,7 +77,12 @@ fn parse(text: &str, import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg>
         if host.is_empty() {
             continue;
         }
-        let port = r.opts.get("port").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
+        let port = r
+            .opts
+            .get("port")
+            .and_then(Value::as_i64)
+            .and_then(|p| i32::try_from(p).ok())
+            .unwrap_or(0);
         let mut keys: Vec<String> = r
             .opts
             .get("privateKeys")
@@ -83,7 +93,13 @@ fn parse(text: &str, import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg>
             .map(key_path)
             .collect();
         keys.push(key_path(str_of(r.opts, "privateKey")));
-        let mut params = sessions::ssh_params(host.to_string(), port, str_of(r.opts, "user").to_string(), &keys, import_key);
+        let mut params = sessions::ssh_params(
+            host.to_string(),
+            port,
+            str_of(r.opts, "user").to_string(),
+            &keys,
+            import_key,
+        );
         params.password = str_of(r.opts, "password").to_string();
         params.init_dir = str_of(r.opts, "cwd").to_string();
         let jump = raws
@@ -114,7 +130,11 @@ fn key_path(value: &str) -> String {
         return value.to_string();
     };
     let b = path.as_bytes();
-    let path = if b.len() > 2 && b[0] == b'/' && b[2] == b':' { &path[1..] } else { path };
+    let path = if b.len() > 2 && b[0] == b'/' && b[2] == b':' {
+        &path[1..]
+    } else {
+        path
+    };
     super::regfile::unmunge(path)
 }
 
@@ -128,7 +148,12 @@ impl<'a> Groups<'a> {
             .and_then(Value::as_sequence)
             .into_iter()
             .flatten()
-            .map(|g| (str_of(g, "id"), (str_of(g, "name"), str_of(g, "parentGroupId"))))
+            .map(|g| {
+                (
+                    str_of(g, "id"),
+                    (str_of(g, "name"), str_of(g, "parentGroupId")),
+                )
+            })
             .filter(|(id, _)| !id.is_empty())
             .collect();
         Groups(map)
@@ -198,12 +223,31 @@ profiles:
     group: 测试
     options: { host: 10.0.0.3, user: t }
 "#;
-        let conns = parse(text, &mut |p: &str| (p == "C:/Users/me/.ssh/id_rsa").then(|| "k1".into())).unwrap();
-        let got: Vec<_> = conns.iter().map(|c| (c.name.as_str(), c.group.as_str())).collect();
-        assert_eq!(got, [("bastion", "生产"), ("db", "生产/数据库"), ("old-group", "测试")]);
-        assert_eq!((ssh_of(&conns[0]).auth, ssh_of(&conns[0]).key_id.as_str()), (AuthType::Key, "k1"));
+        let conns = parse(text, &mut |p: &str| {
+            (p == "C:/Users/me/.ssh/id_rsa").then(|| "k1".into())
+        })
+        .unwrap();
+        let got: Vec<_> = conns
+            .iter()
+            .map(|c| (c.name.as_str(), c.group.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("bastion", "生产"),
+                ("db", "生产/数据库"),
+                ("old-group", "测试")
+            ]
+        );
+        assert_eq!(
+            (ssh_of(&conns[0]).auth, ssh_of(&conns[0]).key_id.as_str()),
+            (AuthType::Key, "k1")
+        );
         let db = ssh_of(&conns[1]);
-        assert_eq!((db.port, db.user.as_str(), db.password.as_str()), (2222, "root", "pw"));
+        assert_eq!(
+            (db.port, db.user.as_str(), db.password.as_str()),
+            (2222, "root", "pw")
+        );
         assert_eq!(conns[1].jump_ref(), Some(conns[0].id.as_str()));
     }
 
@@ -216,8 +260,19 @@ profiles:
         assert_eq!(conns[1].jump_ref(), Some(conns[0].id.as_str()));
 
         let none = &mut |_: &str| None;
-        assert_eq!(parse("encrypted: true\nvault: {}\n", none).unwrap_err().i18n, "err.import.encrypted");
-        assert_eq!(parse("hello", none).unwrap_err().i18n, "err.import.invalidFile");
-        assert_eq!(parse("a: [", none).unwrap_err().i18n, "err.import.invalidFile");
+        assert_eq!(
+            parse("encrypted: true\nvault: {}\n", none)
+                .unwrap_err()
+                .i18n,
+            "err.import.encrypted"
+        );
+        assert_eq!(
+            parse("hello", none).unwrap_err().i18n,
+            "err.import.invalidFile"
+        );
+        assert_eq!(
+            parse("a: [", none).unwrap_err().i18n,
+            "err.import.invalidFile"
+        );
     }
 }

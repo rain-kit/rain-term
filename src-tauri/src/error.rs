@@ -87,8 +87,7 @@ pub const CONN_FILE_IO: Code = Code(100004, "err.connFileIo", "读写 connection
 pub const CONN_IN_USE: Code = Code(100005, "err.connInUse", "连接正被其他连接使用");
 pub const IMPORT_FAILED: Code = Code(100008, "err.importFailed", "导入失败");
 pub const EXPORT_FAILED: Code = Code(100009, "err.exportFailed", "导出失败");
-pub const IMPORT_WRONG_PASSWORD: Code =
-    Code(100010, "err.importWrongPassword", "导出密码不正确");
+pub const IMPORT_WRONG_PASSWORD: Code = Code(100010, "err.importWrongPassword", "导出密码不正确");
 
 // -------------------- 设置 200000 -------------------- //
 pub const SETTING_SAVE_FAILED: Code = Code(200001, "err.settingSaveFailed", "保存设置失败");
@@ -111,8 +110,11 @@ pub const SSH_CONNECT_FAILED: Code = Code(300001, "err.sshConnectFailed", "SSH �
 pub const HOST_KEY_EXPIRED: Code = Code(300002, "err.hostKeyExpired", "指纹确认请求已过期");
 pub const SESSION_NOT_FOUND: Code = Code(300004, "err.sessionNotFound", "终端会话不存在或已关闭");
 pub const SESSION_WRITE_FAILED: Code = Code(300005, "err.sessionWriteFailed", "发送到终端失败");
-pub const MONITOR_NOT_CONNECTED: Code =
-    Code(300006, "err.monitorNotConnected", "连接尚未建立，无法读取服务器状态");
+pub const MONITOR_NOT_CONNECTED: Code = Code(
+    300006,
+    "err.monitorNotConnected",
+    "连接尚未建立，无法读取服务器状态",
+);
 
 // -------------------- SFTP 400000 -------------------- //
 pub const SFTP_OPEN_FAILED: Code = Code(400001, "err.sftpOpenFailed", "打开 SFTP 失败");
@@ -120,7 +122,8 @@ pub const SFTP_NOT_FOUND: Code = Code(400002, "err.sftpNotFound", "SFTP 会话�
 pub const SFTP_FAILED: Code = Code(400003, "err.sftpFailed", "SFTP 操作失败");
 pub const SFTP_SUDO_PASSWORD_REQUIRED: Code =
     Code(400004, "err.sftpSudoPasswordRequired", "sudo 需要密码");
-pub const SFTP_SUDO_WRONG_PASSWORD: Code = Code(400005, "err.sftpSudoWrongPassword", "sudo 密码错误");
+pub const SFTP_SUDO_WRONG_PASSWORD: Code =
+    Code(400005, "err.sftpSudoWrongPassword", "sudo 密码错误");
 pub const SFTP_FILE_CHANGED: Code = Code(400006, "err.sftpFileChanged", "文件已被修改");
 pub const SFTP_SAVE_INTERRUPTED: Code = Code(
     400007,
@@ -151,8 +154,7 @@ pub const TUNNEL_START_FAILED: Code = Code(900003, "err.tunnelStartFailed", "启
 pub const TUNNEL_FILE_INVALID: Code =
     Code(900004, "err.tunnelFileInvalid", "tunnels.json 格式错误");
 pub const TUNNEL_FILE_IO: Code = Code(900005, "err.tunnelFileIo", "读写 tunnels.json 失败");
-pub const TUNNEL_CONN_NOT_FOUND: Code =
-    Code(900006, "err.tunnelConnNotFound", "这个连接已经关闭");
+pub const TUNNEL_CONN_NOT_FOUND: Code = Code(900006, "err.tunnelConnNotFound", "这个连接已经关闭");
 pub const TUNNEL_NOT_CONNECTED: Code =
     Code(900007, "err.tunnelNotConnected", "隧道还没有连接，无法测速");
 
@@ -163,8 +165,11 @@ pub const RDP_TRANSFER_FAILED: Code = Code(600003, "err.rdpTransferFailed", "远
 pub const RDP_SHARE_FAILED: Code = Code(600004, "err.rdpShareFailed", "设置共享文件夹失败");
 
 // -------------------- Docker 1000000 -------------------- //
-pub const DOCKER_NOT_CONNECTED: Code =
-    Code(1000001, "err.dockerNotConnected", "连接尚未建立，无法读取容器");
+pub const DOCKER_NOT_CONNECTED: Code = Code(
+    1000001,
+    "err.dockerNotConnected",
+    "连接尚未建立，无法读取容器",
+);
 pub const DOCKER_FAILED: Code = Code(1000002, "err.dockerFailed", "读取容器失败");
 pub const DOCKER_BAD_NAME: Code = Code(1000003, "err.dockerBadName", "容器名称无效");
 pub const DOCKER_RECREATE_INVALID: Code =
@@ -176,8 +181,11 @@ pub const DOCKER_RECREATE_CHANGED: Code = Code(
 );
 pub const DOCKER_RECREATE_BUSY: Code =
     Code(1000006, "err.dockerRecreateBusy", "这个容器正在更换镜像");
-pub const DOCKER_RECREATE_UNSUPPORTED: Code =
-    Code(1000007, "err.dockerRecreateUnsupported", "这个容器不支持更换镜像");
+pub const DOCKER_RECREATE_UNSUPPORTED: Code = Code(
+    1000007,
+    "err.dockerRecreateUnsupported",
+    "这个容器不支持更换镜像",
+);
 pub const DOCKER_IMAGE_INVALID: Code = Code(1000008, "err.dockerImageInvalid", "镜像名称无效");
 pub const DOCKER_PULL_BUSY: Code = Code(1000009, "err.dockerPullBusy", "这个镜像正在拉取");
 pub const DOCKER_PUSH_BUSY: Code = Code(1000010, "err.dockerPushBusy", "这个镜像正在推送");

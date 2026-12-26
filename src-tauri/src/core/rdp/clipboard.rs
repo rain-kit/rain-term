@@ -1,8 +1,8 @@
 use ironrdp_cliprdr::backend::CliprdrBackend;
 use ironrdp_cliprdr::pdu::{
     ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags,
-    FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest, FormatDataResponse,
-    LockDataId,
+    FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest,
+    FormatDataResponse, LockDataId,
 };
 
 /// 剪贴板通道上需要会话循环处理的事情。
@@ -31,7 +31,10 @@ pub enum ClipEvent {
     /// 远程粘贴本地上传的文件，要读取文件内容。
     FileRequested(FileContentsRequest),
     /// 下载请求的回复，None 表示远程读取失败。
-    FileData { stream_id: u32, data: Option<Vec<u8>> },
+    FileData {
+        stream_id: u32,
+        data: Option<Vec<u8>>,
+    },
     /// 远程锁定了本地剪贴板当前的文件列表，粘贴期间本地剪贴板变了也按这份列表读取。
     Locked(u32),
     Unlocked(u32),
@@ -85,12 +88,16 @@ impl CliprdrBackend for SharedClipboard {
     }
 
     fn on_format_list_response(&mut self, ok: bool) {
-        self.events
-            .push(if ok { ClipEvent::Accepted } else { ClipEvent::Rejected });
+        self.events.push(if ok {
+            ClipEvent::Accepted
+        } else {
+            ClipEvent::Rejected
+        });
     }
 
     fn on_process_negotiated_capabilities(&mut self, flags: ClipboardGeneralCapabilityFlags) {
-        self.events.push(ClipEvent::FilesSupported(files_negotiated(flags)));
+        self.events
+            .push(ClipEvent::FilesSupported(files_negotiated(flags)));
     }
 
     fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
@@ -100,7 +107,10 @@ impl CliprdrBackend for SharedClipboard {
         });
         self.events.push(if let Some(f) = files {
             ClipEvent::RemoteFilesCopied(f.id())
-        } else if formats.iter().any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT) {
+        } else if formats
+            .iter()
+            .any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT)
+        {
             ClipEvent::RemoteCopied
         } else {
             ClipEvent::RemoteOther
@@ -173,12 +183,18 @@ mod tests {
                 ClipEvent::RemoteFilesCopied(ClipboardFormatId::new(0xC0FE)),
                 ClipEvent::RemoteText("你好".into()),
                 ClipEvent::DataFailed,
-                ClipEvent::FileData { stream_id: 7, data: None },
+                ClipEvent::FileData {
+                    stream_id: 7,
+                    data: None
+                },
                 ClipEvent::Accepted,
                 ClipEvent::Rejected,
             ]
         );
         assert!(c.take_events().is_empty());
-        assert!(c.client_capabilities().contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED));
+        assert!(
+            c.client_capabilities()
+                .contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED)
+        );
     }
 }

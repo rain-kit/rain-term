@@ -138,7 +138,10 @@ mod tests {
         s.set_config(cfg("socks5"));
         s.store_password("pw", false).unwrap();
         let p = s.current().unwrap().unwrap();
-        assert_eq!((p.kind, p.port, p.pass.as_str()), (ProxyKind::Socks5, 7890, "pw"));
+        assert_eq!(
+            (p.kind, p.port, p.pass.as_str()),
+            (ProxyKind::Socks5, 7890, "pw")
+        );
 
         s.store_password("", false).unwrap();
         assert!(s.has_password(), "留空表示保持原值");

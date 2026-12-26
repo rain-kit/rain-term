@@ -146,7 +146,10 @@ impl SshClient {
 }
 
 /// 等服务器答复 channel 请求，拒绝时返回 rejected 给出的消息。
-async fn wait_reply(channel: &mut Channel<ClientMsg>, rejected: impl Fn() -> Msg) -> Result<(), SshError> {
+async fn wait_reply(
+    channel: &mut Channel<ClientMsg>,
+    rejected: impl Fn() -> Msg,
+) -> Result<(), SshError> {
     loop {
         match channel.wait().await {
             Some(ChannelMsg::Success) => return Ok(()),
@@ -256,14 +259,16 @@ mod tests {
             SudoError::PasswordRequired
         ));
         assert!(matches!(
-            sudo_failure(b"Sorry, try again.\nsudo: 1 incorrect password attempt\n", true, "/s"),
+            sudo_failure(
+                b"Sorry, try again.\nsudo: 1 incorrect password attempt\n",
+                true,
+                "/s"
+            ),
             SudoError::WrongPassword
         ));
-        let SudoError::Ssh(SshError::Other(m)) = sudo_failure(
-            b"\nubuntu is not in the sudoers file.\n",
-            true,
-            "/s",
-        ) else {
+        let SudoError::Ssh(SshError::Other(m)) =
+            sudo_failure(b"\nubuntu is not in the sudoers file.\n", true, "/s")
+        else {
             panic!("应为其他错误");
         };
         assert_eq!(m.i18n, "err.sftp.sudoFailed");

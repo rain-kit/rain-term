@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_cliprdr::pdu::{
-    ClipboardFormatId, FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataResponse,
+    ClipboardFormatId, FileContentsRequest, FileContentsResponse, FileDescriptor,
+    FormatDataResponse,
 };
 use ironrdp_connector::connection_activation::{
     ConnectionActivationFactory, ConnectionActivationSequence, ConnectionActivationState,
@@ -19,7 +20,9 @@ use ironrdp_pdu::PduResult;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_rdpdr::Rdpdr;
 use ironrdp_session::image::DecodedImage;
-use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason};
+use ironrdp_session::{
+    ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason,
+};
 use ironrdp_svc::{SvcMessage, SvcProcessor, SvcProcessorMessages};
 use ironrdp_tokio::FramedWrite;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -257,7 +260,10 @@ fn to_lf(text: &str) -> String {
 }
 
 fn no_remote_files() -> Msg {
-    msg!("err.rdp.noRemoteFiles", "远程剪贴板里没有文件，请先在远程复制文件")
+    msg!(
+        "err.rdp.noRemoteFiles",
+        "远程剪贴板里没有文件，请先在远程复制文件"
+    )
 }
 
 /// 复制粘贴传文件的状态。
@@ -372,7 +378,9 @@ impl<E: FnMut(Event) + Send> Session<E> {
                 ActiveStageOutput::PointerHidden => {
                     (self.emit)(Event::Pointer(vec![MSG_POINTER_HIDDEN]))
                 }
-                ActiveStageOutput::PointerBitmap(p) => (self.emit)(Event::Pointer(encode_pointer(&p))),
+                ActiveStageOutput::PointerBitmap(p) => {
+                    (self.emit)(Event::Pointer(encode_pointer(&p)))
+                }
                 ActiveStageOutput::Terminate(reason) => return Err(terminated(reason)),
                 ActiveStageOutput::DeactivateAll => {
                     let mut seq = self.activation.create();
@@ -489,7 +497,9 @@ impl<E: FnMut(Event) + Send> Session<E> {
             ClipEvent::RemoteOther => self.set_remote(None),
             ClipEvent::DataRequested => {
                 let resp = match &self.local_text {
-                    Some(t) if cfg!(windows) => FormatDataResponse::new_unicode_string(t).into_owned(),
+                    Some(t) if cfg!(windows) => {
+                        FormatDataResponse::new_unicode_string(t).into_owned()
+                    }
                     Some(t) => FormatDataResponse::new_unicode_string(&to_crlf(t)).into_owned(),
                     None => FormatDataResponse::new_error().into_owned(),
                 };
@@ -590,7 +600,9 @@ impl<E: FnMut(Event) + Send> Session<E> {
 
     /// 本地剪贴板换成了别的内容：还没被粘贴过的上传就此作废，粘贴到一半的由剪贴板锁继续读取。
     fn replace_upload(&mut self) {
-        let Some(id) = self.files.current.take() else { return };
+        let Some(id) = self.files.current.take() else {
+            return;
+        };
         if let Some(u) = self.files.uploads.get_mut(&id)
             && u.state() == State::Waiting
         {
@@ -606,7 +618,10 @@ impl<E: FnMut(Event) + Send> Session<E> {
                 "err.rdp.clipboardOff",
                 "这个连接没有开启共享剪贴板，不能复制粘贴传文件，可以在连接设置里打开"
             )),
-            Some(false) => Err(msg!("err.rdp.clipboardNotReady", "剪贴板还没准备好，请稍后再试")),
+            Some(false) => Err(msg!(
+                "err.rdp.clipboardNotReady",
+                "剪贴板还没准备好，请稍后再试"
+            )),
             Some(true) if !self.files.supported => Err(msg!(
                 "err.rdp.filesUnsupported",
                 "远程桌面不支持复制粘贴传文件"
@@ -634,11 +649,15 @@ impl<E: FnMut(Event) + Send> Session<E> {
         }
         up.id = self.files.new_id();
         self.replace_upload();
-        let msgs = self.cliprdr().map(|c| c.initiate_file_copy(up.descriptors()));
+        let msgs = self
+            .cliprdr()
+            .map(|c| c.initiate_file_copy(up.descriptors()));
         if let Some(Err(e)) = &msgs {
-            return Ok(Err(
-                msg!("err.rdp.uploadFailed", "无法把文件放到远程剪贴板").with_cause(e)
-            ));
+            return Ok(Err(msg!(
+                "err.rdp.uploadFailed",
+                "无法把文件放到远程剪贴板"
+            )
+            .with_cause(e)));
         }
         self.svc(msgs).await?;
         self.set_remote(None);
@@ -1094,7 +1113,11 @@ mod tests {
 
     #[test]
     fn clipboard_newlines() {
-        assert_eq!(to_crlf("a\nb\r\nc\n"), "a\r\nb\r\nc\r\n", "已有的 CRLF 不重复加");
+        assert_eq!(
+            to_crlf("a\nb\r\nc\n"),
+            "a\r\nb\r\nc\r\n",
+            "已有的 CRLF 不重复加"
+        );
         assert_eq!(to_lf("a\r\nb\nc\r"), "a\nb\nc\r");
         assert_eq!(to_lf(&to_crlf("x\n\ny")), "x\n\ny");
     }

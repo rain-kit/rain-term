@@ -106,7 +106,12 @@ impl Fixture {
         let (tx, rx) = unbounded_channel();
         let id = self
             .svc
-            .open(conn_id, SIZE, report_cwd, Box::new(move |e| drop(tx.send(e))))
+            .open(
+                conn_id,
+                SIZE,
+                report_cwd,
+                Box::new(move |e| drop(tx.send(e))),
+            )
             .await
             .unwrap();
         Term {
@@ -270,7 +275,10 @@ async fn edited_conn_opens_new_connection() {
     // 不影响连接的改动照常复用。
     save(&|c| c.name = "改名".into());
     let b = f.open(&id).await;
-    assert_eq!((f.pool.count(), old.accepted.load(Ordering::SeqCst)), (1, 1));
+    assert_eq!(
+        (f.pool.count(), old.accepted.load(Ordering::SeqCst)),
+        (1, 1)
+    );
     f.svc.close(&b.id).await;
 
     // 改了地址、还没有新连接时，监控和 Docker 继续用旧的。
@@ -360,7 +368,12 @@ async fn ping_measures_round_trip() {
     let mut t = f.open(&id).await;
     t.read_until("$ ").await;
 
-    let rtt = f.svc.ping(&t.id).await.unwrap().expect("已连接时应测到延迟");
+    let rtt = f
+        .svc
+        .ping(&t.id)
+        .await
+        .unwrap()
+        .expect("已连接时应测到延迟");
     assert!(rtt < WAIT, "本机延迟 {rtt:?}");
 
     let err = f.svc.ping("missing").await.unwrap_err();
@@ -556,7 +569,10 @@ async fn idle_output_sent_immediately() {
             t.read_until("$ ").await;
         }
     }
-    assert!(best < FLUSH_INTERVAL / 2, "空闲后的输出等了 {best:?} 才发出");
+    assert!(
+        best < FLUSH_INTERVAL / 2,
+        "空闲后的输出等了 {best:?} 才发出"
+    );
 }
 
 /// 转发到 target 的 TCP 代理；freeze 后不再转发任何数据，模拟网络中断。

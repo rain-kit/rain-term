@@ -206,8 +206,14 @@ mod tests {
     #[test]
     fn counts_pull_layers() {
         let mut p = TransferParser::new(Direction::Pull);
-        let mut got = p.feed(false, b"1.27: Pulling from library/nginx\na2abf6c4d29d: Pulling fs la");
-        got.extend(p.feed(false, b"yer\na9edb18cadd1: Already exists\na2abf6c4d29d: Downloading 1MB\n"));
+        let mut got = p.feed(
+            false,
+            b"1.27: Pulling from library/nginx\na2abf6c4d29d: Pulling fs la",
+        );
+        got.extend(p.feed(
+            false,
+            b"yer\na9edb18cadd1: Already exists\na2abf6c4d29d: Downloading 1MB\n",
+        ));
         got.extend(p.feed(false, b"a2abf6c4d29d: Pull complete\nDigest: sha256:x\nStatus: Downloaded newer image for nginx:1.27\n"));
         assert_eq!(
             got,
@@ -220,7 +226,10 @@ mod tests {
         assert!(p.reason().is_empty());
 
         let mut p = TransferParser::new(Direction::Pull);
-        let got = p.feed(false, b"Digest: sha256:x\r\nStatus: Image is up to date for nginx:1.27\r\n");
+        let got = p.feed(
+            false,
+            b"Digest: sha256:x\r\nStatus: Image is up to date for nginx:1.27\r\n",
+        );
         assert_eq!(got, vec![Update::UpToDate]);
     }
 
@@ -247,50 +256,84 @@ mod tests {
             ]
         );
         let mut p = TransferParser::new(Direction::Push);
-        assert!(p.feed(false, b"Status: Image is up to date for x\n").is_empty(), "推送没有已是最新");
-        assert_eq!(p.feed(false, b"4f4fb700ef54: Mounted from library/alpine\n"), vec![Update::Progress { done: 1, total: 1 }]);
+        assert!(
+            p.feed(false, b"Status: Image is up to date for x\n")
+                .is_empty(),
+            "推送没有已是最新"
+        );
+        assert_eq!(
+            p.feed(false, b"4f4fb700ef54: Mounted from library/alpine\n"),
+            vec![Update::Progress { done: 1, total: 1 }]
+        );
     }
 
     #[test]
     fn hex_tags_are_not_layers() {
         let mut p = TransferParser::new(Direction::Pull);
         let got = p.feed(false, b"0123456789abcdef: Pulling from team/app\na2abf6c4d29d: Pulling fs layer\na2abf6c4d29d: Pull complete\n");
-        assert_eq!(got, vec![Update::Progress { done: 0, total: 1 }, Update::Progress { done: 1, total: 1 }]);
+        assert_eq!(
+            got,
+            vec![
+                Update::Progress { done: 0, total: 1 },
+                Update::Progress { done: 1, total: 1 }
+            ]
+        );
 
         let mut p = TransferParser::new(Direction::Push);
-        let got = p.feed(false, b"5f70bf18a086: Pushed\n0123456789abcdef: digest: sha256:0123 size: 1570\n");
+        let got = p.feed(
+            false,
+            b"5f70bf18a086: Pushed\n0123456789abcdef: digest: sha256:0123 size: 1570\n",
+        );
         assert_eq!(got, vec![Update::Progress { done: 1, total: 1 }]);
     }
 
     #[test]
     fn reports_refused_stop() {
         let mut p = TransferParser::new(Direction::Pull);
-        assert_eq!(p.feed(false, b"#rt-stop-refused\n"), vec![Update::StopRefused]);
+        assert_eq!(
+            p.feed(false, b"#rt-stop-refused\n"),
+            vec![Update::StopRefused]
+        );
         assert!(p.stop_refused());
         let mut p = TransferParser::new(Direction::Pull);
-        assert!(p.feed(true, b"#rt-stop-refused\n").is_empty(), "只认标准输出");
+        assert!(
+            p.feed(true, b"#rt-stop-refused\n").is_empty(),
+            "只认标准输出"
+        );
         assert!(!p.stop_refused());
     }
 
     #[test]
     fn keeps_last_error_lines() {
         let mut p = TransferParser::new(Direction::Pull);
-        p.feed(true, b"Error response from daemon: manifest for nginx:1.99 not found: manifest unknown");
+        p.feed(
+            true,
+            b"Error response from daemon: manifest for nginx:1.99 not found: manifest unknown",
+        );
         assert!(p.reason().is_empty(), "没有换行时先攒着");
         assert!(p.finish().is_empty());
-        assert_eq!(p.reason(), vec!["Error response from daemon: manifest for nginx:1.99 not found: manifest unknown"]);
+        assert_eq!(
+            p.reason(),
+            vec!["Error response from daemon: manifest for nginx:1.99 not found: manifest unknown"]
+        );
 
         let mut p = TransferParser::new(Direction::Push);
         let lines: String = (1..=8).map(|i| format!("line {i}\n\n")).collect();
         p.feed(true, lines.as_bytes());
-        assert_eq!(p.reason(), vec!["line 4", "line 5", "line 6", "line 7", "line 8"]);
+        assert_eq!(
+            p.reason(),
+            vec!["line 4", "line 5", "line 6", "line 7", "line 8"]
+        );
     }
 
     #[test]
     fn commands() {
         let cmd = pull_command(true, "registry.example.com:5000/team/app:v1");
         assert!(cmd.starts_with("sh -c 'exec 3<&0; kids() {"));
-        assert!(cmd.contains("sudo -n kill $(kids $1) $1 2>/dev/null"), "sudo 不转发信号，要结束它下面的 docker");
+        assert!(
+            cmd.contains("sudo -n kill $(kids $1) $1 2>/dev/null"),
+            "sudo 不转发信号，要结束它下面的 docker"
+        );
         assert!(cmd.contains("}; sudo -n docker pull -- registry.example.com:5000/team/app:v1 &"));
         assert_eq!(cmd.matches('\'').count(), 2, "整个脚本在一对单引号里");
         let cmd = pull_command(false, "nginx");

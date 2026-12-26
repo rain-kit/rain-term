@@ -269,7 +269,11 @@ mod tests {
             ],
             &[],
         );
-        assert_eq!(got, [entry("a", 12, false), entry("b c", 34, false)], "合计行（目录本身）不算");
+        assert_eq!(
+            got,
+            [entry("a", 12, false), entry("b c", 34, false)],
+            "合计行（目录本身）不算"
+        );
     }
 
     #[test]
@@ -286,7 +290,10 @@ mod tests {
             &[],
         );
         assert!(got.is_empty(), "{got:?}");
-        assert!(run("/d", &[b"1\t/d/a\x00"], &[]).is_empty(), "没有标记时不解析");
+        assert!(
+            run("/d", &[b"1\t/d/a\x00"], &[]).is_empty(),
+            "没有标记时不解析"
+        );
     }
 
     #[test]
@@ -300,11 +307,18 @@ mod tests {
                 b": Permission denied\n",
             ],
         );
-        assert_eq!(got, [entry("a", 10, false), entry("a", 10, true)], "已经给出的结果再发一次，只发一次");
+        assert_eq!(
+            got,
+            [entry("a", 10, false), entry("a", 10, true)],
+            "已经给出的结果再发一次，只发一次"
+        );
 
         let mut p = Parser::new("/srv");
         let mut got = Vec::new();
-        p.stderr(b"du: cannot read directory '/srv/b/x': Permission denied\n", &mut |e| got.push(e));
+        p.stderr(
+            b"du: cannot read directory '/srv/b/x': Permission denied\n",
+            &mut |e| got.push(e),
+        );
         p.stdout(b"#rt-du\x005\t/srv/b\x00", &mut |e| got.push(e));
         assert_eq!(got, [entry("b", 5, true)], "错误先到时结果直接带上不完整");
     }
@@ -312,7 +326,10 @@ mod tests {
     #[test]
     fn scripts_quote_dir() {
         let s = du_script("/data/it's", true);
-        assert!(s.contains(r"sudo -n -- du -0 -b -x -d 1 -- '/data/it'\''s'"), "{s}");
+        assert!(
+            s.contains(r"sudo -n -- du -0 -b -x -d 1 -- '/data/it'\''s'"),
+            "{s}"
+        );
         assert!(s.contains("timeout 30"));
         assert!(!du_script("/x", false).contains("sudo"));
         assert!(probe_script(false).contains("du -0 -b -x -d 0 -- /dev/null"));

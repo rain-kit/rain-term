@@ -41,14 +41,23 @@ fn parse(text: &str) -> Result<Vec<Connection>, Msg> {
     }
     let crypto = Crypto::of(root);
     let mut out = Vec::new();
-    if root.attribute("FullFileEncryption").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+    if root
+        .attribute("FullFileEncryption")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
         let inner = crypto
             .as_ref()
             .and_then(|c| c.decrypt(root.text().unwrap_or("")))
             .ok_or_else(sessions::encrypted)?;
         let wrapped = format!("<Nodes>{inner}</Nodes>");
         let doc = Document::parse(&wrapped).map_err(|_| sessions::invalid_file())?;
-        walk(doc.root_element(), "", &Inherit::default(), crypto.as_ref(), &mut out);
+        walk(
+            doc.root_element(),
+            "",
+            &Inherit::default(),
+            crypto.as_ref(),
+            &mut out,
+        );
     } else {
         walk(root, "", &Inherit::default(), crypto.as_ref(), &mut out);
     }
@@ -64,7 +73,10 @@ struct Crypto {
 impl Crypto {
     fn of(root: Node) -> Option<Crypto> {
         let crypto = match root.attribute("EncryptionEngine") {
-            None => Crypto { gcm: false, iterations: 0 },
+            None => Crypto {
+                gcm: false,
+                iterations: 0,
+            },
             Some(engine) => {
                 let mode = root.attribute("BlockCipherMode").unwrap_or("GCM");
                 if !engine.eq_ignore_ascii_case("AES") || !mode.eq_ignore_ascii_case("GCM") {
@@ -74,7 +86,10 @@ impl Crypto {
                     .attribute("KdfIterations")
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(DEFAULT_ITERATIONS);
-                Crypto { gcm: true, iterations }
+                Crypto {
+                    gcm: true,
+                    iterations,
+                }
             }
         };
         match root.attribute("Protected") {
@@ -151,39 +166,76 @@ impl Inherit {
         };
         let attr = |name: &str| node.attribute(name).unwrap_or("").trim().to_string();
         Inherit {
-            user: if inherits("Username") { parent.user.clone() } else { attr("Username") },
+            user: if inherits("Username") {
+                parent.user.clone()
+            } else {
+                attr("Username")
+            },
             password: if inherits("Password") {
                 parent.password.clone()
             } else {
-                crypto.zip(node.attribute("Password")).and_then(|(c, p)| c.decrypt(p)).unwrap_or_default()
+                crypto
+                    .zip(node.attribute("Password"))
+                    .and_then(|(c, p)| c.decrypt(p))
+                    .unwrap_or_default()
             },
-            domain: if inherits("Domain") { parent.domain.clone() } else { attr("Domain") },
+            domain: if inherits("Domain") {
+                parent.domain.clone()
+            } else {
+                attr("Domain")
+            },
         }
     }
 }
 
-fn walk(parent: Node, group: &str, inherit: &Inherit, crypto: Option<&Crypto>, out: &mut Vec<Connection>) {
+fn walk(
+    parent: Node,
+    group: &str,
+    inherit: &Inherit,
+    crypto: Option<&Crypto>,
+    out: &mut Vec<Connection>,
+) {
     for node in parent.children().filter(|n| n.has_tag_name("Node")) {
         let name = node.attribute("Name").unwrap_or("").trim();
         let values = Inherit::of(node, inherit, crypto);
-        if node.attribute("Type").is_some_and(|t| t.eq_ignore_ascii_case("Container")) {
-            let sub = if group.is_empty() { name.to_string() } else { format!("{group}/{name}") };
+        if node
+            .attribute("Type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("Container"))
+        {
+            let sub = if group.is_empty() {
+                name.to_string()
+            } else {
+                format!("{group}/{name}")
+            };
             walk(node, &sub, &values, crypto, out);
             continue;
         }
         let host = node.attribute("Hostname").unwrap_or("").trim();
         let protocol = node.attribute("Protocol").unwrap_or("");
-        let port = node.attribute("Port").and_then(|p| p.trim().parse().ok()).unwrap_or(0);
+        let port = node
+            .attribute("Port")
+            .and_then(|p| p.trim().parse().ok())
+            .unwrap_or(0);
         let params = match protocol.to_ascii_uppercase().as_str() {
             _ if host.is_empty() => continue,
             "SSH2" | "SSH1" => {
-                let mut p = sessions::ssh_params(host.to_string(), port, values.user, &[], &mut |_: &str| None);
+                let mut p = sessions::ssh_params(
+                    host.to_string(),
+                    port,
+                    values.user,
+                    &[],
+                    &mut |_: &str| None,
+                );
                 p.password = values.password;
                 ConnParams::Ssh(p)
             }
             "RDP" => ConnParams::Rdp(RdpParams {
                 host: host.to_string(),
-                port: if port > 0 { port } else { RdpParams::default().port },
+                port: if port > 0 {
+                    port
+                } else {
+                    RdpParams::default().port
+                },
                 user: match (values.domain.as_str(), values.user.as_str()) {
                     ("", u) | (_, u @ "") => u.to_string(),
                     (d, u) => format!("{d}\\{u}"),
@@ -214,10 +266,22 @@ mod tests {
         let salt = [7u8; 16];
         let nonce = [9u8; 16];
         let mut key = [0u8; 32];
-        ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA1, NonZeroU32::new(iterations).unwrap(), &salt, password.as_bytes(), &mut key);
+        ring::pbkdf2::derive(
+            ring::pbkdf2::PBKDF2_HMAC_SHA1,
+            NonZeroU32::new(iterations).unwrap(),
+            &salt,
+            password.as_bytes(),
+            &mut key,
+        );
         let cipher = AesGcm::<Aes256, U16>::new(&key.into());
         let ct = cipher
-            .encrypt(&Nonce::<U16>::from(nonce), Payload { msg: plain.as_bytes(), aad: &salt })
+            .encrypt(
+                &Nonce::<U16>::from(nonce),
+                Payload {
+                    msg: plain.as_bytes(),
+                    aad: &salt,
+                },
+            )
             .unwrap();
         BASE64.encode([&salt[..], &nonce[..], &ct].concat())
     }
@@ -242,7 +306,9 @@ mod tests {
     }
 
     fn doc(head: &str, body: &str) -> String {
-        format!(r#"<?xml version="1.0" encoding="utf-8"?><mrng:Connections xmlns:mrng="http://mremoteng.org" Name="Connections" {head}>{body}</mrng:Connections>"#)
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><mrng:Connections xmlns:mrng="http://mremoteng.org" Name="Connections" {head}>{body}</mrng:Connections>"#
+        )
     }
 
     fn body(enc: impl Fn(&str) -> String) -> String {
@@ -259,10 +325,16 @@ mod tests {
     }
 
     fn check(conns: &[Connection], passwords: bool) {
-        let names: Vec<_> = conns.iter().map(|c| (c.name.as_str(), c.group.as_str())).collect();
+        let names: Vec<_> = conns
+            .iter()
+            .map(|c| (c.name.as_str(), c.group.as_str()))
+            .collect();
         assert_eq!(names, [("web", "生产"), ("win", "生产"), ("db", "")]);
         let web = ssh_of(&conns[0]);
-        assert_eq!((web.host.as_str(), web.port, web.user.as_str()), ("10.0.0.1", 2222, "ops"));
+        assert_eq!(
+            (web.host.as_str(), web.port, web.user.as_str()),
+            ("10.0.0.1", 2222, "ops")
+        );
         assert_eq!(conns[0].note, "主站");
         let win = rdp_of(&conns[1]);
         assert_eq!((win.port, win.user.as_str()), (3389, r"CORP\admin"));
@@ -294,7 +366,10 @@ mod tests {
 
     #[test]
     fn parses_legacy_cbc_and_full_file_encryption() {
-        let head = format!(r#"Protected="{}" ConfVersion="2.5""#, encrypt_cbc("ThisIsNotProtected"));
+        let head = format!(
+            r#"Protected="{}" ConfVersion="2.5""#,
+            encrypt_cbc("ThisIsNotProtected")
+        );
         check(&parse(&doc(&head, &body(encrypt_cbc))).unwrap(), true);
 
         let enc = |s: &str| encrypt_gcm(s, DEFAULT_PASSWORD, 10000);

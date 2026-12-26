@@ -23,7 +23,7 @@ use rain_term::service::hostkey::HostKeyService;
 use rain_term::service::pool::ClientPool;
 use rain_term::service::session::{SessionEvent, SessionService};
 use rain_term::service::sftp::{AutoSizeEnd, FileKind, OpenOptions, SftpEvent, SftpService};
-use rain_term::service::tunnel::{TunnelService, Tuning};
+use rain_term::service::tunnel::{Tuning, TunnelService};
 use rain_term::store::{ConnStore, TunnelStore};
 use russh::keys::ssh_key::LineEnding;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -444,7 +444,12 @@ async fn key_auth(c: &Containers) {
         ..ssh("127.0.0.1", c.target)
     };
     for (name, passphrase) in cases {
-        let key = import(name, c.sh("target", &format!("cat /tmp/{name}")), passphrase).unwrap();
+        let key = import(
+            name,
+            c.sh("target", &format!("cat /tmp/{name}")),
+            passphrase,
+        )
+        .unwrap();
         let r = f.test(key_params(key.id)).await;
         assert!(r.is_ok(), "{name} 应能登录：{r:?}");
     }
@@ -452,7 +457,10 @@ async fn key_auth(c: &Containers) {
     assert_eq!(bad.msg.i18n, "err.ssh.keyDecryptFailed");
     let other = random_key().to_openssh(LineEnding::LF).unwrap().to_string();
     let other = import("other", other, "").unwrap();
-    assert_eq!(f.test(key_params(other.id)).await, Err("err.ssh.authDenied"));
+    assert_eq!(
+        f.test(key_params(other.id)).await,
+        Err("err.ssh.authDenied")
+    );
 }
 
 async fn agent_auth(c: &Containers) {
@@ -612,7 +620,10 @@ async fn sftp_transfer(c: &Containers) {
         up.bytes >= walked.bytes && up.files.is_none() && !up.partial,
         "du 的结果还包含目录本身的大小: {up:?}"
     );
-    assert!(sized[&format!("{HOME}/空 格")].bytes >= 3, "中文和空格目录名");
+    assert!(
+        sized[&format!("{HOME}/空 格")].bytes >= 3,
+        "中文和空格目录名"
+    );
     assert!(
         !sized.contains_key(&format!("{HOME}/etc-link")),
         "不跟随符号链接"

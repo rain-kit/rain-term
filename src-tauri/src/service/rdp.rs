@@ -16,7 +16,9 @@ use super::hostkey::HostKeyService;
 use super::pool::{Client, ClientPool};
 use crate::core::rdp::input::InputEvent;
 use crate::core::rdp::transfer::{RemoteFiles, TransferStatus, Upload};
-use crate::core::rdp::{self, BoxStream, Command, Event, Frames, RdpError, RdpTarget, Reply, drive};
+use crate::core::rdp::{
+    self, BoxStream, Command, Event, Frames, RdpError, RdpTarget, Reply, drive,
+};
 use crate::error::{self, ApiError, ApiResult};
 use crate::i18n::Msg;
 use crate::model::{ConnParams, Connection, RdpParams, RdpResolution};
@@ -144,7 +146,10 @@ impl RdpService {
         let opts = self.host_keys.rdp_options(&conn.id, &conn.name);
         let cancel = CancellationToken::new();
         let id = new_id();
-        self.connecting.lock().unwrap().insert(id.clone(), cancel.clone());
+        self.connecting
+            .lock()
+            .unwrap()
+            .insert(id.clone(), cancel.clone());
         let connecting = Connecting { svc: self, id: &id };
 
         let (stream, jump) = self.stream(&conn, p, &cancel).await?;
@@ -254,7 +259,14 @@ impl RdpService {
         let port = p.port as u16;
         let Some(jump_id) = conn.jump_ref() else {
             let proxy = self.conns.proxy_for(conn)?;
-            let s = rdp::dial_tcp(&p.host, port, proxy.as_deref(), rdp::DEFAULT_TIMEOUT, cancel).await?;
+            let s = rdp::dial_tcp(
+                &p.host,
+                port,
+                proxy.as_deref(),
+                rdp::DEFAULT_TIMEOUT,
+                cancel,
+            )
+            .await?;
             return Ok((s, None));
         };
         let jump = self.conns.resolve(jump_id)?;
@@ -289,9 +301,7 @@ impl RdpService {
     fn send(&self, id: &str, cmd: Command) -> ApiResult<()> {
         let sessions = self.sessions.lock().unwrap();
         let s = sessions.get(id).ok_or_else(|| error::RDP_NOT_FOUND.err())?;
-        s.commands
-            .send(cmd)
-            .map_err(|_| error::RDP_NOT_FOUND.err())
+        s.commands.send(cmd).map_err(|_| error::RDP_NOT_FOUND.err())
     }
 
     pub fn input(&self, id: &str, events: Vec<InputEvent>) -> ApiResult<()> {

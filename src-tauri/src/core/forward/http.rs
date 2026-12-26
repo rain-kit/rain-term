@@ -29,7 +29,10 @@ pub struct RequestHead {
 
 impl RequestHead {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -65,7 +68,9 @@ pub async fn read_head<R: AsyncBufRead + Unpin>(r: &mut R) -> io::Result<Request
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "HTTP 请求格式错误");
     let mut parts = lines[0].split_whitespace();
     let (method, uri, version) = match (parts.next(), parts.next(), parts.next()) {
-        (Some(m), Some(u), Some(v)) if v.starts_with("HTTP/") => (m.to_string(), u.to_string(), v.to_string()),
+        (Some(m), Some(u), Some(v)) if v.starts_with("HTTP/") => {
+            (m.to_string(), u.to_string(), v.to_string())
+        }
         _ => return Err(bad()),
     };
     let mut headers = Vec::with_capacity(lines.len() - 1);
@@ -73,17 +78,30 @@ pub async fn read_head<R: AsyncBufRead + Unpin>(r: &mut R) -> io::Result<Request
         let (k, v) = l.split_once(':').ok_or_else(bad)?;
         headers.push((k.trim().to_string(), v.trim().to_string()));
     }
-    Ok(RequestHead { method, uri, version, headers })
+    Ok(RequestHead {
+        method,
+        uri,
+        version,
+        headers,
+    })
 }
 
 pub fn check_auth(head: &RequestHead, auth: &Credentials) -> bool {
-    let Some(h) = head.header("Proxy-Authorization") else { return false };
-    let Some((scheme, encoded)) = h.split_once(' ') else { return false };
+    let Some(h) = head.header("Proxy-Authorization") else {
+        return false;
+    };
+    let Some((scheme, encoded)) = h.split_once(' ') else {
+        return false;
+    };
     if !scheme.eq_ignore_ascii_case("Basic") {
         return false;
     }
-    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else { return false };
-    let Some(i) = raw.iter().position(|&b| b == b':') else { return false };
+    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
+        return false;
+    };
+    let Some(i) = raw.iter().position(|&b| b == b':') else {
+        return false;
+    };
     auth.matches(&raw[..i], &raw[i + 1..])
 }
 
@@ -123,7 +141,11 @@ pub fn split_absolute_uri(uri: &str) -> Option<(String, u16, String, String)> {
     if host.is_empty() {
         return None;
     }
-    let mut path = rest[path_start..].split('#').next().unwrap_or("").to_string();
+    let mut path = rest[path_start..]
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .to_string();
     if !path.starts_with('/') {
         path.insert(0, '/');
     }
@@ -134,7 +156,11 @@ pub fn split_absolute_uri(uri: &str) -> Option<(String, u16, String, String)> {
 pub fn rewrite_head(head: &RequestHead, path: &str, authority: &str) -> Vec<u8> {
     let listed: Vec<String> = head
         .header("Connection")
-        .map(|v| v.split(',').map(|s| s.trim().to_ascii_lowercase()).collect())
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect()
+        })
         .unwrap_or_default();
     let mut out = format!("{} {} {}\r\n", head.method, path, head.version);
     let mut has_host = false;
@@ -153,7 +179,12 @@ pub fn rewrite_head(head: &RequestHead, path: &str, authority: &str) -> Vec<u8> 
     out.into_bytes()
 }
 
-pub async fn write_error<W: AsyncWrite + Unpin>(w: &mut W, code: u16, reason: &str, body: &str) -> io::Result<()> {
+pub async fn write_error<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    code: u16,
+    reason: &str,
+    body: &str,
+) -> io::Result<()> {
     let resp = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -171,8 +202,14 @@ mod tests {
 
     #[test]
     fn host_port_parsing() {
-        assert_eq!(split_host_port("example.com", 443), Some(("example.com".into(), 443)));
-        assert_eq!(split_host_port("example.com:8443", 443), Some(("example.com".into(), 8443)));
+        assert_eq!(
+            split_host_port("example.com", 443),
+            Some(("example.com".into(), 443))
+        );
+        assert_eq!(
+            split_host_port("example.com:8443", 443),
+            Some(("example.com".into(), 8443))
+        );
         assert_eq!(split_host_port("[::1]:80", 443), Some(("::1".into(), 80)));
         assert_eq!(split_host_port("[::1]", 443), Some(("::1".into(), 443)));
         assert_eq!(split_host_port("::1", 443), Some(("::1".into(), 443)));
@@ -183,7 +220,12 @@ mod tests {
     fn absolute_uri() {
         assert_eq!(
             split_absolute_uri("http://example.com/a?b=1"),
-            Some(("example.com".into(), 80, "/a?b=1".into(), "example.com".into()))
+            Some((
+                "example.com".into(),
+                80,
+                "/a?b=1".into(),
+                "example.com".into()
+            ))
         );
         assert_eq!(
             split_absolute_uri("HTTP://u:p@[::1]:8080?x"),
@@ -201,6 +243,9 @@ mod tests {
         assert_eq!(head.method, "GET");
         let (_, _, path, authority) = split_absolute_uri(&head.uri).unwrap();
         let out = String::from_utf8(rewrite_head(&head, &path, &authority)).unwrap();
-        assert_eq!(out, "GET /x HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+        assert_eq!(
+            out,
+            "GET /x HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        );
     }
 }

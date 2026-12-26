@@ -151,7 +151,12 @@ impl<S: Subscriber> Layer<S> for RingLayer {
                 let _ = write!(fields, "{k}={val}");
             }
         }
-        ring().push(level_name(*event.metadata().level()), v.message, fields, tunnel);
+        ring().push(
+            level_name(*event.metadata().level()),
+            v.message,
+            fields,
+            tunnel,
+        );
     }
 }
 

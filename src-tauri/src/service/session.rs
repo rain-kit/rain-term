@@ -155,7 +155,9 @@ impl InboxState {
     fn trim(&mut self) {
         let mut at_line_start = true;
         while self.bytes > MAX_BACKLOG {
-            let Some(d) = self.chunks.pop_front() else { break };
+            let Some(d) = self.chunks.pop_front() else {
+                break;
+            };
             self.bytes -= d.len();
             self.skipped += d.len();
             at_line_start = d.last() == Some(&b'\n');

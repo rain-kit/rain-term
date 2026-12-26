@@ -579,16 +579,7 @@ impl SshClient {
         let stream = self
             .open_tunnel(jump, &t.host, t.port, opts.timeout, cancel)
             .await?;
-        handshake(
-            stream,
-            t,
-            method,
-            opts,
-            cancel,
-            begin,
-            Some(self.clone()),
-        )
-        .await
+        handshake(stream, t, method, opts, cancel, begin, Some(self.clone())).await
     }
 
     /// 通过 direct-tcpip 让服务器连接 host:port，返回这条 channel 上的字节流；jump 是本连接在提示里的名称。
@@ -637,9 +628,9 @@ impl SshClient {
             .channel_open_direct_tcpip(host, port as u32, oh, op)
             .await
             .map_err(|e| match e {
-                russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited) => {
-                    DialError::Prohibited(join_host_port(host, port))
-                }
+                russh::Error::ChannelOpenFailure(
+                    ChannelOpenFailure::AdministrativelyProhibited,
+                ) => DialError::Prohibited(join_host_port(host, port)),
                 russh::Error::ChannelOpenFailure(f) => {
                     DialError::Unreachable(f.description().to_string())
                 }

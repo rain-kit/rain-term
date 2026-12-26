@@ -29,7 +29,11 @@ pub(crate) fn load_file(path: &Path, import_key: &mut ImportKey) -> Result<Vec<C
 /// 读取本机注册表里 PuTTY 和 KiTTY 保存的会话。
 #[cfg(windows)]
 pub(crate) fn load_local(import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg> {
-    let keys: Vec<RegKey> = REGISTRY.iter().filter_map(|k| regfile::export(k)).flatten().collect();
+    let keys: Vec<RegKey> = REGISTRY
+        .iter()
+        .filter_map(|k| regfile::export(k))
+        .flatten()
+        .collect();
     if !keys.iter().any(|k| k.child_of("Sessions").is_some()) {
         return Err(sessions::no_local());
     }
@@ -47,7 +51,9 @@ fn from_keys(keys: &[RegKey], import_key: &mut ImportKey) -> Vec<Connection> {
     let mut conns = Vec::new();
     let mut proxies = Vec::new();
     for (i, k) in keys.iter().enumerate() {
-        let Some(name) = k.child_of("Sessions") else { continue };
+        let Some(name) = k.child_of("Sessions") else {
+            continue;
+        };
         let name = regfile::unmunge(name);
         let protocol = k.get("Protocol");
         if name == "Default Settings"
@@ -60,7 +66,13 @@ fn from_keys(keys: &[RegKey], import_key: &mut ImportKey) -> Vec<Connection> {
         if host.is_empty() {
             continue;
         }
-        let params = sessions::ssh_params(host, port(k, "PortNumber"), user, &[k.get("PublicKeyFile").to_string()], import_key);
+        let params = sessions::ssh_params(
+            host,
+            port(k, "PortNumber"),
+            user,
+            &[k.get("PublicKeyFile").to_string()],
+            import_key,
+        );
         if k.num("ProxyMethod") == Some(PROXY_SSH) && !k.get("ProxyHost").trim().is_empty() {
             proxies.push(Proxy {
                 conn: conns.len(),
@@ -84,7 +96,10 @@ fn from_keys(keys: &[RegKey], import_key: &mut ImportKey) -> Vec<Connection> {
             Some(c) => c.id.clone(),
             None => {
                 let (user, host) = sessions::split_user(&p.host, &p.user);
-                hops.id_for(&conns, sessions::ssh_params(host, p.port, user, &[], import_key))
+                hops.id_for(
+                    &conns,
+                    sessions::ssh_params(host, p.port, user, &[], import_key),
+                )
             }
         };
         *conns[p.conn].jump_ref_mut() = jump;
@@ -100,7 +115,11 @@ fn port(k: &RegKey, name: &str) -> i32 {
 /// KiTTY 的会话文件夹，`Default` 表示没有分组。
 fn folder(value: &str) -> String {
     let value = value.trim().replace('\\', "/");
-    if value.eq_ignore_ascii_case("Default") { String::new() } else { value }
+    if value.eq_ignore_ascii_case("Default") {
+        String::new()
+    } else {
+        value
+    }
 }
 
 #[cfg(test)]
@@ -154,18 +173,35 @@ mod tests {
     #[test]
     fn parses_sessions_proxies_and_kitty_folders() {
         let keys = regfile::parse(REG).unwrap();
-        let conns = from_keys(&keys, &mut |p: &str| (p == r"C:\keys\ops.ppk").then(|| "k1".into()));
-        let by = |n: &str| conns.iter().find(|c| c.name == n).unwrap_or_else(|| panic!("{n}"));
+        let conns = from_keys(&keys, &mut |p: &str| {
+            (p == r"C:\keys\ops.ppk").then(|| "k1".into())
+        });
+        let by = |n: &str| {
+            conns
+                .iter()
+                .find(|c| c.name == n)
+                .unwrap_or_else(|| panic!("{n}"))
+        };
         let names: Vec<_> = conns.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["bastion", "生产 db", "inner", "kitty", "gw@10.9.9.9"]);
+        assert_eq!(
+            names,
+            ["bastion", "生产 db", "inner", "kitty", "gw@10.9.9.9"]
+        );
 
         let b = ssh_of(by("bastion"));
-        assert_eq!((b.host.as_str(), b.port, b.user.as_str()), ("10.0.0.1", 22, "ops"));
+        assert_eq!(
+            (b.host.as_str(), b.port, b.user.as_str()),
+            ("10.0.0.1", 22, "ops")
+        );
         assert_eq!((b.auth, b.key_id.as_str()), (AuthType::Key, "k1"));
 
         let db = by("生产 db");
         assert_eq!((ssh_of(db).port, ssh_of(db).user.as_str()), (2222, "root"));
-        assert_eq!(db.jump_ref(), Some(by("bastion").id.as_str()), "代理主机是已保存会话的名字");
+        assert_eq!(
+            db.jump_ref(),
+            Some(by("bastion").id.as_str()),
+            "代理主机是已保存会话的名字"
+        );
 
         let gw = by("gw@10.9.9.9");
         assert_eq!(ssh_of(gw).port, 2049);

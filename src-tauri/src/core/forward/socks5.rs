@@ -52,7 +52,11 @@ where
     let mut methods = vec![0u8; hdr[1] as usize];
     c.read_exact(&mut methods).await?;
 
-    let want = if auth.is_some() { METHOD_USER_PASS } else { METHOD_NO_AUTH };
+    let want = if auth.is_some() {
+        METHOD_USER_PASS
+    } else {
+        METHOD_NO_AUTH
+    };
     if !methods.contains(&want) {
         let _ = c.write_all(&[VERSION, METHOD_NO_ACCEPTABLE]).await;
         return Err(Socks5Error::NoAcceptableMethod);
@@ -89,7 +93,10 @@ pub async fn read_request<S: AsyncRead + Unpin>(c: &mut S) -> Result<(String, u1
     }
     if hdr[1] != CMD_CONNECT {
         // SSH 的 direct-tcpip 只能转发 TCP，BIND 和 UDP ASSOCIATE 都不支持。
-        return Err(Socks5Error::Reply { code: REP_COMMAND_NOT_SUPPORTED, msg: format!("不支持的命令: {}", hdr[1]) });
+        return Err(Socks5Error::Reply {
+            code: REP_COMMAND_NOT_SUPPORTED,
+            msg: format!("不支持的命令: {}", hdr[1]),
+        });
     }
     let host = match hdr[3] {
         ATYP_IPV4 => {
@@ -105,12 +112,18 @@ pub async fn read_request<S: AsyncRead + Unpin>(c: &mut S) -> Result<(String, u1
         ATYP_DOMAIN => {
             let name = read_len_prefixed(c).await?;
             if name.is_empty() {
-                return Err(Socks5Error::Reply { code: REP_ADDR_NOT_SUPPORTED, msg: "域名为空".into() });
+                return Err(Socks5Error::Reply {
+                    code: REP_ADDR_NOT_SUPPORTED,
+                    msg: "域名为空".into(),
+                });
             }
             String::from_utf8_lossy(&name).into_owned()
         }
         other => {
-            return Err(Socks5Error::Reply { code: REP_ADDR_NOT_SUPPORTED, msg: format!("不支持的地址类型: {other}") });
+            return Err(Socks5Error::Reply {
+                code: REP_ADDR_NOT_SUPPORTED,
+                msg: format!("不支持的地址类型: {other}"),
+            });
         }
     };
     let mut port = [0u8; 2];
@@ -119,6 +132,7 @@ pub async fn read_request<S: AsyncRead + Unpin>(c: &mut S) -> Result<(String, u1
 }
 
 pub async fn write_reply<S: AsyncWrite + Unpin>(c: &mut S, code: u8) -> io::Result<()> {
-    c.write_all(&[VERSION, code, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0]).await?;
+    c.write_all(&[VERSION, code, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+        .await?;
     c.flush().await
 }

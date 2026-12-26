@@ -43,7 +43,12 @@ static FAULTS: LazyLock<Mutex<HashMap<PathBuf, Arc<Faults>>>> = LazyLock::new(Mu
 
 /// 根目录是 root 的测试服务器的故障设置。
 pub fn faults(root: &Path) -> Arc<Faults> {
-    FAULTS.lock().unwrap().entry(root.to_path_buf()).or_default().clone()
+    FAULTS
+        .lock()
+        .unwrap()
+        .entry(root.to_path_buf())
+        .or_default()
+        .clone()
 }
 
 enum Opened {
@@ -150,7 +155,9 @@ impl russh_sftp::server::Handler for FakeFs {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
         let denied = self.faults.deny_open.lock().unwrap().clone();
-        if pflags.contains(OpenFlags::WRITE) && denied.is_some_and(|n| filename.ends_with(&format!("/{n}"))) {
+        if pflags.contains(OpenFlags::WRITE)
+            && denied.is_some_and(|n| filename.ends_with(&format!("/{n}")))
+        {
             return Err(StatusCode::PermissionDenied);
         }
         let f = OpenOptions::from(pflags)
@@ -165,7 +172,11 @@ impl russh_sftp::server::Handler for FakeFs {
     }
 
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, StatusCode> {
-        if let Opened::File(_) = self.handles.remove(handle.as_bytes()).ok_or(StatusCode::Failure)? {
+        if let Opened::File(_) = self
+            .handles
+            .remove(handle.as_bytes())
+            .ok_or(StatusCode::Failure)?
+        {
             self.faults.open_files.fetch_sub(1, Ordering::SeqCst);
         }
         Ok(ok(id))

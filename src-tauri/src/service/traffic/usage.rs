@@ -73,7 +73,10 @@ impl UsageStore {
                 UsageFile::default()
             }
         };
-        UsageStore { path, inner: Mutex::new(Inner { data, dirty: false }) }
+        UsageStore {
+            path,
+            inner: Mutex::new(Inner { data, dirty: false }),
+        }
     }
 
     /// 把各隧道的新增流量（ID、上传、下载）记到指定日期。
@@ -99,7 +102,9 @@ impl UsageStore {
 
     /// 累计流量和最近 days 天（含今天）的每日流量。
     pub fn view(&self, today: NaiveDate, days: u64) -> UsageView {
-        let from = today.checked_sub_days(Days::new(days.saturating_sub(1))).unwrap_or(NaiveDate::MIN);
+        let from = today
+            .checked_sub_days(Days::new(days.saturating_sub(1)))
+            .unwrap_or(NaiveDate::MIN);
         let inner = self.inner.lock().unwrap();
         let tunnels = inner
             .data
@@ -107,7 +112,13 @@ impl UsageStore {
             .iter()
             .map(|(id, u)| {
                 let days = u.days.range(from..=today).map(|(d, b)| (*d, *b)).collect();
-                (id.clone(), TunnelUsage { total: u.total, days })
+                (
+                    id.clone(),
+                    TunnelUsage {
+                        total: u.total,
+                        days,
+                    },
+                )
             })
             .collect();
         UsageView { today, tunnels }
@@ -120,7 +131,9 @@ impl UsageStore {
             if !inner.dirty {
                 return;
             }
-            let cutoff = today.checked_sub_days(Days::new(KEEP_DAYS - 1)).unwrap_or(NaiveDate::MIN);
+            let cutoff = today
+                .checked_sub_days(Days::new(KEEP_DAYS - 1))
+                .unwrap_or(NaiveDate::MIN);
             for u in inner.data.tunnels.values_mut() {
                 u.days.retain(|d, _| *d >= cutoff);
             }
@@ -153,7 +166,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rt-usage-{}", crate::util::new_id()));
         let path = dir.join("tunnel_traffic.json");
         let store = UsageStore::open(path.clone());
-        store.add(day("2026-11-13"), [("a".into(), 10, 20), ("b".into(), 0, 0)]);
+        store.add(
+            day("2026-11-13"),
+            [("a".into(), 10, 20), ("b".into(), 0, 0)],
+        );
         store.add(day("2026-11-14"), [("a".into(), 1, 2)]);
         store.add(day("2026-11-14"), [("a".into(), 1, 2)]);
 
@@ -168,7 +184,10 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\"2026-11-13\""));
         let reopened = UsageStore::open(path.clone());
-        assert_eq!(reopened.view(day("2026-11-14"), 30).tunnels, store.view(day("2026-11-14"), 30).tunnels);
+        assert_eq!(
+            reopened.view(day("2026-11-14"), 30).tunnels,
+            store.view(day("2026-11-14"), 30).tunnels
+        );
 
         reopened.remove("a");
         assert!(reopened.view(day("2026-11-14"), 30).tunnels.is_empty());

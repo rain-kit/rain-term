@@ -72,7 +72,11 @@ fn parse(text: &str, import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg>
             "" | "ssh" => {
                 let mut p = ssh(b, &title(b), import_key);
                 p.init_dir = str_of(b, "startDirectoryRemote").to_string();
-                let mut hops = b.get("connectionHoppings").and_then(Value::as_array).cloned().unwrap_or_default();
+                let mut hops = b
+                    .get("connectionHoppings")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
                 hops.retain(|h| !str_of(h, "host").is_empty());
                 if !hops.is_empty() {
                     p.jump_id = PENDING_JUMP.into();
@@ -107,7 +111,11 @@ fn parse(text: &str, import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg>
     for (idx, hops) in hoppings {
         let mut previous = String::new();
         for h in &hops {
-            let mut p = ssh(h, &format!("{}@{}", str_of(h, "username"), str_of(h, "host")), import_key);
+            let mut p = ssh(
+                h,
+                &format!("{}@{}", str_of(h, "username"), str_of(h, "host")),
+                import_key,
+            );
             p.jump_id = previous.clone();
             let id = extra.id_for(&conns, p);
             previous = id;
@@ -155,14 +163,28 @@ fn port(b: &Value) -> i32 {
 
 /// 书签和跳板机共用：地址、用户、密码和私钥。私钥导入不了时改用密码认证。
 fn ssh(b: &Value, key_name: &str, import_key: &mut ImportKey) -> SshParams {
-    let mut p = sessions::ssh_params(str_of(b, "host").to_string(), port(b), str_of(b, "username").to_string(), &[], &mut |_: &str| None);
+    let mut p = sessions::ssh_params(
+        str_of(b, "host").to_string(),
+        port(b),
+        str_of(b, "username").to_string(),
+        &[],
+        &mut |_: &str| None,
+    );
     p.password = password(b, "password");
     let key = str_of(b, "privateKey");
     if str_of(b, "authType") != "password" && !key.is_empty() {
-        let text = if looks_like_key(key) { Some(key.to_string()) } else { read_key_file(key) };
+        let text = if looks_like_key(key) {
+            Some(key.to_string())
+        } else {
+            read_key_file(key)
+        };
         let raw = b.get("passphrase").and_then(Value::as_str).unwrap_or("");
         let id = text.and_then(|t| {
-            import_key(key_name, &t, raw).or_else(|| encrypted(b).then(|| import_key(key_name, &t, &decode(raw))).flatten())
+            import_key(key_name, &t, raw).or_else(|| {
+                encrypted(b)
+                    .then(|| import_key(key_name, &t, &decode(raw)))
+                    .flatten()
+            })
         });
         if let Some(id) = id {
             p.auth = AuthType::Key;
@@ -190,7 +212,11 @@ fn encrypted(b: &Value) -> bool {
 
 fn password(b: &Value, key: &str) -> String {
     let raw = b.get(key).and_then(Value::as_str).unwrap_or("");
-    if encrypted(b) { decode(raw) } else { raw.to_string() }
+    if encrypted(b) {
+        decode(raw)
+    } else {
+        raw.to_string()
+    }
 }
 
 /// electerm 旧数据的密码：第 i 个 UTF-16 码元加了 i+1。
@@ -242,7 +268,9 @@ impl Groups {
             if g == DEFAULT_GROUP || names.len() > 16 {
                 break;
             }
-            let Some((name, parent)) = self.group.get(g) else { break };
+            let Some((name, parent)) = self.group.get(g) else {
+                break;
+            };
             names.push(name.trim());
             cur = (!parent.is_empty()).then_some(parent.as_str());
         }
@@ -258,7 +286,11 @@ mod tests {
     use crate::model::tests::{rdp_of, ssh_of};
 
     fn encode(s: &str) -> String {
-        let units: Vec<u16> = s.encode_utf16().enumerate().map(|(i, u)| u.wrapping_add(i as u16 + 1)).collect();
+        let units: Vec<u16> = s
+            .encode_utf16()
+            .enumerate()
+            .map(|(i, u)| u.wrapping_add(i as u16 + 1))
+            .collect();
         String::from_utf16_lossy(&units)
     }
 
@@ -291,21 +323,35 @@ mod tests {
             (name == "web" && key.contains("abc")).then(|| "k1".into())
         })
         .unwrap();
-        let by = |n: &str| conns.iter().find(|c| c.name == n).unwrap_or_else(|| panic!("{n}"));
+        let by = |n: &str| {
+            conns
+                .iter()
+                .find(|c| c.name == n)
+                .unwrap_or_else(|| panic!("{n}"))
+        };
         let web = by("web");
         assert_eq!((web.group.as_str(), web.note.as_str()), ("生产", "主站"));
         let p = ssh_of(web);
-        assert_eq!((p.port, p.auth, p.key_id.as_str(), p.init_dir.as_str()), (2222, AuthType::Key, "k1", "/srv"));
+        assert_eq!(
+            (p.port, p.auth, p.key_id.as_str(), p.init_dir.as_str()),
+            (2222, AuthType::Key, "k1", "/srv")
+        );
         let db = by("db");
         assert_eq!(db.group, "生产/数据库");
         assert_eq!(ssh_of(db).password, "123456");
         let hop2 = by("b@10.9.0.2");
-        assert_eq!((ssh_of(hop2).port, ssh_of(hop2).password.as_str()), (2200, "hp"));
+        assert_eq!(
+            (ssh_of(hop2).port, ssh_of(hop2).password.as_str()),
+            (2200, "hp")
+        );
         assert_eq!(db.jump_ref(), Some(hop2.id.as_str()));
         assert_eq!(hop2.jump_ref(), Some(by("a@10.9.0.1").id.as_str()));
         let win = by("win");
         assert_eq!(win.group, "", "默认分组当作不分组");
-        assert_eq!((rdp_of(win).user.as_str(), rdp_of(win).password.as_str()), (r"CORP\admin", "rp"));
+        assert_eq!(
+            (rdp_of(win).user.as_str(), rdp_of(win).password.as_str()),
+            (r"CORP\admin", "rp")
+        );
         assert_eq!(conns.len(), 5);
     }
 
@@ -320,12 +366,21 @@ mod tests {
 {"title":"no id","host":"10.0.0.4","username":"u"}
 "#;
         let conns = parse(nedb, none).unwrap();
-        let got: Vec<_> = conns.iter().map(|c| (c.name.as_str(), ssh_of(c).host.as_str())).collect();
-        assert_eq!(got, [("a2", "10.0.0.9"), ("c", "10.0.0.3"), ("no id", "10.0.0.4")]);
+        let got: Vec<_> = conns
+            .iter()
+            .map(|c| (c.name.as_str(), ssh_of(c).host.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [("a2", "10.0.0.9"), ("c", "10.0.0.3"), ("no id", "10.0.0.4")]
+        );
         assert_eq!(ssh_of(&conns[0]).password, "new");
 
         let all_deleted = "{\"_id\":\"a\",\"host\":\"h\"}\n{\"_id\":\"a\",\"$$deleted\":true}\n";
-        assert!(parse(all_deleted, none).unwrap().is_empty(), "全部删除时是空的，不是格式不对");
+        assert!(
+            parse(all_deleted, none).unwrap().is_empty(),
+            "全部删除时是空的，不是格式不对"
+        );
     }
 
     #[test]
@@ -346,13 +401,23 @@ mod tests {
         ]);
         let conns = parse(&list.to_string(), &mut |_: &str, _: &str, _: &str| None).unwrap();
         let by = |n: &str| conns.iter().find(|c| c.name == n).unwrap();
-        let jump = |c: &Connection| c.jump_ref().map(|id| conns.iter().find(|c| c.id == id).unwrap());
+        let jump = |c: &Connection| {
+            c.jump_ref()
+                .map(|id| conns.iter().find(|c| c.id == id).unwrap())
+        };
 
         let hop = jump(by("t1")).unwrap();
-        assert_eq!((hop.name.as_str(), ssh_of(hop).host.as_str()), ("u@10.9.0.2", "10.9.0.2"));
+        assert_eq!(
+            (hop.name.as_str(), ssh_of(hop).host.as_str()),
+            ("u@10.9.0.2", "10.9.0.2")
+        );
         assert_eq!(jump(hop).unwrap().id, by("a").id, "跳板 b 要经过 a");
         assert!(by("b").jump_ref().is_none(), "已保存的直接连接不变");
-        assert_eq!(jump(by("t2")).unwrap().id, by("inner").id, "跳板对得上时直接用");
+        assert_eq!(
+            jump(by("t2")).unwrap().id,
+            by("inner").id,
+            "跳板对得上时直接用"
+        );
         let direct = jump(by("t3")).unwrap();
         assert_ne!(direct.id, by("inner").id);
         assert!(direct.jump_ref().is_none(), "第一跳是直接连接");
@@ -366,8 +431,17 @@ mod tests {
         assert_eq!(conns.len(), 1);
         let nedb = "{\"_id\":\"x\",\"host\":\"10.0.0.1\",\"username\":\"root\",\"password\":\"2468:<\",\"passwordEncrypted\":true}\n{\"$$indexCreated\":{}}\n";
         let conns = parse(nedb, none).unwrap();
-        assert_eq!((conns[0].name.as_str(), ssh_of(&conns[0]).password.as_str()), ("root@10.0.0.1", "123456"));
-        assert_eq!(parse("hello", none).unwrap_err().i18n, "err.import.invalidFile");
-        assert_eq!(parse(r#"{"a":1}"#, none).unwrap_err().i18n, "err.import.invalidFile");
+        assert_eq!(
+            (conns[0].name.as_str(), ssh_of(&conns[0]).password.as_str()),
+            ("root@10.0.0.1", "123456")
+        );
+        assert_eq!(
+            parse("hello", none).unwrap_err().i18n,
+            "err.import.invalidFile"
+        );
+        assert_eq!(
+            parse(r#"{"a":1}"#, none).unwrap_err().i18n,
+            "err.import.invalidFile"
+        );
     }
 }

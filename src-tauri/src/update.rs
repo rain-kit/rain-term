@@ -236,7 +236,10 @@ impl Route {
         let url = Url::parse(&p.url()).map_err(|e| error::UPDATE_PROXY_FAILED.cause(e))?;
         info!(proxy = %p.addr(), "经代理访问 GitHub");
         Ok(Some(Route {
-            via: Via::Proxy { addr: p.addr(), url },
+            via: Via::Proxy {
+                addr: p.addr(),
+                url,
+            },
         }))
     }
 

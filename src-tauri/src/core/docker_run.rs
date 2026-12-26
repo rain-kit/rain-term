@@ -92,7 +92,11 @@ fn flag(v: &Value, path: &[&str]) -> bool {
 
 fn strings(v: &Value) -> Vec<String> {
     v.as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -161,7 +165,11 @@ fn csv(field: String) -> String {
 }
 
 fn trim_path(p: &str) -> &str {
-    if p.len() > 1 { p.trim_end_matches('/') } else { p }
+    if p.len() > 1 {
+        p.trim_end_matches('/')
+    } else {
+        p
+    }
 }
 
 /// 端口映射：80/tcp + 127.0.0.1:8080 写成 127.0.0.1:8080:80，没有地址时写成 8080:80。
@@ -182,19 +190,29 @@ fn port_spec(port: &str, host_ip: &str, host_port: &str) -> String {
 /// 端口按数字排序：80/tcp 在 443/tcp 前面。
 fn port_key(p: &str) -> (u32, String) {
     let (n, proto) = p.split_once('/').unwrap_or((p, "tcp"));
-    (n.split('-').next().unwrap_or(n).parse().unwrap_or(0), proto.to_string())
+    (
+        n.split('-').next().unwrap_or(n).parse().unwrap_or(0),
+        proto.to_string(),
+    )
 }
 
 /// 接入点上由用户指定的 MAC 地址。新版 Docker 只在接入点上记录 MAC，自动生成的也写在这里，所以只认能确定的：
 /// 没有启动时自动生成的还不存在；自动生成的都是本地管理地址，旧版生成的是 02:42 加 IPv4 地址。
 fn custom_mac(ep: &Value, running: bool) -> Option<&str> {
     let mac = text(ep, &["MacAddress"]);
-    let bytes: Vec<u8> = mac.split(':').map(|b| u8::from_str_radix(b, 16)).collect::<Result<_, _>>().ok()?;
+    let bytes: Vec<u8> = mac
+        .split(':')
+        .map(|b| u8::from_str_radix(b, 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
     if bytes.len() != 6 {
         return None;
     }
     let ip = text(ep, &["IPAddress"]);
-    let not_from_ip = || ip.parse::<Ipv4Addr>().is_ok_and(|ip| bytes[2..] != ip.octets());
+    let not_from_ip = || {
+        ip.parse::<Ipv4Addr>()
+            .is_ok_and(|ip| bytes[2..] != ip.octets())
+    };
     let custom = (!running && ip.is_empty())
         || bytes[0] & 2 == 0
         || (bytes.starts_with(&[0x02, 0x42]) && not_from_ip());
@@ -296,7 +314,10 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
             }
             let driver_opts = dict(ep, &["DriverOpts"]);
             if !driver_opts.is_empty() {
-                let options: Vec<String> = driver_opts.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let options: Vec<String> = driver_opts
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
                 lost.push(msg!(
                     "docker.recreate.lost.driverOpts",
                     "网络 {network} 的驱动选项（driver-opt）：{options}",
@@ -373,7 +394,11 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
             .collect();
         for &(ip, port) in &list {
             // 只写 0.0.0.0 时不监听 IPv6，要保留；另有一条同端口的 :: 时合起来就是全部地址，不用写。
-            let ip = if ip == "0.0.0.0" && list.contains(&("::", port)) { "" } else { ip };
+            let ip = if ip == "0.0.0.0" && list.contains(&("::", port)) {
+                ""
+            } else {
+                ip
+            };
             o.pair("-p", port_spec(p, ip, port));
         }
     }
@@ -401,7 +426,11 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
     }
     let tmpfs = dict(host, &["Tmpfs"]);
     let from = list(host, &["VolumesFrom"]);
-    let host_mounts: Vec<&Value> = at(host, &["Mounts"]).as_array().into_iter().flatten().collect();
+    let host_mounts: Vec<&Value> = at(host, &["Mounts"])
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
     let mut declared = keys(cfg, &["Volumes"]);
     declared.extend(keys(img, &["Volumes"]));
     declared.extend(host_mounts.iter().map(|m| text(m, &["Target"]).to_string()));
@@ -443,7 +472,10 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
             "volume" => text(m, &["Name"]),
             "tmpfs" => {
                 let mut f = vec!["type=tmpfs".to_string(), csv(format!("target={dst}"))];
-                if let Some(hm) = host_mounts.iter().find(|h| trim_path(text(h, &["Target"])) == dst) {
+                if let Some(hm) = host_mounts
+                    .iter()
+                    .find(|h| trim_path(text(h, &["Target"])) == dst)
+                {
                     let size = int(hm, &["TmpfsOptions", "SizeBytes"]);
                     if size > 0 {
                         f.push(format!("tmpfs-size={size}"));
@@ -550,7 +582,10 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
             _ => o.pair("--entrypoint", ""),
         }
         command.extend(cmd);
-    } else if cmd.is_empty() && !list(img, &["Cmd"]).is_empty() && entry.first().is_some_and(|e| !e.is_empty()) {
+    } else if cmd.is_empty()
+        && !list(img, &["Cmd"]).is_empty()
+        && entry.first().is_some_and(|e| !e.is_empty())
+    {
         // 原来写了 --entrypoint 又没有写命令，值刚好和镜像相同：要再写一次，否则会带上镜像的 CMD。
         o.pair("--entrypoint", entry[0].clone());
         command.extend(entry[1..].iter().cloned());
@@ -620,16 +655,25 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
     for r in list(host, &["DeviceCgroupRules"]) {
         o.pair("--device-cgroup-rule", r);
     }
-    for r in at(host, &["DeviceRequests"]).as_array().into_iter().flatten() {
+    for r in at(host, &["DeviceRequests"])
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         let gpu = at(r, &["Capabilities"])
             .as_array()
             .into_iter()
             .flatten()
             .any(|set| strings(set).iter().any(|c| c == "gpu"));
         let driver = text(r, &["Driver"]);
-        let opts = at(r, &["Options"]).as_object().is_some_and(|m| !m.is_empty());
+        let opts = at(r, &["Options"])
+            .as_object()
+            .is_some_and(|m| !m.is_empty());
         if !gpu || !matches!(driver, "" | "nvidia") || opts {
-            lost.push(msg!("docker.recreate.lost.gpus", "GPU 等设备请求（--gpus）"));
+            lost.push(msg!(
+                "docker.recreate.lost.gpus",
+                "GPU 等设备请求（--gpus）"
+            ));
             continue;
         }
         let ids = list(r, &["DeviceIDs"]);
@@ -782,7 +826,10 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
             links = links.join(", ")
         ));
     }
-    if at(host, &["StorageOpt"]).as_object().is_some_and(|m| !m.is_empty()) {
+    if at(host, &["StorageOpt"])
+        .as_object()
+        .is_some_and(|m| !m.is_empty())
+    {
         lost.push(msg!(
             "docker.recreate.lost.storageOpt",
             "存储驱动选项（--storage-opt）"
@@ -916,7 +963,8 @@ fn domain(s: &str) -> bool {
             && !l.ends_with('-')
     };
     host.split('.').all(label)
-        && port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|c| c.is_ascii_digit()))
+        && port
+            .is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|c| c.is_ascii_digit()))
 }
 
 /// 镜像名符合 Docker 的格式：[仓库地址/]路径[:版本][@摘要]。
@@ -933,7 +981,9 @@ pub fn valid_image(s: &str) -> bool {
             return false;
         };
         if algo.is_empty()
-            || !algo.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            || !algo
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
             || hex.len() < 32
             || !hex.bytes().all(|c| c.is_ascii_hexdigit())
         {
@@ -949,7 +999,9 @@ pub fn valid_image(s: &str) -> bool {
         if b.is_empty()
             || b.len() > 128
             || !(b[0].is_ascii_alphanumeric() || b[0] == b'_')
-            || !b.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+            || !b
+                .iter()
+                .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
         {
             return false;
         }
@@ -1066,7 +1118,10 @@ fn split_seccomp(options: &[Vec<String>]) -> (Vec<Vec<String>>, Option<String>) 
             } else {
                 "--security-opt=seccomp="
             };
-            if let Some(v) = row[i].strip_prefix(prefix).filter(|v| v.trim_start().starts_with('{')) {
+            if let Some(v) = row[i]
+                .strip_prefix(prefix)
+                .filter(|v| v.trim_start().starts_with('{'))
+            {
                 json = Some(v.to_string());
                 row[i] = format!("{prefix}/dev/stdin");
             }
@@ -1125,7 +1180,11 @@ impl Script<'_> {
     pub fn render(&self) -> String {
         let i = self.input;
         let active = self.state.active();
-        let docker = if self.sudo { "sudo -n docker" } else { "docker" };
+        let docker = if self.sudo {
+            "sudo -n docker"
+        } else {
+            "docker"
+        };
         let mut s = format!(
             "M={}\nD={}\ncid={}\nname={}\nbak={}\nimg={}\n",
             quote(self.marker),
@@ -1171,8 +1230,14 @@ impl Script<'_> {
              if $D rename -- \"$cid\" \"$name\" >/dev/null 2>&1{restart_old}; then say \"$M restored\"; else say \"$M unrestored\"; fi\n  exit 1\n}}\n"
         ));
 
-        let input = if seccomp.is_some() { "printf '%s' \"$sec\" | " } else { "" };
-        s.push_str(&format!("say \"$M step create\"\no=$({input}$D create --name \"$name\""));
+        let input = if seccomp.is_some() {
+            "printf '%s' \"$sec\" | "
+        } else {
+            ""
+        };
+        s.push_str(&format!(
+            "say \"$M step create\"\no=$({input}$D create --name \"$name\""
+        ));
         for row in &options {
             for w in row {
                 s.push(' ');
@@ -1654,7 +1719,11 @@ mod tests {
         c["Config"]["Cmd"] = json!(["echo hi"]);
         let p = plan(&c, Some(&image()), &daemon()).unwrap();
         assert!(opts(&p).contains(&"--entrypoint /bin/sh".to_string()));
-        assert_eq!(p.command, vec!["-c", "echo hi"], "多段 entrypoint 的其余部分放到命令最前面");
+        assert_eq!(
+            p.command,
+            vec!["-c", "echo hi"],
+            "多段 entrypoint 的其余部分放到命令最前面"
+        );
 
         c["Config"]["Entrypoint"] = json!(["/docker-entrypoint.sh"]);
         c["Config"]["Cmd"] = json!(["nginx-debug", "-g", "daemon off;"]);
@@ -1664,7 +1733,10 @@ mod tests {
 
         c["Config"]["Entrypoint"] = json!(null);
         let p = plan(&c, Some(&image()), &daemon()).unwrap();
-        assert!(opts(&p).contains(&"--entrypoint ".to_string()), "清空了 entrypoint");
+        assert!(
+            opts(&p).contains(&"--entrypoint ".to_string()),
+            "清空了 entrypoint"
+        );
     }
 
     #[test]
@@ -1672,7 +1744,10 @@ mod tests {
         let mut c = container();
         c["Config"]["Cmd"] = json!(null);
         let p = plan(&c, Some(&image()), &daemon()).unwrap();
-        assert!(opts(&p).contains(&"--entrypoint /docker-entrypoint.sh".to_string()), "不写会带上镜像的 CMD");
+        assert!(
+            opts(&p).contains(&"--entrypoint /docker-entrypoint.sh".to_string()),
+            "不写会带上镜像的 CMD"
+        );
         assert!(p.command.is_empty());
 
         let mut img = image();
@@ -1684,7 +1759,10 @@ mod tests {
 
         img["Config"]["Cmd"] = json!(null);
         let p = plan(&c, Some(&img), &daemon()).unwrap();
-        assert!(!opts(&p).iter().any(|o| o.starts_with("--entrypoint")), "镜像也没有 CMD 时不用写");
+        assert!(
+            !opts(&p).iter().any(|o| o.starts_with("--entrypoint")),
+            "镜像也没有 CMD 时不用写"
+        );
     }
 
     #[test]
@@ -1693,26 +1771,44 @@ mod tests {
             let mut c = container();
             c["HostConfig"]["PortBindings"] = json!({ "80/tcp": list });
             let p = plan(&c, Some(&image()), &daemon()).unwrap();
-            opts(&p).into_iter().filter(|o| o.starts_with("-p ")).collect::<Vec<_>>()
+            opts(&p)
+                .into_iter()
+                .filter(|o| o.starts_with("-p "))
+                .collect::<Vec<_>>()
         };
-        assert_eq!(ports(json!([{ "HostIp": "", "HostPort": "8080" }])), vec!["-p 8080:80"]);
-        assert_eq!(ports(json!([{ "HostIp": "0.0.0.0", "HostPort": "8080" }])), vec!["-p 0.0.0.0:8080:80"], "只监听 IPv4");
         assert_eq!(
-            ports(json!([{ "HostIp": "0.0.0.0", "HostPort": "8080" }, { "HostIp": "::", "HostPort": "8080" }])),
+            ports(json!([{ "HostIp": "", "HostPort": "8080" }])),
+            vec!["-p 8080:80"]
+        );
+        assert_eq!(
+            ports(json!([{ "HostIp": "0.0.0.0", "HostPort": "8080" }])),
+            vec!["-p 0.0.0.0:8080:80"],
+            "只监听 IPv4"
+        );
+        assert_eq!(
+            ports(
+                json!([{ "HostIp": "0.0.0.0", "HostPort": "8080" }, { "HostIp": "::", "HostPort": "8080" }])
+            ),
             vec!["-p 8080:80", "-p [::]:8080:80"]
         );
         assert_eq!(
-            ports(json!([{ "HostIp": "0.0.0.0", "HostPort": "8080" }, { "HostIp": "::", "HostPort": "9090" }])),
+            ports(
+                json!([{ "HostIp": "0.0.0.0", "HostPort": "8080" }, { "HostIp": "::", "HostPort": "9090" }])
+            ),
             vec!["-p 0.0.0.0:8080:80", "-p [::]:9090:80"],
             "端口不同时不算一对"
         );
-        assert_eq!(ports(json!([{ "HostIp": "0.0.0.0", "HostPort": "" }])), vec!["-p 0.0.0.0::80"]);
+        assert_eq!(
+            ports(json!([{ "HostIp": "0.0.0.0", "HostPort": "" }])),
+            vec!["-p 0.0.0.0::80"]
+        );
     }
 
     #[test]
     fn moved_network() {
         let mut c = container();
-        c["NetworkSettings"]["Networks"] = json!({ "new-net": { "NetworkID": "9f8e", "Aliases": ["api"] } });
+        c["NetworkSettings"]["Networks"] =
+            json!({ "new-net": { "NetworkID": "9f8e", "Aliases": ["api"] } });
         let p = plan(&c, Some(&image()), &daemon()).unwrap();
         let o = opts(&p);
         assert!(o.contains(&"--network new-net".to_string()), "用现在的网络");
@@ -1721,9 +1817,13 @@ mod tests {
         assert!(p.networks.is_empty());
 
         c["HostConfig"]["NetworkMode"] = json!("9f8e7d6c");
-        c["NetworkSettings"]["Networks"] = json!({ "a-net": { "NetworkID": "1111" }, "b-net": { "NetworkID": "9f8e7d6c5b4a" } });
+        c["NetworkSettings"]["Networks"] =
+            json!({ "a-net": { "NetworkID": "1111" }, "b-net": { "NetworkID": "9f8e7d6c5b4a" } });
         let p = plan(&c, Some(&image()), &daemon()).unwrap();
-        assert!(opts(&p).contains(&"--network b-net".to_string()), "用网络 ID 指定时换成名称");
+        assert!(
+            opts(&p).contains(&"--network b-net".to_string()),
+            "用网络 ID 指定时换成名称"
+        );
         assert_eq!(p.networks.len(), 1);
         assert_eq!(p.networks[0].name, "a-net");
 
@@ -1739,29 +1839,78 @@ mod tests {
             c["State"]["Running"] = json!(running);
             c["NetworkSettings"]["Networks"] = json!({ "app-net": ep.clone(), "monitor-net": ep });
             let p = plan(&c, Some(&image()), &daemon()).unwrap();
-            let mac = opts(&p).into_iter().find(|o| o.starts_with("--mac-address"));
-            (mac, p.unsupported.into_iter().map(|m| m.i18n).collect::<Vec<_>>())
+            let mac = opts(&p)
+                .into_iter()
+                .find(|o| o.starts_with("--mac-address"));
+            (
+                mac,
+                p.unsupported
+                    .into_iter()
+                    .map(|m| m.i18n)
+                    .collect::<Vec<_>>(),
+            )
         };
-        let mac = |running, mac: &str, ip: &str| run(running, json!({ "MacAddress": mac, "IPAddress": ip }));
+        let mac = |running, mac: &str, ip: &str| {
+            run(running, json!({ "MacAddress": mac, "IPAddress": ip }))
+        };
         let lost = vec!["docker.recreate.lost.mac"];
 
-        assert_eq!(mac(true, "00:16:3e:01:02:03", "172.20.0.2"), (Some("--mac-address 00:16:3e:01:02:03".into()), lost.clone()));
-        assert_eq!(mac(true, "02:42:ac:11:00:99", "172.20.0.2"), (Some("--mac-address 02:42:ac:11:00:99".into()), lost.clone()));
-        assert_eq!(mac(false, "ce:0a:11:22:33:44", ""), (Some("--mac-address ce:0a:11:22:33:44".into()), lost));
-        assert_eq!(mac(true, "02:42:ac:14:00:02", "172.20.0.2"), (None, vec![]), "旧版按 IP 生成的");
-        assert_eq!(mac(true, "ce:0a:11:22:33:44", "172.20.0.2"), (None, vec![]), "新版随机生成的");
+        assert_eq!(
+            mac(true, "00:16:3e:01:02:03", "172.20.0.2"),
+            (Some("--mac-address 00:16:3e:01:02:03".into()), lost.clone())
+        );
+        assert_eq!(
+            mac(true, "02:42:ac:11:00:99", "172.20.0.2"),
+            (Some("--mac-address 02:42:ac:11:00:99".into()), lost.clone())
+        );
+        assert_eq!(
+            mac(false, "ce:0a:11:22:33:44", ""),
+            (Some("--mac-address ce:0a:11:22:33:44".into()), lost)
+        );
+        assert_eq!(
+            mac(true, "02:42:ac:14:00:02", "172.20.0.2"),
+            (None, vec![]),
+            "旧版按 IP 生成的"
+        );
+        assert_eq!(
+            mac(true, "ce:0a:11:22:33:44", "172.20.0.2"),
+            (None, vec![]),
+            "新版随机生成的"
+        );
         assert_eq!(mac(false, "", ""), (None, vec![]));
 
-        let (_, l) = run(true, json!({ "DriverOpts": { "com.docker.network.endpoint.ifname": "eth5" }, "GwPriority": 10 }));
-        assert_eq!(l.iter().filter(|k| **k == "docker.recreate.lost.driverOpts").count(), 2);
-        assert_eq!(l.iter().filter(|k| **k == "docker.recreate.lost.gwPriority").count(), 2);
-        assert_eq!(run(true, json!({ "DriverOpts": {}, "GwPriority": 0 })).1, Vec::<String>::new());
+        let (_, l) = run(
+            true,
+            json!({ "DriverOpts": { "com.docker.network.endpoint.ifname": "eth5" }, "GwPriority": 10 }),
+        );
+        assert_eq!(
+            l.iter()
+                .filter(|k| **k == "docker.recreate.lost.driverOpts")
+                .count(),
+            2
+        );
+        assert_eq!(
+            l.iter()
+                .filter(|k| **k == "docker.recreate.lost.gwPriority")
+                .count(),
+            2
+        );
+        assert_eq!(
+            run(true, json!({ "DriverOpts": {}, "GwPriority": 0 })).1,
+            Vec::<String>::new()
+        );
 
         let mut c = container();
         c["Config"]["MacAddress"] = json!("02:42:ac:11:00:99");
         c["NetworkSettings"]["Networks"]["app-net"]["MacAddress"] = json!("02:42:ac:11:00:99");
         let p = plan(&c, Some(&image()), &daemon()).unwrap();
-        assert_eq!(opts(&p).iter().filter(|o| o.starts_with("--mac-address")).count(), 1);
+        assert_eq!(
+            opts(&p)
+                .iter()
+                .filter(|o| o.starts_with("--mac-address"))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1801,7 +1950,11 @@ mod tests {
             assert!(o.contains(&want.to_string()), "{want}: {o:?}");
         }
 
-        for (masked, privileged) in [(json!(null), false), (json!(["/proc/kcore"]), false), (json!([]), true)] {
+        for (masked, privileged) in [
+            (json!(null), false),
+            (json!(["/proc/kcore"]), false),
+            (json!([]), true),
+        ] {
             c["HostConfig"]["MaskedPaths"] = masked;
             c["HostConfig"]["Privileged"] = json!(privileged);
             let p = plan(&c, Some(&image()), &daemon()).unwrap();
@@ -1826,14 +1979,18 @@ mod tests {
         h["RestartPolicy"] = json!({ "Name": "on-failure", "MaximumRetryCount": 3 });
         h["Links"] = json!(["/db:/web/db"]);
         h["ShmSize"] = json!(268435456);
-        h["DeviceRequests"] = json!([{ "Driver": "", "Count": -1, "DeviceIDs": null, "Capabilities": [["gpu"]] }]);
+        h["DeviceRequests"] =
+            json!([{ "Driver": "", "Count": -1, "DeviceIDs": null, "Capabilities": [["gpu"]] }]);
         h["Devices"] = json!([{ "PathOnHost": "/dev/fuse", "PathInContainer": "/dev/fuse", "CgroupPermissions": "rwm" }]);
         c["Config"]["Hostname"] = json!("myhost");
         c["NetworkSettings"]["Networks"] = json!({ "bridge": { "Aliases": null } });
         c["Config"]["Labels"] = json!({ "com.docker.compose.project": "site" });
         let p = plan(&c, Some(&image()), &daemon()).unwrap();
         let o = opts(&p);
-        assert!(!o.iter().any(|x| x.starts_with("--network")), "默认的 bridge 不写");
+        assert!(
+            !o.iter().any(|x| x.starts_with("--network")),
+            "默认的 bridge 不写"
+        );
         assert!(o.contains(&"--log-driver syslog".to_string()));
         assert!(o.contains(&"--restart on-failure:3".to_string()));
         assert!(o.contains(&"--shm-size 256m".to_string()));
@@ -1888,7 +2045,17 @@ mod tests {
         ] {
             assert!(valid_image(ok), "{ok}");
         }
-        for bad in ["", "Nginx", "nginx:", "nginx:-x", "a b", "app;rm", "-x", "nginx@sha256:xyz", "a//b"] {
+        for bad in [
+            "",
+            "Nginx",
+            "nginx:",
+            "nginx:-x",
+            "a b",
+            "app;rm",
+            "-x",
+            "nginx@sha256:xyz",
+            "a//b",
+        ] {
             assert!(!valid_image(bad), "{bad}");
         }
     }
@@ -1902,16 +2069,43 @@ mod tests {
             assert_eq!(validate(&i).unwrap_err().i18n, key);
         };
         check(|i| i.image = "Bad Image".into(), "err.dockerRecreate.image");
-        check(|i| i.options.push(vec!["80:80".into()]), "err.dockerRecreate.option");
+        check(
+            |i| i.options.push(vec!["80:80".into()]),
+            "err.dockerRecreate.option",
+        );
         check(|i| i.options.push(vec![]), "err.dockerRecreate.option");
-        check(|i| i.options.push(vec!["--name".into(), "x".into()]), "err.dockerRecreate.forbidden");
-        check(|i| i.options.push(vec!["--name=x".into()]), "err.dockerRecreate.forbidden");
-        check(|i| i.options.push(vec!["--rm".into()]), "err.dockerRecreate.forbidden");
-        check(|i| i.options.push(vec!["-e".into(), "X".into(), "--rm".into()]), "err.dockerRecreate.forbidden");
-        check(|i| i.options.push(vec!["--".into()]), "err.dockerRecreate.forbidden");
-        check(|i| i.networks[0].name = "bad name".into(), "err.dockerRecreate.network");
-        check(|i| i.networks[0].ip = Some("172.21.0".into()), "err.dockerRecreate.network");
-        check(|i| i.networks[0].aliases.push("a;b".into()), "err.dockerRecreate.network");
+        check(
+            |i| i.options.push(vec!["--name".into(), "x".into()]),
+            "err.dockerRecreate.forbidden",
+        );
+        check(
+            |i| i.options.push(vec!["--name=x".into()]),
+            "err.dockerRecreate.forbidden",
+        );
+        check(
+            |i| i.options.push(vec!["--rm".into()]),
+            "err.dockerRecreate.forbidden",
+        );
+        check(
+            |i| i.options.push(vec!["-e".into(), "X".into(), "--rm".into()]),
+            "err.dockerRecreate.forbidden",
+        );
+        check(
+            |i| i.options.push(vec!["--".into()]),
+            "err.dockerRecreate.forbidden",
+        );
+        check(
+            |i| i.networks[0].name = "bad name".into(),
+            "err.dockerRecreate.network",
+        );
+        check(
+            |i| i.networks[0].ip = Some("172.21.0".into()),
+            "err.dockerRecreate.network",
+        );
+        check(
+            |i| i.networks[0].aliases.push("a;b".into()),
+            "err.dockerRecreate.network",
+        );
         let mut i = input();
         i.options.push(vec!["--rmx".into()]);
         i.networks[0].ip = Some("fd00::5".into());
@@ -1936,7 +2130,9 @@ mod tests {
         assert!(s.contains(
             r#"o=$($D create --name "$name" '-p' '80:80' '-e' 'APP_TITLE=My '\''Site'\''; $(id) && rm -rf /' -- "$img" 2>&1)"#
         ));
-        assert!(s.contains(r#"e=$($D network connect --alias 'nginx' --ip '172.21.0.5' -- 'monitor-net' "$new""#));
+        assert!(s.contains(
+            r#"e=$($D network connect --alias 'nginx' --ip '172.21.0.5' -- 'monitor-net' "$new""#
+        ));
         assert!(s.contains("say \"$M step start\""));
         assert!(s.contains("say \"$M step check\""));
         assert!(s.contains("&& $D start -- \"$cid\" >/dev/null 2>&1; then say \"$M restored\""));
@@ -1948,20 +2144,41 @@ mod tests {
         let render = |options: Vec<Vec<String>>| {
             let mut i = input();
             i.options = options;
-            Script { marker: "#rt-1", sudo: true, id: "abc", name: "web", backup: "b", state: RunState::Running, input: &i }.render()
+            Script {
+                marker: "#rt-1",
+                sudo: true,
+                id: "abc",
+                name: "web",
+                backup: "b",
+                state: RunState::Running,
+                input: &i,
+            }
+            .render()
         };
-        let s = render(vec![vec!["--security-opt".into(), r#"seccomp={"a":"it's"}"#.into()], vec!["-e".into(), "seccomp={x".into()]]);
+        let s = render(vec![
+            vec!["--security-opt".into(), r#"seccomp={"a":"it's"}"#.into()],
+            vec!["-e".into(), "seccomp={x".into()],
+        ]);
         assert!(s.contains(r#"sec='{"a":"it'\''s"}'"#));
         assert!(s.contains(
             r#"o=$(printf '%s' "$sec" | $D create --name "$name" '--security-opt' 'seccomp=/dev/stdin' '-e' 'seccomp={x' -- "$img" 2>&1)"#
         ));
         let check = s.find("$D create --network none").unwrap();
-        assert!(check < s.find("$D stop -- ").unwrap() && check < s.find("$D rename -- ").unwrap(), "停止旧容器之前先检查");
+        assert!(
+            check < s.find("$D stop -- ").unwrap() && check < s.find("$D rename -- ").unwrap(),
+            "停止旧容器之前先检查"
+        );
 
         let s = render(vec![vec![r#"--security-opt=seccomp={"a":1}"#.into()]]);
         assert!(s.contains(r#"'--security-opt=seccomp=/dev/stdin' -- "$img""#));
-        let s = render(vec![vec!["--security-opt".into(), "seccomp=/etc/docker/p.json".into()]]);
-        assert!(s.contains("'seccomp=/etc/docker/p.json'") && !s.contains("sec="), "写文件路径时照原样");
+        let s = render(vec![vec![
+            "--security-opt".into(),
+            "seccomp=/etc/docker/p.json".into(),
+        ]]);
+        assert!(
+            s.contains("'seccomp=/etc/docker/p.json'") && !s.contains("sec="),
+            "写文件路径时照原样"
+        );
     }
 
     #[test]
@@ -2006,7 +2223,10 @@ mod tests {
             &mut p,
             "a2abf6c4d29d: Pulling fs layer\na9edb18cadd1: Already exists\na2abf6c4d29d: Downloading 1MB\n",
         ));
-        got.extend(feed(&mut p, "a2abf6c4d29d: Pull complete\nDigest: sha256:x\n#rt-1 ready\n"));
+        got.extend(feed(
+            &mut p,
+            "a2abf6c4d29d: Pull complete\nDigest: sha256:x\n#rt-1 ready\n",
+        ));
         assert_eq!(
             got,
             vec![
@@ -2029,7 +2249,10 @@ mod tests {
     fn parses_pull_progress_variants() {
         let mut p = Parser::new("#rt-1", 0);
         feed(&mut p, "#rt-1 step pull\n");
-        let got = feed(&mut p, "1.27: Pulling from library/nginx\nDigest: sha256:x\nStatus: Image is up to date for nginx:1.27\n");
+        let got = feed(
+            &mut p,
+            "1.27: Pulling from library/nginx\nDigest: sha256:x\nStatus: Image is up to date for nginx:1.27\n",
+        );
         assert_eq!(got, vec![ev(RunEvent::UpToDate)]);
 
         let mut p = Parser::new("#rt-1", 0);
@@ -2042,7 +2265,10 @@ mod tests {
     fn parses_failures() {
         let mut p = Parser::new("#rt-1", 0);
         feed(&mut p, "#rt-1 step pull\n");
-        p.feed(true, b"Error response from daemon: manifest for nginx:1.99 not found: manifest unknown\n");
+        p.feed(
+            true,
+            b"Error response from daemon: manifest for nginx:1.99 not found: manifest unknown\n",
+        );
         feed(&mut p, "#rt-1 fail pull\n");
         assert_eq!(
             p.finish("web_old"),
@@ -2061,13 +2287,29 @@ mod tests {
             &mut p,
             "#rt-1 step start\n#rt-1 step check\n#rt-1 state true false 1 4\n#rt-1 logs\nboom\nfatal: bad config\n#rt-1 endlogs\n#rt-1 fail check\n#rt-1 rollback\n#rt-1 restored\n",
         );
-        assert_eq!(got.last(), Some(&ev(RunEvent::Step { step: Step::Rollback })));
+        assert_eq!(
+            got.last(),
+            Some(&ev(RunEvent::Step {
+                step: Step::Rollback
+            }))
+        );
         match p.finish("web_old").unwrap() {
-            RunEvent::Failed { step, state, logs, rollback, .. } => {
+            RunEvent::Failed {
+                step,
+                state,
+                logs,
+                rollback,
+                ..
+            } => {
                 assert_eq!(step, Step::Check);
                 assert_eq!(
                     state,
-                    Some(CheckState { running: true, restarting: false, exit_code: Some(1), restarts: 4 })
+                    Some(CheckState {
+                        running: true,
+                        restarting: false,
+                        exit_code: Some(1),
+                        restarts: 4
+                    })
                 );
                 assert_eq!(logs.unwrap(), vec!["boom", "fatal: bad config"]);
                 assert_eq!(rollback, Rollback::Restored);
@@ -2076,11 +2318,16 @@ mod tests {
         }
 
         let mut p = Parser::new("#rt-1", 0);
-        feed(&mut p, "#rt-1 step create\n#rt-1 err docker: invalid reference format.\n#rt-1 fail create\n#rt-1 rollback\n");
+        feed(
+            &mut p,
+            "#rt-1 step create\n#rt-1 err docker: invalid reference format.\n#rt-1 fail create\n#rt-1 rollback\n",
+        );
         assert_eq!(p.finish("web_old"), None, "回滚还没结束就断开了");
         feed(&mut p, "#rt-1 unrestored\n");
         match p.finish("web_old").unwrap() {
-            RunEvent::Failed { reason, rollback, .. } => {
+            RunEvent::Failed {
+                reason, rollback, ..
+            } => {
                 assert_eq!(reason, vec!["docker: invalid reference format."]);
                 assert_eq!(rollback, Rollback::Unrestored);
             }
@@ -2088,10 +2335,15 @@ mod tests {
         }
 
         let mut p = Parser::new("#rt-1", 0);
-        feed(&mut p, "#rt-1 step cleanup\n#rt-1 err Error: busy\n#rt-1 leftover\n#rt-1 done");
+        feed(
+            &mut p,
+            "#rt-1 step cleanup\n#rt-1 err Error: busy\n#rt-1 leftover\n#rt-1 done",
+        );
         assert_eq!(
             p.finish("web_old"),
-            Some(RunEvent::Done { leftover: Some("web_old".into()) }),
+            Some(RunEvent::Done {
+                leftover: Some("web_old".into())
+            }),
             "最后一行没有换行也能识别"
         );
     }
@@ -2113,7 +2365,12 @@ mod tests {
             serde_json::to_value(RunEvent::Failed {
                 step: Step::Check,
                 reason: vec![],
-                state: Some(CheckState { running: false, restarting: true, exit_code: None, restarts: 0 }),
+                state: Some(CheckState {
+                    running: false,
+                    restarting: true,
+                    exit_code: None,
+                    restarts: 0
+                }),
                 logs: None,
                 rollback: Rollback::Restored,
                 backup: "b".into(),

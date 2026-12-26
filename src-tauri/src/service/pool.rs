@@ -101,8 +101,7 @@ impl ClientPool {
             .or_default()
             .clone();
         let _gate = gate.lock().await;
-        let failed =
-            |e: &ApiError| warn!(conn = %conn.name, err = %e.msg.text(), "SSH 连接失败");
+        let failed = |e: &ApiError| warn!(conn = %conn.name, err = %e.msg.text(), "SSH 连接失败");
         let spec = DialSpec {
             keepalive: true,
             ..Default::default()
@@ -166,9 +165,9 @@ impl ClientPool {
             }
             keep
         });
-        let i = clients.iter().rposition(|s| {
-            s.client.conn_id == conn_id && route.is_none_or(|r| s.route == r)
-        })?;
+        let i = clients
+            .iter()
+            .rposition(|s| s.client.conn_id == conn_id && route.is_none_or(|r| s.route == r))?;
         let mut shared = clients.remove(i);
         shared.refs += 1;
         let client = shared.client.clone();

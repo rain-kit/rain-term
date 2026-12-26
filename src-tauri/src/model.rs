@@ -316,7 +316,14 @@ impl Connection {
         trim(&mut self.color);
         match &mut self.params {
             ConnParams::Ssh(p) => {
-                for s in [&mut p.host, &mut p.user, &mut p.account_id, &mut p.key_id, &mut p.jump_id, &mut p.init_dir] {
+                for s in [
+                    &mut p.host,
+                    &mut p.user,
+                    &mut p.account_id,
+                    &mut p.key_id,
+                    &mut p.jump_id,
+                    &mut p.init_dir,
+                ] {
                     trim(s);
                 }
                 if p.port == 0 {
@@ -330,7 +337,13 @@ impl Connection {
                 }
             }
             ConnParams::Rdp(p) => {
-                for s in [&mut p.host, &mut p.user, &mut p.account_id, &mut p.jump_id, &mut p.share_dir] {
+                for s in [
+                    &mut p.host,
+                    &mut p.user,
+                    &mut p.account_id,
+                    &mut p.jump_id,
+                    &mut p.share_dir,
+                ] {
                     trim(s);
                 }
                 if p.port == 0 {
@@ -581,7 +594,9 @@ impl AccountScope {
     pub fn allows(self, kind: ConnKind) -> bool {
         matches!(
             (self, kind),
-            (AccountScope::All, _) | (AccountScope::Ssh, ConnKind::Ssh) | (AccountScope::Rdp, ConnKind::Rdp)
+            (AccountScope::All, _)
+                | (AccountScope::Ssh, ConnKind::Ssh)
+                | (AccountScope::Rdp, ConnKind::Rdp)
         )
     }
 }
@@ -633,7 +648,10 @@ impl Account {
                 Err(msg!("err.conn.keyRequired", "私钥认证需要选择密钥"))
             }
             AuthType::Key => Ok(()),
-            AuthType::Agent => Err(msg!("err.account.authInvalid", "登录用户只支持密码和私钥认证")),
+            AuthType::Agent => Err(msg!(
+                "err.account.authInvalid",
+                "登录用户只支持密码和私钥认证"
+            )),
         }
     }
 }
@@ -808,7 +826,13 @@ pub(crate) mod tests {
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!(v["proxy"], true);
         assert_eq!(serde_json::from_value::<Connection>(v).unwrap(), c);
-        assert!(serde_json::to_value(ssh("b", "")).unwrap().get("proxy").is_none(), "不经代理时不写这个字段");
+        assert!(
+            serde_json::to_value(ssh("b", ""))
+                .unwrap()
+                .get("proxy")
+                .is_none(),
+            "不经代理时不写这个字段"
+        );
 
         let mut c = ssh("a", "j");
         *c.proxy_mut() = true;

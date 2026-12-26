@@ -6,14 +6,28 @@ use serde::Deserialize;
 #[serde(tag = "t", rename_all = "camelCase")]
 pub enum InputEvent {
     /// code 是浏览器 KeyboardEvent.code。
-    Key { code: String, down: bool },
+    Key {
+        code: String,
+        down: bool,
+    },
     /// 没有扫描码的按键或输入法上屏的文字，按 Unicode 发送。
-    Text { text: String },
-    Move { x: u16, y: u16 },
+    Text {
+        text: String,
+    },
+    Move {
+        x: u16,
+        y: u16,
+    },
     /// button 是浏览器 MouseEvent.button。
-    Button { button: u8, down: bool },
+    Button {
+        button: u8,
+        down: bool,
+    },
     /// 一格滚轮是 120。
-    Wheel { vertical: bool, units: i16 },
+    Wheel {
+        vertical: bool,
+        units: i16,
+    },
 }
 
 /// 转换成 IronRDP 的输入操作；不认识的按键和鼠标按钮被忽略。
@@ -236,7 +250,10 @@ mod tests {
         assert_eq!(ops.len(), 1 + 4 + 1 + 1 + 1);
         assert!(matches!(ops[0], Operation::KeyPressed(_)));
         assert!(matches!(ops[1], Operation::UnicodeKeyPressed('中')));
-        assert!(matches!(ops[5], Operation::MouseMove(MousePosition { x: 10, y: 20 })));
+        assert!(matches!(
+            ops[5],
+            Operation::MouseMove(MousePosition { x: 10, y: 20 })
+        ));
     }
 
     #[test]

@@ -298,11 +298,21 @@ pub struct ActiveConnView {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum SpeedEvent {
     /// 往返延迟，毫秒。
-    Latency { ms: f64 },
-    Upload { rate: u64, done: bool },
-    Download { rate: u64, done: bool },
+    Latency {
+        ms: f64,
+    },
+    Upload {
+        rate: u64,
+        done: bool,
+    },
+    Download {
+        rate: u64,
+        done: bool,
+    },
     /// 测速失败，一定是最后一条；取消时不推送。
-    Failed { error: Msg },
+    Failed {
+        error: Msg,
+    },
 }
 
 #[cfg(test)]
@@ -331,7 +341,11 @@ pub(crate) mod tests {
         assert_eq!(t.max_conns, DEFAULT_MAX_CONNS);
         assert!(t.validate().is_ok());
         let d = tunnel(TunnelType::Dynamic, "c");
-        assert_eq!((d.target_host.as_str(), d.target_port), ("", 0), "动态转发不用目标地址");
+        assert_eq!(
+            (d.target_host.as_str(), d.target_port),
+            ("", 0),
+            "动态转发不用目标地址"
+        );
     }
 
     #[test]
@@ -345,7 +359,10 @@ pub(crate) mod tests {
 
         let mut t = tunnel(TunnelType::Dynamic, "c");
         t.listen_host = "0.0.0.0".into();
-        assert_eq!(t.validate().unwrap_err().i18n, "err.tunnel.proxyAuthRequired");
+        assert_eq!(
+            t.validate().unwrap_err().i18n,
+            "err.tunnel.proxyAuthRequired"
+        );
         t.proxy_user = "u".into();
         assert!(t.validate().is_err(), "用户名密码要同时填写");
         t.proxy_pass = "p".into();
@@ -353,7 +370,10 @@ pub(crate) mod tests {
 
         let mut t = tunnel(TunnelType::Local, "c");
         t.target_port = 0;
-        assert_eq!(t.validate().unwrap_err().i18n, "err.tunnel.targetPortInvalid");
+        assert_eq!(
+            t.validate().unwrap_err().i18n,
+            "err.tunnel.targetPortInvalid"
+        );
     }
 
     #[test]

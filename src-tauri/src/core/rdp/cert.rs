@@ -105,17 +105,29 @@ mod tests {
         let a = fingerprint(b"a");
         let b = fingerprint(b"b");
         assert!(a.starts_with("SHA256:") && a != b);
-        assert!(matches!(store.check("Win", 3389, &a).unwrap(), Check::Unknown));
+        assert!(matches!(
+            store.check("Win", 3389, &a).unwrap(),
+            Check::Unknown
+        ));
         store.set("Win", 3389, &a).unwrap();
         store.set("other", 3390, &b).unwrap();
-        assert!(matches!(store.check("win", 3389, &a).unwrap(), Check::Known));
-        assert!(matches!(store.check("win", 3390, &a).unwrap(), Check::Unknown));
+        assert!(matches!(
+            store.check("win", 3389, &a).unwrap(),
+            Check::Known
+        ));
+        assert!(matches!(
+            store.check("win", 3390, &a).unwrap(),
+            Check::Unknown
+        ));
         match store.check("win", 3389, &b).unwrap() {
             Check::Changed(old) => assert_eq!(old, a),
             _ => panic!("应识别为证书变化"),
         }
         store.set("win", 3389, &b).unwrap();
-        assert!(matches!(store.check("win", 3389, &b).unwrap(), Check::Known));
+        assert!(matches!(
+            store.check("win", 3389, &b).unwrap(),
+            Check::Known
+        ));
         let text = std::fs::read_to_string(dir.join("rdp_known_hosts")).unwrap();
         assert_eq!(text.lines().count(), 2, "替换而不是追加");
         let _ = std::fs::remove_dir_all(dir);

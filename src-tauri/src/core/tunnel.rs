@@ -378,7 +378,11 @@ fn jitter() -> f64 {
 fn listen_error(addr: &str, e: &std::io::Error) -> Msg {
     let m = match e.kind() {
         std::io::ErrorKind::AddrInUse => {
-            msg!("err.listen.addrInUse", "监听 {addr} 失败：端口已被其他程序占用，请换一个端口", addr)
+            msg!(
+                "err.listen.addrInUse",
+                "监听 {addr} 失败：端口已被其他程序占用，请换一个端口",
+                addr
+            )
         }
         std::io::ErrorKind::PermissionDenied if cfg!(windows) => msg!(
             "err.listen.reserved",
@@ -392,7 +396,11 @@ fn listen_error(addr: &str, e: &std::io::Error) -> Msg {
             addr
         ),
         std::io::ErrorKind::AddrNotAvailable => {
-            msg!("err.listen.addrNotAvailable", "监听 {addr} 失败：本机没有这个地址", addr)
+            msg!(
+                "err.listen.addrNotAvailable",
+                "监听 {addr} 失败：本机没有这个地址",
+                addr
+            )
         }
         _ => msg!("err.listen.failed", "监听 {addr} 失败", addr),
     };

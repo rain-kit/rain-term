@@ -74,7 +74,9 @@ fn empty(rest: &str) -> bool {
 fn block_start(rest: &str) -> bool {
     empty(rest)
         || rest.strip_prefix('&').is_some_and(|r| {
-            let after = r.split_once(char::is_whitespace).map_or("", |(_, x)| x.trim_start());
+            let after = r
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, x)| x.trim_start());
             empty(after)
         })
 }
@@ -88,7 +90,9 @@ fn key_rest(t: &str) -> Option<(&str, &str)> {
         }
         _ => {
             let b = t.as_bytes();
-            let i = (0..b.len()).find(|&i| b[i] == b':' && (i + 1 == b.len() || matches!(b[i + 1], b' ' | b'\t')))?;
+            let i = (0..b.len()).find(|&i| {
+                b[i] == b':' && (i + 1 == b.len() || matches!(b[i + 1], b' ' | b'\t'))
+            })?;
             (t[..i].trim_end(), &t[i..])
         }
     };
@@ -110,7 +114,10 @@ fn mentions(lines: &[&str], word: &str) -> bool {
 
 /// 服务写成一行（`web: {image: x}`）、锚点引用或带标签时的结果：可能写了 image 的一律算读不懂，不能当成没写。
 fn inline_service(rest: &str, body: &[&str]) -> Found {
-    let null = matches!(rest.split(" #").next().unwrap_or_default().trim_end(), "null" | "~");
+    let null = matches!(
+        rest.split(" #").next().unwrap_or_default().trim_end(),
+        "null" | "~"
+    );
     if null || (rest.starts_with('{') && !mentions(body, "image")) {
         Found::Service
     } else {
@@ -129,10 +136,17 @@ pub fn find_image(text: &str, service: &str) -> Found {
         Some(i) if services(lines[i]) == Some(true) => i,
         inline => {
             // 整个 services 写成一行，或者整个文件是 JSON。
-            let json = lines.iter().position(|l| is_content(l)).filter(|&i| lines[i].trim_start().starts_with('{'));
+            let json = lines
+                .iter()
+                .position(|l| is_content(l))
+                .filter(|&i| lines[i].trim_start().starts_with('{'));
             return match inline.or(json) {
                 Some(i) if mentions(&lines[i..], service) => {
-                    if mentions(&lines[i..], "image") { Found::Unsupported } else { Found::Service }
+                    if mentions(&lines[i..], "image") {
+                        Found::Unsupported
+                    } else {
+                        Found::Service
+                    }
                 }
                 _ => Found::Absent,
             };
@@ -154,7 +168,9 @@ pub fn find_image(text: &str, service: &str) -> Found {
             && k == service
         {
             if !block_start(rest) {
-                let end = (i + 1..lines.len()).find(|&j| is_content(lines[j]) && indent(lines[j]) <= n).unwrap_or(lines.len());
+                let end = (i + 1..lines.len())
+                    .find(|&j| is_content(lines[j]) && indent(lines[j]) <= n)
+                    .unwrap_or(lines.len());
                 return inline_service(rest, &lines[i..end]);
             }
             start = Some((i, n));
@@ -212,7 +228,11 @@ fn parse_value(index: usize, line: &str) -> Found {
             (value, off + 1, off + close)
         }
         _ => {
-            let end = [" #", "\t#"].iter().filter_map(|c| rest.find(c)).min().unwrap_or(rest.len());
+            let end = [" #", "\t#"]
+                .iter()
+                .filter_map(|c| rest.find(c))
+                .min()
+                .unwrap_or(rest.len());
             let value = rest[..end].trim_end();
             (value, off, off + value.len())
         }
@@ -261,14 +281,22 @@ pub fn parse_config(text: &str) -> HashMap<String, Resolved> {
     let root: Value = serde_yaml::from_str(text).unwrap_or_default();
     let count = |v: Option<&Value>| -> Option<u32> {
         let v = v?;
-        v.as_u64().and_then(|n| n.try_into().ok()).or_else(|| v.as_str()?.parse().ok())
+        v.as_u64()
+            .and_then(|n| n.try_into().ok())
+            .or_else(|| v.as_str()?.parse().ok())
     };
-    let services = root.get("services").and_then(Value::as_mapping).into_iter().flatten();
+    let services = root
+        .get("services")
+        .and_then(Value::as_mapping)
+        .into_iter()
+        .flatten();
     services
         .filter_map(|(k, v)| {
             let r = Resolved {
                 image: v.get("image").and_then(Value::as_str).map(String::from),
-                scale: count(v.get("scale")).or_else(|| count(v.get("deploy")?.get("replicas"))).unwrap_or(1),
+                scale: count(v.get("scale"))
+                    .or_else(|| count(v.get("deploy")?.get("replicas")))
+                    .unwrap_or(1),
                 fixed_name: v.get("container_name").is_some_and(|n| !n.is_null()),
             };
             Some((k.as_str()?.to_string(), r))
@@ -294,7 +322,11 @@ pub fn unset_variables(stderr: &str) -> Vec<String> {
         let Some((before, _)) = line.split_once(" variable is not set") else {
             continue;
         };
-        let name = before.rsplit(' ').next().unwrap_or_default().trim_matches(['"', '\\', '\'']);
+        let name = before
+            .rsplit(' ')
+            .next()
+            .unwrap_or_default()
+            .trim_matches(['"', '\\', '\'']);
         let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if valid && !out.iter().any(|n| n == name) {
             out.push(name.to_string());
@@ -307,7 +339,8 @@ pub fn unset_variables(stderr: &str) -> Vec<String> {
 pub fn valid_service(s: &str) -> bool {
     s.len() <= 255
         && s.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 /// 服务器上的 compose 命令。
@@ -332,7 +365,12 @@ pub struct Project {
 
 /// compose 命令的全局参数，docker compose 和 docker-compose 相同。
 pub fn global_args(name: &str, dir: &str, files: &[String], env_files: &[String]) -> Vec<String> {
-    let mut a: Vec<String> = vec!["-p".into(), name.into(), "--project-directory".into(), dir.into()];
+    let mut a: Vec<String> = vec![
+        "-p".into(),
+        name.into(),
+        "--project-directory".into(),
+        dir.into(),
+    ];
     for f in files {
         a.extend(["-f".into(), f.clone()]);
     }
@@ -414,7 +452,11 @@ pub struct Script<'a> {
 impl Script<'_> {
     pub fn render(&self) -> String {
         let p = self.project;
-        let docker = if self.sudo { "sudo -n docker" } else { "docker" };
+        let docker = if self.sudo {
+            "sudo -n docker"
+        } else {
+            "docker"
+        };
         let sudo = if self.sudo { "sudo -n" } else { "" };
         let words = |w: &[String]| w.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ");
         let tool = match p.tool {
@@ -431,7 +473,11 @@ impl Script<'_> {
             words(&p.global_args()),
         );
         for (i, e) in self.edits.iter().enumerate() {
-            s.push_str(&format!("f{i}={}\nk{i}={}\nb{i}=\n", quote(e.file), quote(e.backup)));
+            s.push_str(&format!(
+                "f{i}={}\nk{i}={}\nb{i}=\n",
+                quote(e.file),
+                quote(e.backup)
+            ));
         }
         s.push_str(stop_fn(self.sudo));
         s.push('\n');
@@ -446,10 +492,16 @@ impl Script<'_> {
         }
         s.push_str("}\nup() {\n");
         if !self.running.is_empty() {
-            s.push_str(&format!("  compose {} || return 1\n", words(&up_args(self.running, self.scales, true))));
+            s.push_str(&format!(
+                "  compose {} || return 1\n",
+                words(&up_args(self.running, self.scales, true))
+            ));
         }
         if !self.stopped.is_empty() {
-            s.push_str(&format!("  compose {} || return 1\n", words(&up_args(self.stopped, self.scales, false))));
+            s.push_str(&format!(
+                "  compose {} || return 1\n",
+                words(&up_args(self.stopped, self.scales, false))
+            ));
         }
         s.push_str(
             "}\nrollback() {\n  say \"$M rollback\"\n  restore\n  \
@@ -460,11 +512,22 @@ impl Script<'_> {
         // 先备份；改写时用 tee 写回原文件，保留文件的属主和权限。不用临时文件，/tmp 不可写时也能改。
         s.push_str("say \"$M step edit\"\n");
         for (i, e) in self.edits.iter().enumerate() {
-            let nums: Vec<String> = e.lines.iter().map(|(l, _)| (l.index + 1).to_string()).collect();
+            let nums: Vec<String> = e
+                .lines
+                .iter()
+                .map(|(l, _)| (l.index + 1).to_string())
+                .collect();
             let env: Vec<String> = e
                 .lines
                 .iter()
-                .map(|(l, image)| format!("O{n}={} R{n}={}", quote(&l.line), quote(&l.with(image)), n = l.index + 1))
+                .map(|(l, image)| {
+                    format!(
+                        "O{n}={} R{n}={}",
+                        quote(&l.line),
+                        quote(&l.with(image)),
+                        n = l.index + 1
+                    )
+                })
                 .collect();
             s.push_str(&format!(
                 "e=$($S cp -p -- \"$f{i}\" \"$k{i}\" 2>&1) || fail_edit \"$e\"\nb{i}=1\n\
@@ -476,7 +539,9 @@ impl Script<'_> {
             ));
         }
 
-        s.push_str("say \"$M step up\"\ne=$(up 2>&1) || { errs \"$e\"; say \"$M fail up\"; rollback; }\n");
+        s.push_str(
+            "say \"$M step up\"\ne=$(up 2>&1) || { errs \"$e\"; say \"$M fail up\"; rollback; }\n",
+        );
 
         if !self.running.is_empty() {
             s.push_str(&format!(
@@ -503,7 +568,9 @@ done
 
         s.push_str("say \"$M step cleanup\"\nleft=\n");
         for i in 0..self.edits.len() {
-            s.push_str(&format!("e=$($S rm -f -- \"$k{i}\" 2>&1 >/dev/null) || {{ errs \"$e\"; left=1; }}\n"));
+            s.push_str(&format!(
+                "e=$($S rm -f -- \"$k{i}\" 2>&1 >/dev/null) || {{ errs \"$e\"; left=1; }}\n"
+            ));
         }
         s.push_str("[ -z \"$left\" ] || say \"$M leftover\"\nsay \"$M done\"\n");
         s
@@ -553,14 +620,32 @@ volumes:
 
         let l = image(find_image(FILE, "db"));
         assert_eq!(l.value, "postgres:16");
-        assert_eq!(l.with("postgres:17"), "    image: \"postgres:17\"", "保留引号");
+        assert_eq!(
+            l.with("postgres:17"),
+            "    image: \"postgres:17\"",
+            "保留引号"
+        );
 
-        assert_eq!(find_image(FILE, "api"), Found::Build, "带引号的服务名，只有 build");
-        assert_eq!(find_image(FILE, "cache"), Found::Variable("redis:${REDIS_TAG}".into()));
+        assert_eq!(
+            find_image(FILE, "api"),
+            Found::Build,
+            "带引号的服务名，只有 build"
+        );
+        assert_eq!(
+            find_image(FILE, "cache"),
+            Found::Variable("redis:${REDIS_TAG}".into())
+        );
         assert_eq!(find_image(FILE, "worker"), Found::Unsupported);
-        assert_eq!(find_image(FILE, "data"), Found::Absent, "volumes 下面的不算");
+        assert_eq!(
+            find_image(FILE, "data"),
+            Found::Absent,
+            "volumes 下面的不算"
+        );
         assert_eq!(find_image(FILE, "ports"), Found::Absent);
-        assert_eq!(find_image("services: {web: {image: x}}\n", "web"), Found::Unsupported);
+        assert_eq!(
+            find_image("services: {web: {image: x}}\n", "web"),
+            Found::Unsupported
+        );
         assert_eq!(find_image("version: '3'\n", "web"), Found::Absent);
 
         let crlf = "services:\r\n    web:\r\n        image: 'a/b:1'\r\n";
@@ -570,7 +655,12 @@ volumes:
 
     #[test]
     fn inline_styles_are_not_ignored() {
-        let find = |body: &str| find_image(&format!("services:\n  db:\n    image: x\n{body}\n  api:\n    image: y\n"), "web");
+        let find = |body: &str| {
+            find_image(
+                &format!("services:\n  db:\n    image: x\n{body}\n  api:\n    image: y\n"),
+                "web",
+            )
+        };
         for body in [
             "  web: {image: nginx:1.26}",
             "  \"web\": { ports: [\"80:80\"], \"image\": nginx }",
@@ -581,7 +671,12 @@ volumes:
         ] {
             assert_eq!(find(body), Found::Unsupported, "{body}");
         }
-        for body in ["  web: {ports: [\"80:80\"]}", "  web: { labels: { my-image: x } }", "  web: null", "  web: ~  # 空"] {
+        for body in [
+            "  web: {ports: [\"80:80\"]}",
+            "  web: { labels: { my-image: x } }",
+            "  web: null",
+            "  web: ~  # 空",
+        ] {
             assert_eq!(find(body), Found::Service, "{body}");
         }
         assert_eq!(find("  web2: {image: x}"), Found::Absent);
@@ -589,12 +684,22 @@ volumes:
         let json = "{\n  \"services\": {\n    \"web\": { \"image\": \"nginx\" }\n  }\n}\n";
         assert_eq!(find_image(json, "web"), Found::Unsupported);
         assert_eq!(find_image(json, "db"), Found::Absent);
-        assert_eq!(find_image("services: {web: {ports: [80]}}\n", "web"), Found::Service);
+        assert_eq!(
+            find_image("services: {web: {ports: [80]}}\n", "web"),
+            Found::Service
+        );
 
         let base = "services:\n  web:\n    image: nginx:1.25\n";
         let (i, f) = find_in_files(&[base, "services:\n  web: {image: nginx:1.26}\n"], "web");
-        assert_eq!((i, f), (1, Found::Unsupported), "后面的文件覆盖了 image，不能去改前面的");
-        assert_eq!(find_in_files(&[base, "services:\n  web: {ports: [80]}\n"], "web").0, 0);
+        assert_eq!(
+            (i, f),
+            (1, Found::Unsupported),
+            "后面的文件覆盖了 image，不能去改前面的"
+        );
+        assert_eq!(
+            find_in_files(&[base, "services:\n  web: {ports: [80]}\n"], "web").0,
+            0
+        );
     }
 
     #[test]
@@ -602,16 +707,38 @@ volumes:
         let c = parse_config(
             "name: site\nservices:\n  web:\n    image: nginx:1.25\n    scale: 3\n  db:\n    image: postgres\n    deploy:\n      replicas: 2\n  one:\n    build: .\n    container_name: one\n",
         );
-        assert_eq!(c["web"], Resolved { image: Some("nginx:1.25".into()), scale: 3, fixed_name: false });
+        assert_eq!(
+            c["web"],
+            Resolved {
+                image: Some("nginx:1.25".into()),
+                scale: 3,
+                fixed_name: false
+            }
+        );
         assert_eq!(c["db"].scale, 2);
-        assert_eq!(c["one"], Resolved { image: None, scale: 1, fixed_name: true });
+        assert_eq!(
+            c["one"],
+            Resolved {
+                image: None,
+                scale: 1,
+                fixed_name: true
+            }
+        );
         assert!(parse_config("").is_empty());
         assert!(parse_config("a: [").is_empty());
 
         assert_eq!(keep_scale(3, Some(&c["web"])), Some(3));
-        assert_eq!(keep_scale(1, Some(&c["web"])), Some(1), "现在的数量比配置文件里少");
+        assert_eq!(
+            keep_scale(1, Some(&c["web"])),
+            Some(1),
+            "现在的数量比配置文件里少"
+        );
         assert_eq!(keep_scale(1, Some(&c["one"])), None);
-        assert_eq!(keep_scale(2, Some(&c["one"])), None, "固定了容器名时不能用 --scale");
+        assert_eq!(
+            keep_scale(2, Some(&c["one"])),
+            None,
+            "固定了容器名时不能用 --scale"
+        );
         assert_eq!(keep_scale(1, None), None);
         assert_eq!(keep_scale(2, None), Some(2));
         assert_eq!(keep_scale(0, Some(&c["web"])), None);
@@ -636,7 +763,10 @@ time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute 
         assert_eq!(find_in_files(&[base, over], "web").0, 0);
         let (i, f) = find_in_files(&[base, pin, over], "web");
         assert_eq!((i, image(f).value.as_str()), (1, "nginx:1.26"));
-        assert_eq!(find_in_files(&["services:\n  web:\n    build: .\n", over], "web").1, Found::Build);
+        assert_eq!(
+            find_in_files(&["services:\n  web:\n    build: .\n", over], "web").1,
+            Found::Build
+        );
         assert_eq!(find_in_files(&[over], "web").1, Found::Absent);
     }
 
@@ -645,7 +775,10 @@ time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute 
             tool,
             name: "site".into(),
             dir: "/srv/site".into(),
-            files: vec!["/srv/site/compose.yaml".into(), "/srv/site/compose.prod.yaml".into()],
+            files: vec![
+                "/srv/site/compose.yaml".into(),
+                "/srv/site/compose.prod.yaml".into(),
+            ],
             env_files: vec!["/srv/site/.env".into()],
         }
     }
@@ -656,10 +789,24 @@ time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute 
             project(Tool::V2).base().join(" "),
             "docker compose -p site --project-directory /srv/site -f /srv/site/compose.yaml -f /srv/site/compose.prod.yaml --env-file /srv/site/.env"
         );
-        assert!(project(Tool::V1).base().join(" ").starts_with("docker-compose -p site"));
-        assert_eq!(up_args(&["web", "db"], &[], true).join(" "), "up -d --no-deps web db");
-        assert_eq!(up_args(&["web"], &[("db", 2), ("web", 3)], false).join(" "), "up --no-start --no-deps --scale web=3 web");
-        assert_eq!(absolute("docker-compose.yml", "/srv/site/"), "/srv/site/docker-compose.yml");
+        assert!(
+            project(Tool::V1)
+                .base()
+                .join(" ")
+                .starts_with("docker-compose -p site")
+        );
+        assert_eq!(
+            up_args(&["web", "db"], &[], true).join(" "),
+            "up -d --no-deps web db"
+        );
+        assert_eq!(
+            up_args(&["web"], &[("db", 2), ("web", 3)], false).join(" "),
+            "up --no-start --no-deps --scale web=3 web"
+        );
+        assert_eq!(
+            absolute("docker-compose.yml", "/srv/site/"),
+            "/srv/site/docker-compose.yml"
+        );
         assert_eq!(absolute("/a/b.yml", "/srv"), "/a/b.yml");
         assert!(valid_service("web_1.x-y"));
         assert!(!valid_service("-f"));
@@ -689,12 +836,18 @@ time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute 
         .render();
         assert!(s.contains("D='sudo -n docker'\nS='sudo -n'\nimg='nginx:1.27 postgres:17'\n"));
         assert!(s.contains("compose() { $D compose '-p' 'site' '--project-directory' '/srv/site' '-f' '/srv/site/compose.yaml'"));
-        assert!(s.contains("$D pull -- \"$i\""), "先用 docker pull 逐个拉取新镜像，可以取消");
+        assert!(
+            s.contains("$D pull -- \"$i\""),
+            "先用 docker pull 逐个拉取新镜像，可以取消"
+        );
         assert!(s.contains("e=$($S cp -p -- \"$f0\" \"$k0\" 2>&1) || fail_edit"));
         assert!(s.contains(
             "O5='    image: nginx:1.25   # 跟随上游' R5='    image: nginx:1.27   # 跟随上游' O13='    image: \"postgres:16\"' R13='    image: \"postgres:17\"' awk -v lines='5 13' '"
         ));
-        assert!(s.contains("printf '%s' \"${new%.}\" | $S tee -- \"$f0\""), "不用临时文件，用 tee 写回保留属主和权限");
+        assert!(
+            s.contains("printf '%s' \"${new%.}\" | $S tee -- \"$f0\""),
+            "不用临时文件，用 tee 写回保留属主和权限"
+        );
         assert!(s.contains("  compose 'up' '-d' '--no-deps' '--scale' 'web=3' 'web' || return 1\n  compose 'up' '--no-start' '--no-deps' 'db' || return 1\n"));
         assert!(s.contains("for s in 'web'; do\n"), "只检查原来在运行的服务");
         assert!(s.contains("--filter 'label=com.docker.compose.oneoff=False' --filter \"label=com.docker.compose.service=$s\""));

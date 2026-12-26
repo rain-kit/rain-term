@@ -27,7 +27,10 @@ pub(crate) fn load(path: &Path, import_key: &mut ImportKey) -> Result<Vec<Connec
 
 fn parse(text: &str, import_key: &mut ImportKey) -> Result<Vec<Connection>, Msg> {
     let list: Vec<Value> = serde_json::from_str(text).map_err(|_| sessions::invalid_file())?;
-    let looks_like = |v: &Value| v.as_object().is_some_and(|o| o.contains_key("session.protocol"));
+    let looks_like = |v: &Value| {
+        v.as_object()
+            .is_some_and(|o| o.contains_key("session.protocol"))
+    };
     if !list.is_empty() && !list.iter().any(looks_like) {
         return Err(sessions::invalid_file());
     }
@@ -77,19 +80,37 @@ mod tests {
     "session.target": "root@10.0.0.1", "ssh.identityFilePath": "C:/keys/id_rsa" },
   { "session.label": "web", "session.protocol": "SSH", "session.target": "10.0.0.2" }
 ]"#;
-        let conns = parse(text, &mut |p: &str| (p == "C:/keys/id_rsa").then(|| "k1".into())).unwrap();
+        let conns = parse(text, &mut |p: &str| {
+            (p == "C:/keys/id_rsa").then(|| "k1".into())
+        })
+        .unwrap();
         assert_eq!(conns.len(), 2);
-        assert_eq!((conns[0].name.as_str(), conns[0].group.as_str()), ("db", "生产/数据库"));
+        assert_eq!(
+            (conns[0].name.as_str(), conns[0].group.as_str()),
+            ("db", "生产/数据库")
+        );
         let db = ssh_of(&conns[0]);
-        assert_eq!((db.host.as_str(), db.port, db.user.as_str()), ("10.0.0.1", 2222, "root"));
+        assert_eq!(
+            (db.host.as_str(), db.port, db.user.as_str()),
+            ("10.0.0.1", 2222, "root")
+        );
         assert_eq!((db.auth, db.key_id.as_str()), (AuthType::Key, "k1"));
         let web = ssh_of(&conns[1]);
         assert_eq!((web.port, web.auth), (22, AuthType::Password));
-        assert!(!web.user.is_empty() || sessions::default_user().is_empty(), "没有用户名时用本机登录名");
+        assert!(
+            !web.user.is_empty() || sessions::default_user().is_empty(),
+            "没有用户名时用本机登录名"
+        );
 
         let none = &mut |_: &str| None;
         assert!(parse("[]", none).unwrap().is_empty());
-        assert_eq!(parse(r#"[{"a":1}]"#, none).unwrap_err().i18n, "err.import.invalidFile");
-        assert_eq!(parse("{}", none).unwrap_err().i18n, "err.import.invalidFile");
+        assert_eq!(
+            parse(r#"[{"a":1}]"#, none).unwrap_err().i18n,
+            "err.import.invalidFile"
+        );
+        assert_eq!(
+            parse("{}", none).unwrap_err().i18n,
+            "err.import.invalidFile"
+        );
     }
 }

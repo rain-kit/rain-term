@@ -17,9 +17,16 @@ const MAX_NAME: usize = 64;
 pub fn drive_name(dir: &Path) -> String {
     let name = match dir.file_name() {
         Some(n) => n.to_string_lossy().into_owned(),
-        None => dir.to_string_lossy().trim_end_matches(['\\', '/']).to_string(),
+        None => dir
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_string(),
     };
-    let name: String = name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_NAME)
+        .collect();
     if name.is_empty() {
         "Rain Term".into()
     } else {

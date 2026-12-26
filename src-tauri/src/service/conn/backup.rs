@@ -137,7 +137,9 @@ impl ConnService {
         tunnels: Vec<Tunnel>,
     ) -> ApiResult<(String, Counts)> {
         if password.is_empty() {
-            return Err(error::EXPORT_FAILED.msg(msg!("err.export.passwordRequired", "请设置导出密码")));
+            return Err(
+                error::EXPORT_FAILED.msg(msg!("err.export.passwordRequired", "请设置导出密码"))
+            );
         }
         let conns = self.with_jumps(ids)?;
         let mut accounts = self.accounts.list()?;
@@ -148,7 +150,12 @@ impl ConnService {
             let used: HashSet<&str> = conns
                 .iter()
                 .filter_map(|c| c.key_ref())
-                .chain(accounts.iter().filter(|a| a.auth == AuthType::Key).map(|a| a.key_id.as_str()))
+                .chain(
+                    accounts
+                        .iter()
+                        .filter(|a| a.auth == AuthType::Key)
+                        .map(|a| a.key_id.as_str()),
+                )
                 .collect();
             keys.retain(|k| used.contains(k.id.as_str()));
         }
@@ -177,7 +184,13 @@ impl ConnService {
         }
         for k in &keys {
             let (private_key, passphrase) = self.keys.material(&k.id)?;
-            payload.keys.insert(k.id.clone(), KeySecret { private_key, passphrase });
+            payload.keys.insert(
+                k.id.clone(),
+                KeySecret {
+                    private_key,
+                    passphrase,
+                },
+            );
         }
 
         let all = ids.is_empty();
@@ -216,7 +229,8 @@ impl ConnService {
             tunnels: all.then_some(tunnels),
             secrets: seal(password, &payload)?,
         };
-        let text = serde_json::to_string_pretty(&file).map_err(|e| error::EXPORT_FAILED.cause(e))?;
+        let text =
+            serde_json::to_string_pretty(&file).map_err(|e| error::EXPORT_FAILED.cause(e))?;
         Ok((text, counts))
     }
 
@@ -263,7 +277,10 @@ impl ConnService {
         };
         if let Some(s) = &mut file.settings {
             // 其他系统导出的终端类型（比如 Windows 的 powershell）在本机不可用时保持本机设置。
-            if s.tunnel.as_ref().is_some_and(|t| !SHELLS.contains(&t.shell.as_str())) {
+            if s.tunnel
+                .as_ref()
+                .is_some_and(|t| !SHELLS.contains(&t.shell.as_str()))
+            {
                 s.tunnel = None;
             }
             cfg.ui = s.ui.clone();
@@ -272,7 +289,11 @@ impl ConnService {
             cfg.proxy = s.proxy.clone().unwrap_or_default();
         }
         cfg.validate().map_err(|reason| {
-            error::IMPORT_FAILED.msg(msg!("err.import.invalidSettings", "系统设置无效：{reason}", reason))
+            error::IMPORT_FAILED.msg(msg!(
+                "err.import.invalidSettings",
+                "系统设置无效：{reason}",
+                reason
+            ))
         })?;
         let mut payload = open(password, &file.secrets)?;
 
@@ -281,7 +302,12 @@ impl ConnService {
             let s = payload.keys.remove(&k.id).unwrap_or_default();
             keyfile::decode(&s.private_key, &s.passphrase).map_err(|reason| {
                 let name = &k.name;
-                error::IMPORT_FAILED.msg(msg!("err.import.invalidKey", "密钥“{name}”无效：{reason}", name, reason))
+                error::IMPORT_FAILED.msg(msg!(
+                    "err.import.invalidKey",
+                    "密钥“{name}”无效：{reason}",
+                    name,
+                    reason
+                ))
             })?;
             key_secrets.push(s);
         }
@@ -300,19 +326,35 @@ impl ConnService {
             });
             checked.map_err(|reason| {
                 let name = &a.name;
-                error::IMPORT_FAILED.msg(msg!("err.import.invalidAccount", "用户“{name}”无效：{reason}", name, reason))
+                error::IMPORT_FAILED.msg(msg!(
+                    "err.import.invalidAccount",
+                    "用户“{name}”无效：{reason}",
+                    name,
+                    reason
+                ))
             })?;
         }
         let snapshot = file.connections.clone();
         for c in &mut file.connections {
             c.clear_secrets();
             c.normalize();
-            c.validate().and_then(|_| validate_refs(c, &snapshot)).map_err(|reason| {
-                let name = &c.name;
-                error::IMPORT_FAILED.msg(msg!("err.import.invalidConn", "连接“{name}”无效：{reason}", name, reason))
-            })?;
+            c.validate()
+                .and_then(|_| validate_refs(c, &snapshot))
+                .map_err(|reason| {
+                    let name = &c.name;
+                    error::IMPORT_FAILED.msg(msg!(
+                        "err.import.invalidConn",
+                        "连接“{name}”无效：{reason}",
+                        name,
+                        reason
+                    ))
+                })?;
         }
-        let tunnels = check_import_tunnels(file.tunnels.take().unwrap_or_default(), &file.connections, &mut payload)?;
+        let tunnels = check_import_tunnels(
+            file.tunnels.take().unwrap_or_default(),
+            &file.connections,
+            &mut payload,
+        )?;
 
         let mut counts = Counts::default();
         let mut key_ids: HashMap<String, String> = HashMap::new();
@@ -399,7 +441,12 @@ fn check_import_tunnels(
         t.normalize();
         t.validate().map_err(|reason| {
             let name = &t.name;
-            error::IMPORT_FAILED.msg(msg!("err.import.invalidTunnel", "隧道“{name}”无效：{reason}", name, reason))
+            error::IMPORT_FAILED.msg(msg!(
+                "err.import.invalidTunnel",
+                "隧道“{name}”无效：{reason}",
+                name,
+                reason
+            ))
         })?;
         out.push(t);
     }
@@ -429,7 +476,13 @@ fn parse(text: &str) -> ApiResult<ExportFile> {
 
 fn derive_key(password: &str, salt: &[u8], iterations: NonZeroU32) -> LessSafeKey {
     let mut key = [0u8; 32];
-    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iterations, salt, password.as_bytes(), &mut key);
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        salt,
+        password.as_bytes(),
+        &mut key,
+    );
     LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).expect("AES-256 密钥长度固定为 32"))
 }
 
@@ -538,12 +591,27 @@ mod tests {
         cfg.terminal.font_size = 16;
         cfg.tools.sftp.sudo = true;
         let (text, counts) = src.svc.export(&[], &cfg, "export-pw", Vec::new()).unwrap();
-        assert_eq!(counts, Counts { connections: 4, keys: 1, accounts: 2, tunnels: 0 });
+        assert_eq!(
+            counts,
+            Counts {
+                connections: 4,
+                keys: 1,
+                accounts: 2,
+                tunnels: 0
+            }
+        );
         for secret in ["\"pw\"", "\"apw\"", "PRIVATE KEY", "\"kp\""] {
             assert!(!text.contains(secret), "导出文件里没有明文 {secret}");
         }
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        for k in ["connections", "keys", "accounts", "tools", "settings", "secrets"] {
+        for k in [
+            "connections",
+            "keys",
+            "accounts",
+            "tools",
+            "settings",
+            "secrets",
+        ] {
             assert!(value.get(k).is_some(), "导出文件有 {k}");
         }
 
@@ -564,18 +632,44 @@ mod tests {
         let (a2, b2, k2) = (by_name("a"), by_name("b"), by_name("k"));
         assert_eq!(b2.jump_ref(), Some(a2.id.as_str()));
         let got = dst.svc.resolve(&b2.id).unwrap();
-        assert_eq!((ssh_of(&got).user.as_str(), ssh_of(&got).password.as_str()), ("ops", "apw"), "登录用户和密码一起导入");
-        assert_eq!(ssh_of(&dst.svc.resolve(&a2.id).unwrap()).password, "pw", "连接密码一起导入");
-        assert_eq!(rdp_of(&dst.svc.resolve(&by_name("x").id).unwrap()).password, "pw");
+        assert_eq!(
+            (ssh_of(&got).user.as_str(), ssh_of(&got).password.as_str()),
+            ("ops", "apw"),
+            "登录用户和密码一起导入"
+        );
+        assert_eq!(
+            ssh_of(&dst.svc.resolve(&a2.id).unwrap()).password,
+            "pw",
+            "连接密码一起导入"
+        );
+        assert_eq!(
+            rdp_of(&dst.svc.resolve(&by_name("x").id).unwrap()).password,
+            "pw"
+        );
         let got = dst.svc.resolve(&k2.id).unwrap();
         let p = ssh_of(&got);
         assert_eq!(p.key_passphrase, "kp");
-        assert_eq!(p.key_data, src.svc.keys.material(&key.id).unwrap().0, "私钥一起导入");
-        assert_eq!(dst.svc.keys.get(&p.key_id).unwrap().fingerprint, key.fingerprint);
+        assert_eq!(
+            p.key_data,
+            src.svc.keys.material(&key.id).unwrap().0,
+            "私钥一起导入"
+        );
+        assert_eq!(
+            dst.svc.keys.get(&p.key_id).unwrap().fingerprint,
+            key.fingerprint
+        );
 
         // 再导入一次：连接照常新增，同一个密钥和相同的用户不重复添加。
         let r = dst.svc.import(&text, "export-pw").unwrap();
-        assert_eq!(r.counts, Counts { connections: 4, keys: 0, accounts: 0, tunnels: 0 });
+        assert_eq!(
+            r.counts,
+            Counts {
+                connections: 4,
+                keys: 0,
+                accounts: 0,
+                tunnels: 0
+            }
+        );
         assert_eq!(dst.svc.accounts.list().unwrap().len(), 2);
         assert_eq!(dst.svc.keys.list().unwrap().len(), 1);
     }
@@ -596,11 +690,18 @@ mod tests {
             ssh_of_mut(&mut c).account_id = a.id;
             create(&src.svc, c);
         }
-        let (text, _) = src.svc.export(&[], &AppConfig::default(), "p", Vec::new()).unwrap();
+        let (text, _) = src
+            .svc
+            .export(&[], &AppConfig::default(), "p", Vec::new())
+            .unwrap();
 
         let dst = fixture();
         assert_eq!(dst.svc.import(&text, "p").unwrap().counts.accounts, 2);
-        assert_eq!(dst.svc.import(&text, "p").unwrap().counts.accounts, 0, "再次导入不重复添加");
+        assert_eq!(
+            dst.svc.import(&text, "p").unwrap().counts.accounts,
+            0,
+            "再次导入不重复添加"
+        );
         let list = dst.svc.list().unwrap();
         assert_eq!(list.len(), 4);
         for v in list {
@@ -614,8 +715,25 @@ mod tests {
     fn export_selected_takes_what_it_uses() {
         let f = fixture();
         let (a, b, _, _) = sample(&f);
-        let (text, counts) = f.svc.export(std::slice::from_ref(&b.id), &AppConfig::default(), "p", Vec::new()).unwrap();
-        assert_eq!(counts, Counts { connections: 2, keys: 0, accounts: 1, tunnels: 0 }, "带上跳板机和用到的用户");
+        let (text, counts) = f
+            .svc
+            .export(
+                std::slice::from_ref(&b.id),
+                &AppConfig::default(),
+                "p",
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            counts,
+            Counts {
+                connections: 2,
+                keys: 0,
+                accounts: 1,
+                tunnels: 0
+            },
+            "带上跳板机和用到的用户"
+        );
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         let names: Vec<&str> = value["connections"]
             .as_array()
@@ -625,20 +743,32 @@ mod tests {
             .collect();
         assert_eq!(names, [a.name.as_str(), b.name.as_str()]);
         assert_eq!(value["accounts"][0]["user"], "ops");
-        assert!(value.get("tools").is_none() && value.get("settings").is_none(), "单独导出时不带工具配置和系统设置");
+        assert!(
+            value.get("tools").is_none() && value.get("settings").is_none(),
+            "单独导出时不带工具配置和系统设置"
+        );
 
         let dst = fixture();
         let r = dst.svc.import(&text, "p").unwrap();
         assert_eq!(r.counts, counts);
         assert_eq!((r.tools, r.settings), (None, None), "导入时不改设置");
         assert_eq!(
-            ssh_of(&dst.svc.resolve(&dst.svc.list().unwrap()[1].conn.id).unwrap()).password,
+            ssh_of(
+                &dst.svc
+                    .resolve(&dst.svc.list().unwrap()[1].conn.id)
+                    .unwrap()
+            )
+            .password,
             "apw",
             "用户密码一起导入"
         );
 
         assert_eq!(
-            f.svc.export(&[], &AppConfig::default(), "", Vec::new()).unwrap_err().msg.i18n,
+            f.svc
+                .export(&[], &AppConfig::default(), "", Vec::new())
+                .unwrap_err()
+                .msg
+                .i18n,
             "err.export.passwordRequired"
         );
     }
@@ -647,7 +777,10 @@ mod tests {
     fn import_checks_everything_first() {
         let f = fixture();
         let a = create(&f.svc, ssh("a", "")).conn;
-        let (text, _) = f.svc.export(&[], &AppConfig::default(), "p", Vec::new()).unwrap();
+        let (text, _) = f
+            .svc
+            .export(&[], &AppConfig::default(), "p", Vec::new())
+            .unwrap();
         let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
 
         let mut bad = value.clone();
@@ -657,19 +790,34 @@ mod tests {
 
         let mut bad = value.clone();
         bad["settings"]["ui"]["theme"] = "neon".into();
-        assert_eq!(f.svc.import(&bad.to_string(), "p").unwrap_err().msg.i18n, "err.import.invalidSettings");
+        assert_eq!(
+            f.svc.import(&bad.to_string(), "p").unwrap_err().msg.i18n,
+            "err.import.invalidSettings"
+        );
 
         bad = value.clone();
         bad["accounts"] = serde_json::json!([{ "id": "x", "name": "d", "user": "d", "auth": "key", "keyId": "missing", "scope": "ssh" }]);
-        assert_eq!(f.svc.import(&bad.to_string(), "p").unwrap_err().msg.i18n, "err.import.invalidAccount");
+        assert_eq!(
+            f.svc.import(&bad.to_string(), "p").unwrap_err().msg.i18n,
+            "err.import.invalidAccount"
+        );
         assert_eq!(f.svc.list().unwrap().len(), 1, "有无效内容时什么都不导入");
         assert!(f.svc.accounts.list().unwrap().is_empty());
 
         // 文件里的明文密码不生效，只用加密的内容。
         value["connections"][0]["password"] = "plain".into();
         f.svc.import(&value.to_string(), "p").unwrap();
-        let copy = f.svc.list().unwrap().into_iter().find(|v| v.conn.id != a.id).unwrap();
-        assert_eq!(ssh_of(&f.svc.resolve(&copy.conn.id).unwrap()).password, "pw");
+        let copy = f
+            .svc
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|v| v.conn.id != a.id)
+            .unwrap();
+        assert_eq!(
+            ssh_of(&f.svc.resolve(&copy.conn.id).unwrap()).password,
+            "pw"
+        );
     }
 
     #[test]
@@ -684,7 +832,10 @@ mod tests {
             let path = write_file(&f, "other.json", text);
             let err = ConnService::read_import_file(&path).unwrap_err();
             assert_eq!(err.msg.i18n, "err.import.invalidFile", "{text}");
-            assert_eq!(f.svc.import(text, "p").unwrap_err().msg.i18n, "err.import.invalidFile");
+            assert_eq!(
+                f.svc.import(text, "p").unwrap_err().msg.i18n,
+                "err.import.invalidFile"
+            );
         }
         assert!(f.svc.list().unwrap().is_empty());
     }
@@ -710,7 +861,10 @@ mod tests {
         let r = dst.svc.import(&text, "p").unwrap();
         assert_eq!(r.settings.unwrap().proxy, Some(cfg.proxy.clone()));
         assert_eq!(r.proxy_pass.as_deref(), Some("proxy-pw"));
-        assert!(dst.svc.list().unwrap()[0].conn.proxy(), "连接的经代理设置一起导入");
+        assert!(
+            dst.svc.list().unwrap()[0].conn.proxy(),
+            "连接的经代理设置一起导入"
+        );
 
         let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
         value["settings"].as_object_mut().unwrap().remove("proxy");
@@ -739,7 +893,10 @@ mod tests {
         let (text, counts) = src.svc.export(&[], &cfg, "p", vec![t1, t2, t3]).unwrap();
         assert_eq!(counts.tunnels, 3);
         assert!(!text.contains("proxy-secret"), "代理密码加密保存");
-        let (part, _) = src.svc.export(std::slice::from_ref(&a.id), &cfg, "p", Vec::new()).unwrap();
+        let (part, _) = src
+            .svc
+            .export(std::slice::from_ref(&a.id), &cfg, "p", Vec::new())
+            .unwrap();
         assert!(!part.contains("\"tunnels\""), "单独导出连接时不带隧道");
 
         let dst = fixture();
@@ -747,7 +904,14 @@ mod tests {
         assert_eq!(r.settings.unwrap().tunnel.unwrap().shell, "fish");
         assert_eq!(r.tunnels.len(), 1, "连接不在文件里或不是 SSH 的隧道跳过");
         let t = &r.tunnels[0];
-        let a2 = dst.svc.list().unwrap().into_iter().find(|v| v.conn.name == "a").unwrap().conn;
+        let a2 = dst
+            .svc
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|v| v.conn.name == "a")
+            .unwrap()
+            .conn;
         assert_eq!(t.conn_id, a2.id, "connId 换成新导入的连接");
         assert_eq!(t.proxy_pass, "proxy-secret");
 
@@ -758,7 +922,14 @@ mod tests {
         assert_eq!(r.settings.unwrap().tunnel, None);
 
         value["tunnels"][0]["listenPort"] = 70000.into();
-        assert_eq!(dst.svc.import(&value.to_string(), "p").unwrap_err().msg.i18n, "err.import.invalidTunnel");
+        assert_eq!(
+            dst.svc
+                .import(&value.to_string(), "p")
+                .unwrap_err()
+                .msg
+                .i18n,
+            "err.import.invalidTunnel"
+        );
     }
 
     #[test]
@@ -774,15 +945,29 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (text, counts) = src.svc.export(&[], &AppConfig::default(), "p", Vec::new()).unwrap();
-        assert_eq!(counts, Counts { connections: 0, keys: 1, accounts: 1, tunnels: 0 });
+        let (text, counts) = src
+            .svc
+            .export(&[], &AppConfig::default(), "p", Vec::new())
+            .unwrap();
+        assert_eq!(
+            counts,
+            Counts {
+                connections: 0,
+                keys: 1,
+                accounts: 1,
+                tunnels: 0
+            }
+        );
 
         let dst = fixture();
         let r = dst.svc.import(&text, "p").unwrap();
         assert_eq!(r.counts, counts, "没有连接时也导入密钥和用户");
         let accounts = dst.svc.accounts.list().unwrap();
         let new_key = dst.svc.keys.list().unwrap().remove(0);
-        assert_eq!(accounts[0].key_id, new_key.id, "用户引用的密钥换成本机的 ID");
+        assert_eq!(
+            accounts[0].key_id, new_key.id,
+            "用户引用的密钥换成本机的 ID"
+        );
         assert_eq!(accounts[0].scope, AccountScope::Ssh);
     }
 }

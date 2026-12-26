@@ -129,10 +129,8 @@ impl AccountService {
             match self.keys.get(&account.key_id) {
                 Ok(_) => {}
                 Err(e) if e.code == error::KEY_NOT_FOUND.0 => {
-                    return Err(error::ACCOUNT_INVALID.msg(msg!(
-                        "err.conn.keyNotFound",
-                        "所选密钥不存在，可能已被删除"
-                    )));
+                    return Err(error::ACCOUNT_INVALID
+                        .msg(msg!("err.conn.keyNotFound", "所选密钥不存在，可能已被删除")));
                 }
                 Err(e) => return Err(e),
             }
@@ -164,10 +162,12 @@ impl AccountService {
                 _ => Some(""),
             };
             if let Some(value) = value {
-                self.secrets.set(&a.id, secrets::PASSWORD, value).map_err(|e| {
-                    error!(account = %a.name, err = %e, "保存用户密码失败");
-                    error::SECRET_STORE_FAILED.cause(e)
-                })?;
+                self.secrets
+                    .set(&a.id, secrets::PASSWORD, value)
+                    .map_err(|e| {
+                        error!(account = %a.name, err = %e, "保存用户密码失败");
+                        error::SECRET_STORE_FAILED.cause(e)
+                    })?;
             }
             match list.iter_mut().find(|x| x.id == a.id) {
                 Some(slot) => *slot = a.clone(),
@@ -183,7 +183,10 @@ impl AccountService {
     /// 导入登录用户和各自的密码，密钥 ID 要先换成本机的。返回文件里的 ID 到本机 ID 的对应和新增的数量。
     /// 名称、用户名、认证方式、连接类型和密钥都相同的用户已经存在时直接使用，不重复添加；
     /// 本机的每个用户最多对应文件里的一个，有几个相同的时密码也相同的优先。
-    pub fn import(&self, mut list: Vec<(Account, String)>) -> ApiResult<(HashMap<String, String>, usize)> {
+    pub fn import(
+        &self,
+        mut list: Vec<(Account, String)>,
+    ) -> ApiResult<(HashMap<String, String>, usize)> {
         if list.is_empty() {
             return Ok((HashMap::new(), 0));
         }
@@ -205,7 +208,10 @@ impl AccountService {
                             == (&a.name, &a.user, a.auth, a.scope, &a.key_id)
                             && !used.contains(&x.id)
                             && (!same_password
-                                || self.secrets.get(&x.id, secrets::PASSWORD).is_ok_and(|p| p == *password))
+                                || self
+                                    .secrets
+                                    .get(&x.id, secrets::PASSWORD)
+                                    .is_ok_and(|p| p == *password))
                     });
                     if let Some(x) = found {
                         used.insert(x.id.clone());
@@ -223,10 +229,12 @@ impl AccountService {
                 let old = std::mem::replace(&mut a.id, new_id());
                 a.created_at = Some(now);
                 if a.auth == AuthType::Password && !password.is_empty() {
-                    self.secrets.set(&a.id, secrets::PASSWORD, &password).map_err(|e| {
-                        error!(account = %a.name, err = %e, "保存用户密码失败");
-                        error::SECRET_STORE_FAILED.cause(e)
-                    })?;
+                    self.secrets
+                        .set(&a.id, secrets::PASSWORD, &password)
+                        .map_err(|e| {
+                            error!(account = %a.name, err = %e, "保存用户密码失败");
+                            error::SECRET_STORE_FAILED.cause(e)
+                        })?;
                 }
                 ids.insert(old, a.id.clone());
                 existing.push(a);
@@ -299,7 +307,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!((v.account.name.as_str(), v.account.user.as_str()), ("root", "root"));
+        assert_eq!(
+            (v.account.name.as_str(), v.account.user.as_str()),
+            ("root", "root")
+        );
         assert_eq!(v.account.scope, AccountScope::All);
         assert!(v.has_password && v.account.password.is_empty());
         assert_eq!(svc.password(&v.account.id).unwrap(), "pw");
@@ -325,11 +336,20 @@ mod tests {
             auth: AuthType::Agent,
             ..Default::default()
         };
-        assert_eq!(save(&svc, agent, false).unwrap_err().msg.i18n, "err.account.authInvalid");
+        assert_eq!(
+            save(&svc, agent, false).unwrap_err().msg.i18n,
+            "err.account.authInvalid"
+        );
 
         svc.remove(&v.account.id).unwrap();
-        assert_eq!(svc.get(&v.account.id).unwrap_err().code, error::ACCOUNT_NOT_FOUND.0);
-        assert!(!svc.secrets.has(&v.account.id, secrets::PASSWORD), "删除用户时删除密码");
+        assert_eq!(
+            svc.get(&v.account.id).unwrap_err().code,
+            error::ACCOUNT_NOT_FOUND.0
+        );
+        assert!(
+            !svc.secrets.has(&v.account.id, secrets::PASSWORD),
+            "删除用户时删除密码"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -338,7 +358,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rd-accounts-{}", new_id()));
         let svc = service(&dir);
         let entry = |id: &str, password: &str| {
-            let a = Account { id: id.into(), user: "root".into(), ..Default::default() };
+            let a = Account {
+                id: id.into(),
+                user: "root".into(),
+                ..Default::default()
+            };
             (a, password.to_string())
         };
         let file = || vec![entry("a", "pw1"), entry("b", "pw2")];
@@ -361,7 +385,9 @@ mod tests {
         assert_eq!(svc.import(reversed).unwrap(), (ids, 0), "和顺序无关");
 
         // 本机改过其中一个的密码时，仍然对应到它，不重复添加也不改回去。
-        svc.secrets.set(&local, secrets::PASSWORD, "changed").unwrap();
+        svc.secrets
+            .set(&local, secrets::PASSWORD, "changed")
+            .unwrap();
         assert_eq!(svc.import(file()).unwrap().1, 0);
         assert_eq!(svc.password(&local).unwrap(), "changed");
         let _ = std::fs::remove_dir_all(dir);
@@ -378,9 +404,15 @@ mod tests {
             password: "unused".into(),
             ..Default::default()
         };
-        assert_eq!(save(&svc, key_account(""), false).unwrap_err().msg.i18n, "err.conn.keyRequired");
         assert_eq!(
-            save(&svc, key_account("missing"), false).unwrap_err().msg.i18n,
+            save(&svc, key_account(""), false).unwrap_err().msg.i18n,
+            "err.conn.keyRequired"
+        );
+        assert_eq!(
+            save(&svc, key_account("missing"), false)
+                .unwrap_err()
+                .msg
+                .i18n,
             "err.conn.keyNotFound"
         );
         let key = svc

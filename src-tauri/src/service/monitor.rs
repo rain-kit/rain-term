@@ -102,7 +102,9 @@ pub enum MonitorEvent {
     /// 服务器不是 Linux，读不到 /proc；一定是最后一条。
     Unsupported,
     /// 这次采集失败，下个周期会再试。
-    Failed { error: Msg },
+    Failed {
+        error: Msg,
+    },
 }
 
 /// 监控数据的去处，commands 层把它接到 tauri::ipc::Channel。
@@ -339,7 +341,11 @@ fn parse(text: &str) -> Result<Sample, Bad> {
             }
             "disk" => {
                 let f: Vec<&str> = line.split_whitespace().collect();
-                let kb = |i: usize| f.get(i).and_then(|x| x.parse::<u64>().ok()).map(|n| n * 1024);
+                let kb = |i: usize| {
+                    f.get(i)
+                        .and_then(|x| x.parse::<u64>().ok())
+                        .map(|n| n * 1024)
+                };
                 if f.len() >= 6
                     && let (Some(total), Some(used), Some(avail)) =
                         (kb(f.len() - 5), kb(f.len() - 4), kb(f.len() - 3))
@@ -449,7 +455,10 @@ impl Tracker {
                 mem: p.rss * s.page_size,
             })
             .collect();
-        let net = match (prev.as_ref().and_then(|p| p.net.map(|n| (n, p.uptime))), s.net) {
+        let net = match (
+            prev.as_ref().and_then(|p| p.net.map(|n| (n, p.uptime))),
+            s.net,
+        ) {
             (Some(((rx0, tx0), t0)), Some((rx, tx))) if s.uptime > t0 => {
                 let dt = s.uptime - t0;
                 Some(Net {
@@ -528,7 +537,13 @@ mod tests {
         let s = parse(&text).unwrap();
         assert_eq!(s.self_pid, 900);
         assert_eq!(s.cores, 2);
-        assert_eq!(s.cpu, CpuTimes { total: 1000, idle: 850 });
+        assert_eq!(
+            s.cpu,
+            CpuTimes {
+                total: 1000,
+                idle: 850
+            }
+        );
         assert_eq!(s.load, [0.52, 0.58, 0.59]);
         assert_eq!(s.mem_total, 8_000_000 * 1024);
         assert_eq!(s.mem_available, 6_000_000 * 1024);
@@ -585,11 +600,20 @@ mod tests {
         assert_eq!(second.cpu, Some(75.0));
         assert_eq!(second.net, Some(Net { rx: 1000, tx: 0 }));
         assert_eq!(second.uptime, 102);
-        let cpu = |pid| second.procs.iter().find(|p| p.pid == pid).and_then(|p| p.cpu);
+        let cpu = |pid| {
+            second
+                .procs
+                .iter()
+                .find(|p| p.pid == pid)
+                .and_then(|p| p.cpu)
+        };
         assert_eq!(cpu(42), Some(100.0));
         assert_eq!(cpu(77), Some(20.0), "新启动的进程按累计值算");
         assert_eq!(cpu(1), Some(0.0));
-        assert!(second.procs.iter().all(|p| p.pid != 900), "不含采集脚本自己");
+        assert!(
+            second.procs.iter().all(|p| p.pid != 900),
+            "不含采集脚本自己"
+        );
         assert_eq!(second.procs[0].pid, 42, "按内存从高到低");
         assert_eq!(second.procs[0].mem, 50000 * 4096);
     }

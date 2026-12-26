@@ -102,8 +102,16 @@ impl Collector {
             kill: Box::new(kill),
         });
         self.total_conns.fetch_add(1, Ordering::Relaxed);
-        self.inner.lock().unwrap().active.insert(state.id, state.clone());
-        Conn { collector: self.clone(), state, closed: false }
+        self.inner
+            .lock()
+            .unwrap()
+            .active
+            .insert(state.id, state.clone());
+        Conn {
+            collector: self.clone(),
+            state,
+            closed: false,
+        }
     }
 
     pub fn totals(&self) -> Totals {
@@ -120,7 +128,14 @@ impl Collector {
 
     /// 活动连接，按 ID 升序。
     pub fn active(&self) -> Vec<ConnInfo> {
-        let mut list: Vec<ConnInfo> = self.inner.lock().unwrap().active.values().map(|c| c.info()).collect();
+        let mut list: Vec<ConnInfo> = self
+            .inner
+            .lock()
+            .unwrap()
+            .active
+            .values()
+            .map(|c| c.info())
+            .collect();
         list.sort_by_key(|c| c.id);
         list
     }
@@ -142,7 +157,14 @@ impl Collector {
     }
 
     pub fn kill_all(&self) -> usize {
-        let all: Vec<_> = self.inner.lock().unwrap().active.values().cloned().collect();
+        let all: Vec<_> = self
+            .inner
+            .lock()
+            .unwrap()
+            .active
+            .values()
+            .cloned()
+            .collect();
         for s in &all {
             (s.kill)();
         }
@@ -203,7 +225,9 @@ mod tests {
         let c = Collector::new();
         let killed = Arc::new(AtomicBool::new(false));
         let k = killed.clone();
-        let conn = c.open("socks5", "127.0.0.1:1", "example.com:443", move || k.store(true, Ordering::SeqCst));
+        let conn = c.open("socks5", "127.0.0.1:1", "example.com:443", move || {
+            k.store(true, Ordering::SeqCst)
+        });
         conn.add_up(10);
         conn.add_down(20);
         let t = c.totals();

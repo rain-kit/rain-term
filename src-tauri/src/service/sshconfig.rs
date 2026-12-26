@@ -46,7 +46,8 @@ struct Parser {
 pub(crate) fn load(path: &Path, import_key: &mut ImportKey) -> Option<Vec<Connection>> {
     let text = sessions::read_text(path)?;
     let mut p = Parser::default();
-    p.visited.insert(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+    p.visited
+        .insert(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     let blocks = p.parse(&text, path.parent().unwrap_or(Path::new(".")))?;
     Some(build(&blocks, import_key))
 }
@@ -119,7 +120,9 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
-    let end = line.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(line.len());
+    let end = line
+        .find(|c: char| c.is_whitespace() || c == '=')
+        .unwrap_or(line.len());
     let (key, rest) = line.split_at(end);
     let rest = rest.trim_start();
     let rest = rest.strip_prefix('=').unwrap_or(rest);
@@ -154,7 +157,11 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
 /// Include 的一个参数对应的文件：相对路径相对当前文件所在目录；文件名里可以有 * 和 ?。
 fn include_files(arg: &str, dir: &Path) -> Vec<PathBuf> {
     let path = crate::util::expand_home(arg);
-    let path = if path.is_absolute() { path } else { dir.join(path) };
+    let path = if path.is_absolute() {
+        path
+    } else {
+        dir.join(path)
+    };
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -274,9 +281,16 @@ impl Resolved {
 }
 
 fn resolve(blocks: &[Block], name: &str) -> Resolved {
-    let own = |b: &Block| b.patterns.iter().any(|p| is_concrete(p) && p.eq_ignore_ascii_case(name));
+    let own = |b: &Block| {
+        b.patterns
+            .iter()
+            .any(|p| is_concrete(p) && p.eq_ignore_ascii_case(name))
+    };
     let mut r = Resolved::default();
-    for b in blocks.iter().filter(|b| own(b) && matches(&b.patterns, name)) {
+    for b in blocks
+        .iter()
+        .filter(|b| own(b) && matches(&b.patterns, name))
+    {
         let mut seen = HashSet::new();
         for (key, args) in &b.opts {
             if key == "identityfile" || seen.insert(key.as_str()) {
@@ -284,7 +298,10 @@ fn resolve(blocks: &[Block], name: &str) -> Resolved {
             }
         }
     }
-    for b in blocks.iter().filter(|b| !own(b) && matches(&b.patterns, name)) {
+    for b in blocks
+        .iter()
+        .filter(|b| !own(b) && matches(&b.patterns, name))
+    {
         for (key, args) in &b.opts {
             r.apply(key, args, false);
         }
@@ -294,7 +311,10 @@ fn resolve(blocks: &[Block], name: &str) -> Resolved {
 
 /// HostName 里的 %h 换成别名。
 fn expand_host(value: &str, alias: &str) -> String {
-    value.replace("%%", "\0").replace("%h", alias).replace('\0', "%")
+    value
+        .replace("%%", "\0")
+        .replace("%h", alias)
+        .replace('\0', "%")
 }
 
 /// IdentityFile 里的 %d 是用户主目录。
@@ -309,7 +329,8 @@ fn expand_identity(value: &str) -> String {
 
 /// 写错的端口当作没写，用默认的 22。
 fn parse_port(s: Option<&str>) -> i32 {
-    s.and_then(|p| p.trim().parse::<u16>().ok()).map_or(0, i32::from)
+    s.and_then(|p| p.trim().parse::<u16>().ok())
+        .map_or(0, i32::from)
 }
 
 /// ProxyJump 的一跳：`[user@]host[:port]`，也可以写成 `ssh://user@host:port`。
@@ -370,7 +391,9 @@ fn build(blocks: &[Block], import_key: &mut ImportKey) -> Vec<Connection> {
         .iter()
         .zip(&resolved)
         .enumerate()
-        .map(|(i, (alias, r))| connection(format!("ssh-{i}"), alias, alias, r, None, None, import_key))
+        .map(|(i, (alias, r))| {
+            connection(format!("ssh-{i}"), alias, alias, r, None, None, import_key)
+        })
         .collect();
     let mut b = Builder {
         blocks,
@@ -426,7 +449,9 @@ fn set_jump(c: &mut Connection, jump: String) {
 
 impl Builder<'_> {
     fn alias_index(&self, name: &str) -> Option<usize> {
-        self.aliases.iter().position(|a| a.eq_ignore_ascii_case(name))
+        self.aliases
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case(name))
     }
 
     /// 别名 i 自己配置的跳板；互相引用成环时，正在算的那一个当作没有跳板。
@@ -465,11 +490,24 @@ impl Builder<'_> {
         }
         let r = resolve(self.blocks, &h.host);
         let id = format!("ssh-jump-{}", self.extras.len());
-        let mut c = connection(id, spec.trim(), &h.host, &r, h.user.as_deref(), h.port.as_deref(), import_key);
+        let mut c = connection(
+            id,
+            spec.trim(),
+            &h.host,
+            &r,
+            h.user.as_deref(),
+            h.port.as_deref(),
+            import_key,
+        );
         let ConnParams::Ssh(p) = &c.params else {
             unreachable!()
         };
-        let key = (p.host.to_lowercase(), p.port, p.user.clone(), prev.to_string());
+        let key = (
+            p.host.to_lowercase(),
+            p.port,
+            p.user.clone(),
+            prev.to_string(),
+        );
         if let Some(id) = self.extras.get(&key) {
             return id.clone();
         }
@@ -498,7 +536,10 @@ mod tests {
     }
 
     fn by_name<'a>(conns: &'a [Connection], name: &str) -> &'a Connection {
-        conns.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("没有 {name}"))
+        conns
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("没有 {name}"))
     }
 
     #[test]
@@ -536,14 +577,24 @@ Host *
         let names: Vec<_> = conns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["web", "web2", "db"], "带通配符的名字不单独建连接");
         let web = ssh_of(by_name(&conns, "web"));
-        assert_eq!((web.host.as_str(), web.port, web.user.as_str()), ("10.0.0.1", 2222, "deploy"));
+        assert_eq!(
+            (web.host.as_str(), web.port, web.user.as_str()),
+            ("10.0.0.1", 2222, "deploy")
+        );
         assert_eq!((web.auth, web.key_id.as_str()), (AuthType::Key, "k1"));
         assert_eq!(ssh_of(by_name(&conns, "web2")).host, "10.0.0.1");
-        assert_eq!(tried[..2], ["~/.ssh/my key", "~/.ssh/id_ed25519"], "按写的顺序试私钥");
+        assert_eq!(
+            tried[..2],
+            ["~/.ssh/my key", "~/.ssh/id_ed25519"],
+            "按写的顺序试私钥"
+        );
 
         let db = ssh_of(by_name(&conns, "db"));
         assert_eq!(db.host, "db.internal");
-        assert_eq!(db.user, "root", "Host * 的默认值补上没写的用户，Match 块跳过");
+        assert_eq!(
+            db.user, "root",
+            "Host * 的默认值补上没写的用户，Match 块跳过"
+        );
         assert_eq!(db.port, 22);
         assert_eq!(db.auth, AuthType::Password, "私钥导入不了时用密码认证");
         assert!(db.password.is_empty());
@@ -577,7 +628,10 @@ Host legacy
     HostName 10.0.0.5
     ProxyCommand ssh -W %h:%p bastion
 ";
-        let conns = parse_str(text, &mut |p: &str| (p == "~/.ssh/jump").then(|| "kj".to_string())).unwrap();
+        let conns = parse_str(text, &mut |p: &str| {
+            (p == "~/.ssh/jump").then(|| "kj".to_string())
+        })
+        .unwrap();
         let id = |name: &str| by_name(&conns, name).id.clone();
         let jump_of = |name: &str| ssh_of(by_name(&conns, name)).jump_id.clone();
         assert_eq!(ssh_of(by_name(&conns, "bastion")).key_id, "kj");
@@ -585,7 +639,10 @@ Host legacy
 
         let hop = by_name(&conns, "admin@10.0.0.9:2022");
         let hp = ssh_of(hop);
-        assert_eq!((hp.host.as_str(), hp.port, hp.user.as_str()), ("10.0.0.9", 2022, "admin"));
+        assert_eq!(
+            (hp.host.as_str(), hp.port, hp.user.as_str()),
+            ("10.0.0.9", 2022, "admin")
+        );
         assert_eq!(jump_of("db"), hop.id, "离目标最近的一跳");
         assert_eq!(hp.jump_id, id("bastion"), "补出来的跳板再经过第一跳");
 
@@ -634,14 +691,24 @@ Host web #production
             &dir.join("config"),
             b"Include conf.d/*.conf\nHost main\n  HostName 10.0.0.1\nInclude missing\nInclude config\n",
         );
-        write(&dir.join("conf.d").join("a.conf"), b"Host a\n  HostName 10.1.0.1\n  User ua\n");
-        write(&dir.join("conf.d").join("b.conf"), b"Host b\n  HostName 10.1.0.2\nHost *\n  User fallback\n");
+        write(
+            &dir.join("conf.d").join("a.conf"),
+            b"Host a\n  HostName 10.1.0.1\n  User ua\n",
+        );
+        write(
+            &dir.join("conf.d").join("b.conf"),
+            b"Host b\n  HostName 10.1.0.2\nHost *\n  User fallback\n",
+        );
         write(&dir.join("conf.d").join("c.txt"), b"Host c\n");
         let conns = load(&dir.join("config"), &mut no_key).unwrap();
         let names: Vec<_> = conns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["a", "b", "main"]);
         assert_eq!(ssh_of(by_name(&conns, "a")).user, "ua");
-        assert_eq!(ssh_of(by_name(&conns, "main")).user, "fallback", "Include 进来的 Host * 也是默认值");
+        assert_eq!(
+            ssh_of(by_name(&conns, "main")).user,
+            "fallback",
+            "Include 进来的 Host * 也是默认值"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -650,14 +717,22 @@ Host web #production
         assert!(parse_str("", &mut no_key).is_none());
         assert!(parse_str("just a note", &mut no_key).is_none());
         assert!(parse_str(r#"{"connections":[]}"#, &mut no_key).is_none());
-        assert_eq!(parse_str("Host *\n  User root\n", &mut no_key).unwrap().len(), 0);
+        assert_eq!(
+            parse_str("Host *\n  User root\n", &mut no_key)
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[test]
     fn parses_lines_and_hops() {
         assert_eq!(
             split_line("  IdentityFile = \"C:\\a b\\id\"  x"),
-            Some(("identityfile".into(), vec!["C:\\a b\\id".into(), "x".into()]))
+            Some((
+                "identityfile".into(),
+                vec!["C:\\a b\\id".into(), "x".into()]
+            ))
         );
         assert_eq!(split_line("# c"), None);
         assert!(glob("*.CORP", "a.corp") && glob("h?st", "host") && !glob("a*", "ba"));

@@ -35,7 +35,10 @@ struct Last {
 impl Last {
     fn delta(&self) -> (u64, u64) {
         let t = self.stats.totals();
-        (t.up.saturating_sub(self.up), t.down.saturating_sub(self.down))
+        (
+            t.up.saturating_sub(self.up),
+            t.down.saturating_sub(self.down),
+        )
     }
 }
 

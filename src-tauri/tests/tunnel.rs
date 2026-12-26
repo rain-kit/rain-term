@@ -17,7 +17,7 @@ use rain_term::model::{ConnParams, Connection, SaveConnReq, SshParams};
 use rain_term::secrets::{MemoryBackend, Secrets};
 use rain_term::service::conn::ConnService;
 use rain_term::service::hostkey::HostKeyService;
-use rain_term::service::tunnel::{TunnelService, Tuning};
+use rain_term::service::tunnel::{Tuning, TunnelService};
 use rain_term::store::{ConnStore, TunnelStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -145,7 +145,10 @@ impl Fixture {
                 return;
             }
             if tokio::time::Instant::now() > deadline {
-                panic!("等待状态 {want:?} 超时，当前 {:?}：{:?}", st.state, st.error);
+                panic!(
+                    "等待状态 {want:?} 超时，当前 {:?}：{:?}",
+                    st.state, st.error
+                );
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -299,8 +302,14 @@ async fn dynamic_socks5_http_and_auth() {
     f.wait_state(&id, TunnelState::Connected).await;
     let proxy = f.listen_addr(&id);
     assert!(socks5_connect(&proxy, echo, None).await.is_err());
-    assert!(socks5_connect(&proxy, echo, Some(("pu", "bad"))).await.is_err());
-    let mut s = socks5_connect(&proxy, echo, Some(("pu", "pp"))).await.unwrap();
+    assert!(
+        socks5_connect(&proxy, echo, Some(("pu", "bad")))
+            .await
+            .is_err()
+    );
+    let mut s = socks5_connect(&proxy, echo, Some(("pu", "pp")))
+        .await
+        .unwrap();
     echo_roundtrip(&mut s, b"authed").await;
 
     // 活动连接可以单独断开。
@@ -310,7 +319,10 @@ async fn dynamic_socks5_http_and_auth() {
     f.svc.close_connection(&id, conns[0].conn_id).unwrap();
     assert_closed(&mut s).await;
     assert_eq!(
-        f.svc.close_connection(&id, conns[0].conn_id).unwrap_err().code,
+        f.svc
+            .close_connection(&id, conns[0].conn_id)
+            .unwrap_err()
+            .code,
         error::TUNNEL_CONN_NOT_FOUND.0
     );
     f.svc.stop_all().await;
@@ -544,7 +556,8 @@ async fn speed_test_cancel_and_failures() {
     }
 
     // 登录用户不能执行命令。
-    srv.exec_off.store(true, std::sync::atomic::Ordering::SeqCst);
+    srv.exec_off
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let (_, mut rx) = f.speed(&id);
     let mut last = None;
     while let Some(ev) = next_event(&mut rx).await {
@@ -554,7 +567,8 @@ async fn speed_test_cancel_and_failures() {
         panic!("应报告失败：{last:?}");
     };
     assert_eq!(error.i18n, "err.tunnel.speedUnsupported");
-    srv.exec_off.store(false, std::sync::atomic::Ordering::SeqCst);
+    srv.exec_off
+        .store(false, std::sync::atomic::Ordering::SeqCst);
 
     // 测速途中停止隧道。
     let (_, mut rx) = f.speed(&id);
@@ -595,7 +609,11 @@ async fn conn_password_change_restarts_tunnel() {
     assert_eq!(st.error.map(|e| e.i18n), Some("err.ssh.authDenied"));
     // 失败后释放本地端口。
     let addr = f.listen_addr(&id);
-    drop(TcpListener::bind(&addr).await.expect("失败后应释放本地端口"));
+    drop(
+        TcpListener::bind(&addr)
+            .await
+            .expect("失败后应释放本地端口"),
+    );
 
     // 改了连接的密码，经过它的隧道重启后用上新密码。
     f.set_password(&c, PASSWORD);
@@ -697,5 +715,9 @@ async fn deleting_conn_stops_and_deletes_tunnels() {
     assert_closed(&mut s).await;
     assert!(f.svc.list().unwrap().is_empty());
     assert_eq!(f.svc.running_count(), (0, 0));
-    drop(TcpListener::bind(&addr).await.expect("删除后应释放本地端口"));
+    drop(
+        TcpListener::bind(&addr)
+            .await
+            .expect("删除后应释放本地端口"),
+    );
 }

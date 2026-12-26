@@ -16,9 +16,10 @@ use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use ironrdp_connector::{
-    AudioPlaybackMode, BitmapConfig, ClientConnector, ClientConnectorState, Config, ConnectionOutcome,
-    ConnectionResult, ConnectorError, ConnectorErrorKind, ConnectorResult, Credentials, DesktopSize,
-    MonotonicInstant, MultitransportResult, Sequence, ServerName, State, Written,
+    AudioPlaybackMode, BitmapConfig, ClientConnector, ClientConnectorState, Config,
+    ConnectionOutcome, ConnectionResult, ConnectorError, ConnectorErrorKind, ConnectorResult,
+    Credentials, DesktopSize, MonotonicInstant, MultitransportResult, Sequence, ServerName, State,
+    Written,
 };
 use ironrdp_core::WriteBuf;
 use ironrdp_displaycontrol::client::DisplayControlClient;
@@ -28,11 +29,11 @@ use ironrdp_egfx::pdu::{
     CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
     CapabilitiesV107Flags, CapabilitySet,
 };
-use ironrdp_pdu::{PduHint, gcc};
 use ironrdp_pdu::nego::FailureCode;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
+use ironrdp_pdu::{PduHint, gcc};
 use ironrdp_rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_tokio::{MovableTokioFramed, NetworkClient};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -45,7 +46,7 @@ use crate::core::proxy::Proxy;
 use crate::i18n::Msg;
 use crate::model::{RDP_MAX_SIZE, RDP_MIN_SIZE, RdpParams};
 use crate::util::join_host_port;
-use cert::{Check, CertStore, fingerprint};
+use cert::{CertStore, Check, fingerprint};
 pub use session::{Command, Event, Frames, Reply, run};
 
 /// TCP 连接、TLS 握手和登录各自的超时，等用户确认证书的时间不计入。
@@ -348,7 +349,12 @@ pub async fn connect(
         share,
     } = s;
     let addr = t.addr();
-    let login = boxed(finalize(connector, &mut framed, ServerName::new(&t.host), server_public_key));
+    let login = boxed(finalize(
+        connector,
+        &mut framed,
+        ServerName::new(&t.host),
+        server_public_key,
+    ));
     let outcome = tokio::select! {
         _ = cancel.cancelled() => return Err(RdpError::Cancelled),
         r = tokio::time::timeout(opts.timeout, login) => match r {
@@ -376,20 +382,39 @@ async fn finalize(
 ) -> ConnectorResult<ConnectionOutcome> {
     let mut buf = WriteBuf::new();
     if connector.should_perform_credssp() {
-        let (sequence, ts_request) =
-            CredsspSequence::init_for_connector(&connector, server_name, server_public_key, CredsspAuth::Ntlm)?;
-        boxed(ironrdp_tokio::perform_credssp(framed, &mut NoNetwork, &mut buf, sequence, ts_request)).await?;
+        let (sequence, ts_request) = CredsspSequence::init_for_connector(
+            &connector,
+            server_name,
+            server_public_key,
+            CredsspAuth::Ntlm,
+        )?;
+        boxed(ironrdp_tokio::perform_credssp(
+            framed,
+            &mut NoNetwork,
+            &mut buf,
+            sequence,
+            ts_request,
+        ))
+        .await?;
         connector.mark_credssp_as_done();
     }
     loop {
         // 没有声明支持 UDP 传输，服务器仍然请求时回复失败，继续用 TCP。
         if connector.should_perform_multitransport() {
             let refused = MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT);
-            boxed(ironrdp_tokio::complete_multitransport(&mut connector, framed, refused)).await?;
+            boxed(ironrdp_tokio::complete_multitransport(
+                &mut connector,
+                framed,
+                refused,
+            ))
+            .await?;
             continue;
         }
         let mut step = Lenient(&mut connector);
-        boxed(ironrdp_tokio::single_sequence_step(framed, &mut step, &mut buf)).await?;
+        boxed(ironrdp_tokio::single_sequence_step(
+            framed, &mut step, &mut buf,
+        ))
+        .await?;
         if let Some(outcome) = connector.state.take_outcome() {
             return Ok(outcome);
         }
@@ -471,8 +496,14 @@ pub async fn probe(
         drop(connector);
         let auth = async {
             let mut buf = WriteBuf::new();
-            boxed(ironrdp_tokio::perform_credssp(&mut framed, &mut NoNetwork, &mut buf, sequence, ts_request))
-                .await
+            boxed(ironrdp_tokio::perform_credssp(
+                &mut framed,
+                &mut NoNetwork,
+                &mut buf,
+                sequence,
+                ts_request,
+            ))
+            .await
         };
         tokio::select! {
             _ = cancel.cancelled() => return Err(RdpError::Cancelled),
@@ -525,7 +556,9 @@ async fn secure(
             .map_err(|e| connector_error(&e))?;
         let (stream, leftover) = framed.into_inner();
         let (tls, cert) = ironrdp_tls::upgrade(stream, &t.host).await.map_err(|e| {
-            RdpError::Other(msg!("err.rdp.tlsFailed", "与 {addr} 的 TLS 握手失败", addr).with_cause(e))
+            RdpError::Other(
+                msg!("err.rdp.tlsFailed", "与 {addr} 的 TLS 握手失败", addr).with_cause(e),
+            )
         })?;
         Ok::<_, RdpError>((should_upgrade, tls, leftover, cert))
     };
@@ -564,12 +597,13 @@ async fn verify_cert(
     opts: &DialOptions,
     cancel: &CancellationToken,
 ) -> Result<(), RdpError> {
-    let der = cert
-        .to_der()
-        .map_err(|e| RdpError::Other(msg!("err.rdp.certInvalid", "服务器证书无效").with_cause(e)))?;
+    let der = cert.to_der().map_err(|e| {
+        RdpError::Other(msg!("err.rdp.certInvalid", "服务器证书无效").with_cause(e))
+    })?;
     let fp = fingerprint(&der);
-    let store_err =
-        |e: std::io::Error| RdpError::Other(msg!("err.rdp.certStore", "读写证书记录失败").with_cause(e));
+    let store_err = |e: std::io::Error| {
+        RdpError::Other(msg!("err.rdp.certStore", "读写证书记录失败").with_cause(e))
+    };
     let _guard = opts.certs.lock().await;
     let previous = match opts.certs.check(&t.host, t.port, &fp).map_err(store_err)? {
         Check::Known => return Ok(()),

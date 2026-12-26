@@ -39,7 +39,10 @@ struct Gateway {
 /// 文本像 MobaXterm 的会话导出时返回连接；否则返回 None。
 /// 文件里只有 Telnet 等不支持的会话时返回空列表。
 /// `import_key` 把会话引用的私钥文件导入密钥管理，返回密钥 ID。
-pub(crate) fn parse(text: &str, import_key: &mut dyn FnMut(&str) -> Option<String>) -> Option<Vec<Connection>> {
+pub(crate) fn parse(
+    text: &str,
+    import_key: &mut dyn FnMut(&str) -> Option<String>,
+) -> Option<Vec<Connection>> {
     let text = text.trim_start_matches('\u{feff}');
     if !looks_like(text) {
         return None;
@@ -229,14 +232,22 @@ fn split_list(value: &str) -> Vec<String> {
     }
 }
 
-fn to_connections(mut raws: Vec<Raw>, import_key: &mut dyn FnMut(&str) -> Option<String>) -> Vec<Connection> {
+fn to_connections(
+    mut raws: Vec<Raw>,
+    import_key: &mut dyn FnMut(&str) -> Option<String>,
+) -> Vec<Connection> {
     for (i, raw) in raws.iter_mut().enumerate() {
         raw.id = format!("moba-{i}");
     }
     // 按（地址, 端口, 用户, 它的上一跳）查找能当跳板的连接，上一跳不同的不能共用。
     let endpoint = |host: &str, port: i32, user: &str, previous: &str| {
         let port = if port == 0 { 22 } else { port };
-        (host.to_string(), port, user.to_string(), previous.to_string())
+        (
+            host.to_string(),
+            port,
+            user.to_string(),
+            previous.to_string(),
+        )
     };
     let mut by_endpoint: HashMap<(String, i32, String, String), String> = HashMap::new();
     for raw in raws.iter().filter(|r| !r.rdp && r.gateways.is_empty()) {
@@ -424,13 +435,20 @@ inner=#109#0%10.9.0.3%22%u%%-1%-1%%10.9.0.1%22%u%
 ";
         let conns = parse(text, &mut |_| None).unwrap();
         let by = |n: &str| conns.iter().find(|c| c.name == n).unwrap();
-        let jump = |c: &Connection| c.jump_ref().map(|id| conns.iter().find(|c| c.id == id).unwrap());
+        let jump = |c: &Connection| {
+            c.jump_ref()
+                .map(|id| conns.iter().find(|c| c.id == id).unwrap())
+        };
 
         assert!(by("b").jump_ref().is_none(), "已保存的直接连接不变");
         let hop = jump(by("t1")).unwrap();
         assert_eq!(hop.name, "u@10.9.0.2");
         assert_eq!(jump(hop).unwrap().id, by("a").id, "跳板 b 要经过 a");
-        assert_eq!(jump(by("t2")).unwrap().id, by("inner").id, "跳板对得上时直接用");
+        assert_eq!(
+            jump(by("t2")).unwrap().id,
+            by("inner").id,
+            "跳板对得上时直接用"
+        );
         let direct = jump(by("t3")).unwrap();
         assert_ne!(direct.id, by("inner").id);
         assert!(direct.jump_ref().is_none(), "第一跳是直接连接");

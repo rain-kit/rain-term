@@ -241,9 +241,7 @@ impl TunnelService {
         } else if !is_new {
             self.fill_secrets(&mut check)?;
         }
-        check
-            .validate()
-            .map_err(|e| error::TUNNEL_INVALID.msg(e))?;
+        check.validate().map_err(|e| error::TUNNEL_INVALID.msg(e))?;
 
         let secret = if clear {
             Some("")
@@ -689,9 +687,9 @@ mod tests {
     use crate::core::rdp::cert::CertStore;
     use crate::core::ssh::known_hosts::HostKeyStore;
     use crate::events::NoopSink;
+    use crate::model::SaveConnReq;
     use crate::model::tests::{rdp, ssh};
     use crate::model::tunnel::tests::tunnel;
-    use crate::model::SaveConnReq;
     use crate::secrets::{MemoryBackend, Secrets};
     use crate::service::hostkey::HostKeyService;
     use crate::store::ConnStore;
@@ -764,8 +762,13 @@ mod tests {
                 ..Default::default()
             })
         };
-        let err = save(tunnel(TunnelType::Local, "missing")).await.unwrap_err();
-        assert_eq!((err.code, err.msg.i18n), (error::TUNNEL_INVALID.0, "err.tunnel.connNotFound"));
+        let err = save(tunnel(TunnelType::Local, "missing"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code, err.msg.i18n),
+            (error::TUNNEL_INVALID.0, "err.tunnel.connNotFound")
+        );
         let err = save(tunnel(TunnelType::Local, &r)).await.unwrap_err();
         assert_eq!(err.msg.i18n, "err.tunnel.connNotSsh");
 
@@ -800,10 +803,19 @@ mod tests {
         t.proxy_user = "u".into();
         t.proxy_pass = "pp".into();
         let ta = add_tunnel(&f, t).await.tunnel.id;
-        let tb = add_tunnel(&f, tunnel(TunnelType::Local, &b)).await.tunnel.id;
+        let tb = add_tunnel(&f, tunnel(TunnelType::Local, &b))
+            .await
+            .tunnel
+            .id;
 
         assert_eq!(f.svc.delete_by_conn(&a).await, vec![ta.clone()]);
-        let left: Vec<_> = f.svc.list().unwrap().into_iter().map(|v| v.tunnel.id).collect();
+        let left: Vec<_> = f
+            .svc
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.tunnel.id)
+            .collect();
         assert_eq!(left, [tb]);
         assert!(!f.conns.secrets().has(&ta, PROXY_PASS), "代理密码一起删除");
         assert!(f.svc.delete_by_conn(&a).await.is_empty());
@@ -813,10 +825,16 @@ mod tests {
     async fn start_requires_existing_ssh_conn() {
         let f = fixture();
         let a = add_conn(&f, ssh("a", ""));
-        let id = add_tunnel(&f, tunnel(TunnelType::Dynamic, &a)).await.tunnel.id;
+        let id = add_tunnel(&f, tunnel(TunnelType::Dynamic, &a))
+            .await
+            .tunnel
+            .id;
         f.conns.delete(&a).unwrap();
         let err = f.svc.start(&id).await.unwrap_err();
-        assert_eq!((err.code, err.msg.i18n), (error::TUNNEL_START_FAILED.0, "err.tunnel.connNotFound"));
+        assert_eq!(
+            (err.code, err.msg.i18n),
+            (error::TUNNEL_START_FAILED.0, "err.tunnel.connNotFound")
+        );
         assert_eq!(f.svc.running_count(), (0, 0));
     }
 

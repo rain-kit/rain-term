@@ -88,7 +88,11 @@ impl RemoteFiles {
         RemoteFiles {
             items,
             name,
-            bytes: files.iter().filter(|f| !is_dir(f)).filter_map(|f| f.file_size).sum(),
+            bytes: files
+                .iter()
+                .filter(|f| !is_dir(f))
+                .filter_map(|f| f.file_size)
+                .sum(),
         }
     }
 }
@@ -104,7 +108,11 @@ fn top_level(files: &[FileDescriptor]) -> (u32, String) {
         .iter()
         .filter(|f| f.relative_path.as_deref().is_none_or(str::is_empty));
     let name = top.next().map(|f| f.name.clone()).unwrap_or_default();
-    let items = if name.is_empty() { 0 } else { 1 + top.count() as u32 };
+    let items = if name.is_empty() {
+        0
+    } else {
+        1 + top.count() as u32
+    };
     (items, name)
 }
 
@@ -204,7 +212,13 @@ impl Upload {
         Ok(up)
     }
 
-    fn add(&mut self, path: &Path, name: String, parent: Option<&str>, meta: &Metadata) -> Result<(), Msg> {
+    fn add(
+        &mut self,
+        path: &Path,
+        name: String,
+        parent: Option<&str>,
+        meta: &Metadata,
+    ) -> Result<(), Msg> {
         let wire = match parent {
             Some(p) => format!("{p}\\{name}"),
             None => name.clone(),
@@ -215,7 +229,11 @@ impl Upload {
         }
         if self.entries.len() >= MAX_FILE_COUNT {
             let max = MAX_FILE_COUNT;
-            return Err(msg!("err.rdp.tooManyFiles", "文件太多，一次最多传 {max} 个", max));
+            return Err(msg!(
+                "err.rdp.tooManyFiles",
+                "文件太多，一次最多传 {max} 个",
+                max
+            ));
         }
         let mut d = FileDescriptor::new(name);
         if let Some(p) = parent {
@@ -227,8 +245,10 @@ impl Upload {
         if meta.is_file() {
             let size = meta.len();
             self.total += size;
-            self.files
-                .push(d.with_attributes(ClipboardFileAttributes::ARCHIVE).with_file_size(size));
+            self.files.push(
+                d.with_attributes(ClipboardFileAttributes::ARCHIVE)
+                    .with_file_size(size),
+            );
             self.entries.push(Entry {
                 path: path.to_path_buf(),
                 size,
@@ -266,7 +286,12 @@ impl Upload {
             } else {
                 c.metadata().map_err(|e| read_failed(&cp, e))?
             };
-            self.add(&cp, c.file_name().to_string_lossy().into_owned(), Some(&wire), &meta)?;
+            self.add(
+                &cp,
+                c.file_name().to_string_lossy().into_owned(),
+                Some(&wire),
+                &meta,
+            )?;
         }
         Ok(())
     }
@@ -415,19 +440,27 @@ pub struct Download {
 /// Windows 保留的设备名，带扩展名、扩展名前有空格时也算。
 #[cfg(windows)]
 fn is_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
     let port = stem
         .get(..3)
         .is_some_and(|p| p.eq_ignore_ascii_case("COM") || p.eq_ignore_ascii_case("LPT"));
     ironrdp_cliprdr::is_windows_device_name(stem)
-        || ["CONIN$", "CONOUT$", "CLOCK$"].iter().any(|n| stem.eq_ignore_ascii_case(n))
+        || ["CONIN$", "CONOUT$", "CLOCK$"]
+            .iter()
+            .any(|n| stem.eq_ignore_ascii_case(n))
         || port && matches!(&stem[3..], "¹" | "²" | "³")
 }
 
 /// 把远程给的一段路径变成本机可以安全使用的文件名。
 /// Windows 上冒号会变成盘符或备用数据流，结尾的点和空格会被系统去掉，都要先处理再判断设备名。
 fn local_component(c: &str) -> String {
-    let bad = |c: char| c.is_control() || matches!(c, '/' | '\\') || cfg!(windows) && INVALID_CHARS.contains(&c);
+    let bad = |c: char| {
+        c.is_control() || matches!(c, '/' | '\\') || cfg!(windows) && INVALID_CHARS.contains(&c)
+    };
     let mut s: String = c.chars().map(|c| if bad(c) { '_' } else { c }).collect();
     if cfg!(windows) {
         s.truncate(s.trim_end_matches([' ', '.']).len());
@@ -652,7 +685,8 @@ impl Download {
                     None => break,
                 };
                 let stream_id = new_stream();
-                self.pending.insert(stream_id, Pending::Range { offset, len });
+                self.pending
+                    .insert(stream_id, Pending::Range { offset, len });
                 out.push(FileContentsRequest {
                     stream_id,
                     index: w.index as i32,
@@ -751,13 +785,19 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rain-term-transfer-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rain-term-transfer-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn range(stream_id: u32, index: i32, position: u64, requested_size: u32) -> FileContentsRequest {
+    fn range(
+        stream_id: u32,
+        index: i32,
+        position: u64,
+        requested_size: u32,
+    ) -> FileContentsRequest {
         FileContentsRequest {
             stream_id,
             index,
@@ -806,12 +846,24 @@ mod tests {
                 None => d.name.clone(),
             })
             .collect();
-        assert_eq!(wire, ["docs", "docs\\b.txt", "docs\\sub", "docs\\sub\\c.txt", "a.txt"]);
+        assert_eq!(
+            wire,
+            [
+                "docs",
+                "docs\\b.txt",
+                "docs\\sub",
+                "docs\\sub\\c.txt",
+                "a.txt"
+            ]
+        );
         assert!(is_dir(&up.descriptors()[0]));
         assert_eq!(up.descriptors()[1].file_size, Some(2));
         assert_eq!(up.skipped, (paths.len() == 3) as u32);
         let s = up.status();
-        assert_eq!((s.items, s.name.as_str(), s.total, s.state), (2, "docs", 6, State::Waiting));
+        assert_eq!(
+            (s.items, s.name.as_str(), s.total, s.state),
+            (2, "docs", 6, State::Waiting)
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -822,7 +874,11 @@ mod tests {
         fs::create_dir_all(&long).unwrap();
         fs::write(long.join("y".repeat(100)), b"1").unwrap();
         let up = Upload::scan(std::slice::from_ref(&long)).unwrap();
-        assert_eq!((up.descriptors().len(), up.skipped), (1, 1), "超长路径的文件被跳过，文件夹保留");
+        assert_eq!(
+            (up.descriptors().len(), up.skipped),
+            (1, 1),
+            "超长路径的文件被跳过，文件夹保留"
+        );
         let err = Upload::scan(&[dir.join("missing")]).unwrap_err();
         assert_eq!(err.i18n, "err.rdp.readLocal");
         fs::remove_dir_all(&dir).unwrap();
@@ -870,7 +926,9 @@ mod tests {
         let big = vec![7u8; CHUNK as usize * 2 + 5];
         let files = vec![
             FileDescriptor::new("docs").with_attributes(ClipboardFileAttributes::DIRECTORY),
-            FileDescriptor::new("a.txt").with_relative_path("docs").with_file_size(3),
+            FileDescriptor::new("a.txt")
+                .with_relative_path("docs")
+                .with_file_size(3),
             FileDescriptor::new("big.bin").with_file_size(big.len() as u64),
             FileDescriptor::new("nosize.txt"),
         ];
@@ -899,7 +957,10 @@ mod tests {
         assert_eq!(fs::read(dir.join("big.bin")).unwrap(), big);
         assert_eq!(fs::read(dir.join("nosize.txt")).unwrap(), b"hello");
         let s = d.status();
-        assert_eq!((s.items, s.done, s.total), (3, s.total, 3 + big.len() as u64 + 5));
+        assert_eq!(
+            (s.items, s.done, s.total),
+            (3, s.total, 3 + big.len() as u64 + 5)
+        );
         assert!(!d.on_response(999, None), "不是这次下载的回复");
 
         let mut d = Download::new(2, dir.clone(), &files[2..3], None);
@@ -941,7 +1002,10 @@ mod tests {
         assert_eq!(local_component("CON"), "_CON");
         let files = [FileDescriptor::new("x").with_relative_path("a\\..\\b")];
         let d = Download::new(1, PathBuf::from("base"), &files, None);
-        assert_eq!(d.items[0].path, Path::new("base").join("a").join("_").join("b").join("x"));
+        assert_eq!(
+            d.items[0].path,
+            Path::new("base").join("a").join("_").join("b").join("x")
+        );
         assert_eq!(RemoteFiles::of(&files).items, 0, "没有顶层项");
     }
 
@@ -971,13 +1035,29 @@ mod tests {
         }
 
         let base = Path::new("base");
-        let evil = ["C:x.dll", "..", "C:\\x", "\\\\srv\\share", "a/../../x", "NUL"];
+        let evil = [
+            "C:x.dll",
+            "..",
+            "C:\\x",
+            "\\\\srv\\share",
+            "a/../../x",
+            "NUL",
+        ];
         let files: Vec<_> = evil
             .iter()
-            .flat_map(|n| [FileDescriptor::new(*n), FileDescriptor::new("f").with_relative_path(*n)])
+            .flat_map(|n| {
+                [
+                    FileDescriptor::new(*n),
+                    FileDescriptor::new("f").with_relative_path(*n),
+                ]
+            })
             .collect();
         let d = Download::new(1, base.into(), &files, None);
-        assert!(d.items.iter().all(|i| is_inside(base, &i.path)), "{:?}", d.items);
+        assert!(
+            d.items.iter().all(|i| is_inside(base, &i.path)),
+            "{:?}",
+            d.items
+        );
         assert!(!is_inside(base, base));
         assert!(!is_inside(base, &base.join("..").join("x")));
         assert!(!is_inside(base, Path::new("other")));
@@ -985,7 +1065,8 @@ mod tests {
 
     #[test]
     fn same_local_names_do_not_overwrite() {
-        let folder = |n: &str| FileDescriptor::new(n).with_attributes(ClipboardFileAttributes::DIRECTORY);
+        let folder =
+            |n: &str| FileDescriptor::new(n).with_attributes(ClipboardFileAttributes::DIRECTORY);
         let files = [
             FileDescriptor::new("a\u{1}b.txt"),
             FileDescriptor::new("a\u{2}b.txt"),
@@ -1000,11 +1081,26 @@ mod tests {
         let paths: Vec<_> = d
             .items
             .iter()
-            .map(|i| i.path.strip_prefix("base").unwrap().to_string_lossy().replace('\\', "/"))
+            .map(|i| {
+                i.path
+                    .strip_prefix("base")
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
             .collect();
         assert_eq!(
             paths,
-            ["a_b.txt", "a_b (2).txt", "a_b (2) (2).txt", "d_", "d_/x", "d_ (2)", "d_ (2)/x", "d_/y"]
+            [
+                "a_b.txt",
+                "a_b (2).txt",
+                "a_b (2) (2).txt",
+                "d_",
+                "d_/x",
+                "d_ (2)",
+                "d_ (2)/x",
+                "d_/y"
+            ]
         );
     }
 

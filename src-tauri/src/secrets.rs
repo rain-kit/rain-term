@@ -348,7 +348,10 @@ fn put_aside(path: &Path, e: ReadError) -> Option<Unreadable> {
             move_aside(path).err()?.to_string()
         }
     };
-    Some(Unreadable { file: path.to_path_buf(), err })
+    Some(Unreadable {
+        file: path.to_path_buf(),
+        err,
+    })
 }
 
 /// 把无法使用的文件改名为 "原名.broken-时间"，留给用户自己处理。
@@ -445,16 +448,30 @@ mod tests {
     fn unreadable_files_are_left_alone() {
         for name in [KEY_FILE, SECRETS_FILE] {
             let dir = temp_dir();
-            FileBackend::open(&dir).unwrap().set("c1", PASSWORD, "pw").unwrap();
+            FileBackend::open(&dir)
+                .unwrap()
+                .set("c1", PASSWORD, "pw")
+                .unwrap();
             let kept = dir.join("kept");
             std::fs::rename(dir.join(name), &kept).unwrap();
             std::fs::create_dir(dir.join(name)).unwrap();
-            let other = dir.join(if name == KEY_FILE { SECRETS_FILE } else { KEY_FILE });
+            let other = dir.join(if name == KEY_FILE {
+                SECRETS_FILE
+            } else {
+                KEY_FILE
+            });
             let before = std::fs::read(&other).unwrap();
 
             let b = FileBackend::open(&dir).unwrap();
-            for r in [b.get("c1", PASSWORD).map(drop), b.set("c1", PASSWORD, "new"), b.delete("c1", PASSWORD)] {
-                assert!(r.unwrap_err().contains(name), "{name}：读写都报错，不当作没有密码");
+            for r in [
+                b.get("c1", PASSWORD).map(drop),
+                b.set("c1", PASSWORD, "new"),
+                b.delete("c1", PASSWORD),
+            ] {
+                assert!(
+                    r.unwrap_err().contains(name),
+                    "{name}：读写都报错，不当作没有密码"
+                );
             }
             assert!(dir.join(name).is_dir(), "{name} 没有被改名或覆盖");
             assert_eq!(std::fs::read(&other).unwrap(), before, "另一个文件不变");
@@ -462,7 +479,14 @@ mod tests {
 
             std::fs::remove_dir(dir.join(name)).unwrap();
             std::fs::rename(&kept, dir.join(name)).unwrap();
-            assert_eq!(FileBackend::open(&dir).unwrap().get("c1", PASSWORD).unwrap(), "pw", "恢复后重启照常使用");
+            assert_eq!(
+                FileBackend::open(&dir)
+                    .unwrap()
+                    .get("c1", PASSWORD)
+                    .unwrap(),
+                "pw",
+                "恢复后重启照常使用"
+            );
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -473,7 +497,10 @@ mod tests {
     fn briefly_locked_file_is_retried() {
         use std::os::windows::fs::OpenOptionsExt;
         let dir = temp_dir();
-        FileBackend::open(&dir).unwrap().set("c1", PASSWORD, "pw").unwrap();
+        FileBackend::open(&dir)
+            .unwrap()
+            .set("c1", PASSWORD, "pw")
+            .unwrap();
         let lock = std::fs::File::options()
             .read(true)
             .share_mode(0)
@@ -484,7 +511,13 @@ mod tests {
             std::thread::sleep(READ_RETRY_DELAY / 2);
             drop(lock);
         });
-        assert_eq!(FileBackend::open(&dir).unwrap().get("c1", PASSWORD).unwrap(), "pw");
+        assert_eq!(
+            FileBackend::open(&dir)
+                .unwrap()
+                .get("c1", PASSWORD)
+                .unwrap(),
+            "pw"
+        );
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -504,11 +537,18 @@ mod tests {
         let kept = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
-            .any(|e| e.file_name().to_string_lossy().starts_with("secrets.json.broken-"));
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("secrets.json.broken-")
+            });
         assert!(kept, "解不开的文件改名保留");
         b.set("c1", PASSWORD, "new").unwrap();
         assert_eq!(
-            FileBackend::open(&dir).unwrap().get("c1", PASSWORD).unwrap(),
+            FileBackend::open(&dir)
+                .unwrap()
+                .get("c1", PASSWORD)
+                .unwrap(),
             "new"
         );
         let _ = std::fs::remove_dir_all(dir);

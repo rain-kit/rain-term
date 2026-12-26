@@ -119,7 +119,9 @@ impl Default for SftpToolsConfig {
 fn valid_log_suffix(s: &str) -> bool {
     s.starts_with('.')
         && (2..=32).contains(&s.chars().count())
-        && !s.chars().any(|c| c == '/' || c == '\\' || c.is_whitespace())
+        && !s
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_whitespace())
 }
 
 /// 设置页“隧道”分类。
@@ -488,12 +490,28 @@ impl ConfigFile {
         }
         let saved = &self.saved;
         let mut cfg = new.clone();
-        keep(&mut cfg.system.log_level, &old.system.log_level, &saved.system.log_level);
+        keep(
+            &mut cfg.system.log_level,
+            &old.system.log_level,
+            &saved.system.log_level,
+        );
         keep(&mut cfg.ui.theme, &old.ui.theme, &saved.ui.theme);
         keep(&mut cfg.ui.language, &old.ui.language, &saved.ui.language);
-        keep(&mut cfg.app.close_to_tray, &old.app.close_to_tray, &saved.app.close_to_tray);
-        keep(&mut cfg.app.minimize_action, &old.app.minimize_action, &saved.app.minimize_action);
-        keep(&mut cfg.app.silent_start, &old.app.silent_start, &saved.app.silent_start);
+        keep(
+            &mut cfg.app.close_to_tray,
+            &old.app.close_to_tray,
+            &saved.app.close_to_tray,
+        );
+        keep(
+            &mut cfg.app.minimize_action,
+            &old.app.minimize_action,
+            &saved.app.minimize_action,
+        );
+        keep(
+            &mut cfg.app.silent_start,
+            &old.app.silent_start,
+            &saved.app.silent_start,
+        );
         if self.unreadable {
             copy_broken(&config_file(&self.data_dir))?;
             self.unreadable = false;
@@ -564,7 +582,10 @@ mod tests {
         assert!(!cfg.tools.sftp.auto_dir_size, "默认不自动统计目录大小");
         let cfg: AppConfig =
             serde_yaml::from_str("tools:\n    sftp:\n        sudo: true\n").unwrap();
-        assert!(!cfg.tools.sftp.auto_dir_size, "旧配置没有这一项时也默认关闭");
+        assert!(
+            !cfg.tools.sftp.auto_dir_size,
+            "旧配置没有这一项时也默认关闭"
+        );
         assert!(
             cfg.tools.sftp.edit_files,
             "旧配置没有 editFiles 时默认可以编辑"
@@ -621,7 +642,11 @@ mod tests {
             cfg.app.minimize_action, "minimize",
             "无效的最小化方式恢复默认"
         );
-        assert_eq!(cfg.tunnel, TunnelConfig::default(), "无效的终端类型恢复默认");
+        assert_eq!(
+            cfg.tunnel,
+            TunnelConfig::default(),
+            "无效的终端类型恢复默认"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -632,14 +657,20 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.proxy.kind = "socks5".into();
-        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyHostRequired");
+        assert_eq!(
+            cfg.validate().unwrap_err().i18n,
+            "err.config.proxyHostRequired"
+        );
         cfg.proxy.host = "127.0.0.1".into();
         assert!(cfg.validate().is_ok());
         cfg.proxy.port = 0;
         assert_eq!(cfg.validate().unwrap_err().i18n, "err.conn.portInvalid");
         cfg.proxy.port = 7890;
         cfg.proxy.kind = "ftp".into();
-        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyKindInvalid");
+        assert_eq!(
+            cfg.validate().unwrap_err().i18n,
+            "err.config.proxyKindInvalid"
+        );
         cfg.proxy.kind = "none".into();
         cfg.proxy.host.clear();
         assert!(cfg.validate().is_ok(), "不使用代理时不检查地址");
@@ -656,7 +687,11 @@ mod tests {
         .unwrap();
         let cfg = load(&dir).unwrap();
         assert_eq!(cfg.proxy.kind, "none", "地址为空时不启用");
-        assert_eq!((cfg.proxy.port, cfg.proxy.user.as_str()), (8080, "u"), "填过的内容保留");
+        assert_eq!(
+            (cfg.proxy.port, cfg.proxy.user.as_str()),
+            (8080, "u"),
+            "填过的内容保留"
+        );
 
         std::fs::write(config_file(&dir), "proxy:\n    kind: ftp\n    host: h\n").unwrap();
         assert_eq!(load(&dir).unwrap().proxy, ProxyConfig::default());
@@ -725,7 +760,10 @@ mod tests {
             "APP_CLOSETOTRAY" => Some("1".into()),
             _ => None,
         });
-        assert_eq!((old.system.log_level.as_str(), old.ui.theme.as_str()), ("debug", "dark"));
+        assert_eq!(
+            (old.system.log_level.as_str(), old.ui.theme.as_str()),
+            ("debug", "dark")
+        );
         assert!(old.app.close_to_tray);
 
         // 界面保存时会带上全部设置，没改过的项不写进文件。
@@ -734,7 +772,10 @@ mod tests {
         file.save(&old, &new).unwrap();
         let saved = load(&dir).unwrap();
         assert_eq!(saved.terminal.font_size, 18);
-        assert_eq!((saved.system.log_level.as_str(), saved.ui.theme.as_str()), ("info", "light"));
+        assert_eq!(
+            (saved.system.log_level.as_str(), saved.ui.theme.as_str()),
+            ("info", "light")
+        );
         assert!(!saved.app.close_to_tray);
 
         // 用户改了被覆盖的项时照常保存。
@@ -742,7 +783,10 @@ mod tests {
         new.ui.theme = "system".into();
         file.save(&old, &new).unwrap();
         let saved = load(&dir).unwrap();
-        assert_eq!((saved.ui.theme.as_str(), saved.system.log_level.as_str()), ("system", "info"));
+        assert_eq!(
+            (saved.ui.theme.as_str(), saved.system.log_level.as_str()),
+            ("system", "info")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -757,7 +801,12 @@ mod tests {
                 .unwrap()
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("config.yaml.broken-"))
+                .filter(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("config.yaml.broken-")
+                })
                 .collect()
         };
         let (mut file, err) = ConfigFile::open(&dir);

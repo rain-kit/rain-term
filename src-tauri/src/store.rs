@@ -339,7 +339,10 @@ mod tests {
             store.save_one(t).unwrap();
         }
         let raw = std::fs::read_to_string(dir.join("tunnels.json")).unwrap();
-        assert!(!raw.contains("proxy-secret"), "代理密码不能写入 tunnels.json");
+        assert!(
+            !raw.contains("proxy-secret"),
+            "代理密码不能写入 tunnels.json"
+        );
 
         store.reorder(&["c".into(), "a".into()]).unwrap();
         let ids: Vec<_> = store.list().unwrap().into_iter().map(|t| t.id).collect();

@@ -49,7 +49,8 @@ pub async fn docker_pull(
     sudo: bool,
     on_event: Channel<TransferEvent>,
 ) -> ApiResult<String> {
-    s.docker.pull(&conn_id, image.trim(), sudo, transfer_sink(on_event))
+    s.docker
+        .pull(&conn_id, image.trim(), sudo, transfer_sink(on_event))
 }
 
 /// 在后台把 source 推送为 target，两者不同时先打上新名称；返回任务 ID，进度和结果推到 on_event。
@@ -62,12 +63,22 @@ pub async fn docker_push(
     sudo: bool,
     on_event: Channel<TransferEvent>,
 ) -> ApiResult<String> {
-    s.docker.push(&conn_id, source.trim(), target.trim(), sudo, transfer_sink(on_event))
+    s.docker.push(
+        &conn_id,
+        source.trim(),
+        target.trim(),
+        sudo,
+        transfer_sink(on_event),
+    )
 }
 
 /// 服务器上用 docker login 登录过的仓库地址，Docker Hub 写作 docker.io。
 #[tauri::command]
-pub async fn docker_registry_logins(s: S<'_>, conn_id: String, sudo: bool) -> ApiResult<Vec<String>> {
+pub async fn docker_registry_logins(
+    s: S<'_>,
+    conn_id: String,
+    sudo: bool,
+) -> ApiResult<Vec<String>> {
     s.docker.logins(&conn_id, sudo).await
 }
 
@@ -171,7 +182,9 @@ pub async fn docker_image_update(
     image_id: String,
     sudo: bool,
 ) -> ApiResult<bool> {
-    s.docker.image_update(&conn_id, &image, &image_id, sudo).await
+    s.docker
+        .image_update(&conn_id, &image, &image_id, sudo)
+        .await
 }
 
 /// 取消更换，只在拉取新镜像时有效；返回是否已取消。

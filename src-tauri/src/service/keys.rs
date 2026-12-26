@@ -145,7 +145,11 @@ impl KeyService {
                 encrypted,
                 created_at: Some(Local::now()),
             };
-            self.store_secrets(&id, &format!("{text}\n"), if encrypted { passphrase } else { "" })?;
+            self.store_secrets(
+                &id,
+                &format!("{text}\n"),
+                if encrypted { passphrase } else { "" },
+            )?;
             keys.push(key.clone());
             Ok((key, false))
         });
@@ -193,7 +197,10 @@ impl KeyService {
     }
 
     fn store_secrets(&self, id: &str, text: &str, passphrase: &str) -> ApiResult<()> {
-        for (kind, value) in [(secrets::PRIVATE_KEY, text), (secrets::KEY_PASSPHRASE, passphrase)] {
+        for (kind, value) in [
+            (secrets::PRIVATE_KEY, text),
+            (secrets::KEY_PASSPHRASE, passphrase),
+        ] {
             self.secrets.set(id, kind, value).map_err(|e| {
                 error!(err = %e, "保存私钥失败");
                 error::SECRET_STORE_FAILED.cause(e)
@@ -247,7 +254,10 @@ pub(crate) mod tests {
         let k = import(&svc, "", &text, "pw").unwrap();
         assert_eq!(k.name, "me@pc", "没填名称时用注释");
         assert!(k.encrypted);
-        assert_eq!(svc.material(&k.id).unwrap(), (format!("{}\n", text.trim()), "pw".into()));
+        assert_eq!(
+            svc.material(&k.id).unwrap(),
+            (format!("{}\n", text.trim()), "pw".into())
+        );
         let raw = std::fs::read_to_string(dir.join("keys.json")).unwrap();
         assert!(!raw.contains("PRIVATE KEY"), "keys.json 里没有私钥");
 
@@ -271,8 +281,14 @@ pub(crate) mod tests {
         );
         svc.remove(&k.id).unwrap();
         assert_eq!(svc.get(&k.id).unwrap_err().code, error::KEY_NOT_FOUND.0);
-        assert_eq!(svc.material(&k.id).unwrap_err().code, error::KEY_NOT_FOUND.0);
-        assert!(!svc.secrets.has(&k.id, secrets::PRIVATE_KEY), "删除密钥时删除私钥");
+        assert_eq!(
+            svc.material(&k.id).unwrap_err().code,
+            error::KEY_NOT_FOUND.0
+        );
+        assert!(
+            !svc.secrets.has(&k.id, secrets::PRIVATE_KEY),
+            "删除密钥时删除私钥"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

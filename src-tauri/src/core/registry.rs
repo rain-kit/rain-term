@@ -88,13 +88,19 @@ impl ImageName {
 }
 
 fn is_hub_alias(host: &str) -> bool {
-    matches!(host, "docker.io" | "index.docker.io" | "registry-1.docker.io")
+    matches!(
+        host,
+        "docker.io" | "index.docker.io" | "registry-1.docker.io"
+    )
 }
 
 /// 访问仓库用的登录凭据。
 #[derive(Clone, PartialEq, Eq)]
 pub enum Credential {
-    Basic { user: String, pass: String },
+    Basic {
+        user: String,
+        pass: String,
+    },
     /// OAuth2 的 refresh token，即 config.json 里的 identitytoken。
     Identity(String),
     /// 直接发给仓库的 Bearer token，即 config.json 里的 registrytoken。
@@ -155,7 +161,10 @@ pub fn logged_in(config: &str) -> Vec<String> {
         .flatten()
         .filter(|(_, e)| store || entry_credential(e).is_some())
         .map(|(k, _)| k);
-    let helpers = v["credHelpers"].as_object().into_iter().flat_map(|m| m.keys());
+    let helpers = v["credHelpers"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys());
     let mut out: Vec<String> = auths
         .chain(helpers)
         .map(|k| host_of(k))
@@ -174,7 +183,11 @@ fn host_of(key: &str) -> String {
         .or_else(|| k.strip_prefix("http://"))
         .unwrap_or(k);
     let k = k.split('/').next().unwrap_or_default().to_ascii_lowercase();
-    if is_hub_alias(&k) { DOCKER_HUB.to_string() } else { k }
+    if is_hub_alias(&k) {
+        DOCKER_HUB.to_string()
+    } else {
+        k
+    }
 }
 
 /// 凭据助手的名字会拼进命令 docker-credential-<helper>，只允许这些字符。
@@ -182,7 +195,8 @@ pub fn valid_helper(h: &str) -> bool {
     !h.is_empty()
         && h.len() <= 64
         && !h.starts_with(['-', '.'])
-        && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 /// 向凭据助手查询时用的地址，和 docker login 保存时一致。
@@ -270,7 +284,11 @@ impl DaemonRegistry {
         let strings = |key: &str| -> Vec<String> {
             v[key]
                 .as_array()
-                .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         let insecure_cidrs = strings("InsecureRegistryCIDRs")
@@ -386,7 +404,8 @@ fn auth_params(s: &str) -> Vec<(String, String)> {
     let mut chars = s.chars().peekable();
     loop {
         while chars.next_if(|c| c.is_whitespace() || *c == ',').is_some() {}
-        let key: String = std::iter::from_fn(|| chars.next_if(|c| *c != '=' && *c != ',')).collect();
+        let key: String =
+            std::iter::from_fn(|| chars.next_if(|c| *c != '=' && *c != ',')).collect();
         if key.trim().is_empty() {
             break;
         }
@@ -492,7 +511,10 @@ pub async fn list_tags(q: &Query<'_>) -> Result<Vec<String>, FetchError> {
 
 /// 版本号现在指向的清单摘要（sha256:...），和 docker pull 后 RepoDigests 里记下的一致：多架构镜像是清单列表的摘要。
 pub async fn manifest_digest(q: &Query<'_>, tag: &str) -> Result<String, FetchError> {
-    with_fallback(q, |base, cred| fetch_digest(q.http, base, q.path, tag, cred)).await
+    with_fallback(q, |base, cred| {
+        fetch_digest(q.http, base, q.path, tag, cred)
+    })
+    .await
 }
 
 /// 先访问仓库；不安全仓库的 https 连不上时改用 http；仍然连不上时依次匿名访问镜像加速地址。
@@ -597,7 +619,8 @@ impl<'a> Session<'a> {
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_challenge)
                         .ok_or_else(|| self.rejected())?;
-                    self.auth = Some(authorize(self.http, self.base, self.path, &ch, self.cred).await?);
+                    self.auth =
+                        Some(authorize(self.http, self.base, self.path, &ch, self.cred).await?);
                 }
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(self.rejected()),
                 StatusCode::NOT_FOUND => return Err(FetchError::NotFound),
@@ -669,13 +692,21 @@ async fn fetch_digest(
 }
 
 fn content_digest(h: &HeaderMap) -> Option<String> {
-    let d = h.get(DIGEST_HEADER)?.to_str().ok()?.trim().to_ascii_lowercase();
+    let d = h
+        .get(DIGEST_HEADER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
     let hex = d.strip_prefix("sha256:")?;
     (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(d)
 }
 
 fn sha256_digest(data: &[u8]) -> String {
-    let hex: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     format!("sha256:{hex}")
 }
 
@@ -804,16 +835,33 @@ mod tests {
         let t = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
         assert_eq!(p("redis"), t("redis", "docker.io", "library/redis"));
         assert_eq!(p("redis:7.4"), t("redis", "docker.io", "library/redis"));
-        assert_eq!(p("bitnami/redis"), t("bitnami/redis", "docker.io", "bitnami/redis"));
-        assert_eq!(p("docker.io/redis"), t("docker.io/redis", "docker.io", "library/redis"));
+        assert_eq!(
+            p("bitnami/redis"),
+            t("bitnami/redis", "docker.io", "bitnami/redis")
+        );
+        assert_eq!(
+            p("docker.io/redis"),
+            t("docker.io/redis", "docker.io", "library/redis")
+        );
         assert_eq!(
             p("index.docker.io/library/redis"),
-            t("index.docker.io/library/redis", "docker.io", "library/redis")
+            t(
+                "index.docker.io/library/redis",
+                "docker.io",
+                "library/redis"
+            )
         );
-        assert_eq!(p("ghcr.io/owner/app"), t("ghcr.io/owner/app", "ghcr.io", "owner/app"));
+        assert_eq!(
+            p("ghcr.io/owner/app"),
+            t("ghcr.io/owner/app", "ghcr.io", "owner/app")
+        );
         assert_eq!(
             p("harbor.local:5000/team/app:v2"),
-            t("harbor.local:5000/team/app", "harbor.local:5000", "team/app")
+            t(
+                "harbor.local:5000/team/app",
+                "harbor.local:5000",
+                "team/app"
+            )
         );
         assert_eq!(p("localhost/app"), t("localhost/app", "localhost", "app"));
         assert!(ImageName::parse("redis@sha256:0123456789abcdef0123456789abcdef").is_none());
@@ -821,11 +869,19 @@ mod tests {
         assert!(ImageName::parse("").is_none());
 
         assert_eq!(
-            ImageName::parse("redis").unwrap().endpoint().unwrap().as_str(),
+            ImageName::parse("redis")
+                .unwrap()
+                .endpoint()
+                .unwrap()
+                .as_str(),
             "https://registry-1.docker.io/"
         );
         assert_eq!(
-            ImageName::parse("harbor.local:5000/a").unwrap().endpoint().unwrap().as_str(),
+            ImageName::parse("harbor.local:5000/a")
+                .unwrap()
+                .endpoint()
+                .unwrap()
+                .as_str(),
             "https://harbor.local:5000/"
         );
     }
@@ -851,12 +907,22 @@ mod tests {
         let find = |r: &str| find_credential(&config, r);
         assert_eq!(find("docker.io").stored, Some(basic("hub", "pw")));
         assert_eq!(find("harbor.local:5000").stored, Some(basic("u", "p")));
-        assert_eq!(find("acr.example.com").stored, Some(Credential::Identity("refresh".into())));
-        assert_eq!(find("tok.example.com").stored, Some(Credential::Token("rt".into())));
+        assert_eq!(
+            find("acr.example.com").stored,
+            Some(Credential::Identity("refresh".into()))
+        );
+        assert_eq!(
+            find("tok.example.com").stored,
+            Some(Credential::Token("rt".into()))
+        );
         assert_eq!(find("empty.example.com"), Lookup::default());
         assert_eq!(find("ghcr.io"), Lookup::default());
         assert_eq!(find("xxx.ecr.aws").helper.as_deref(), Some("ecr-login"));
-        assert_eq!(find("bad.example.com").helper, None, "名字不合法的凭据助手不用");
+        assert_eq!(
+            find("bad.example.com").helper,
+            None,
+            "名字不合法的凭据助手不用"
+        );
 
         let with_store = serde_json::json!({
             "auths": { "ghcr.io": {} },
@@ -864,13 +930,27 @@ mod tests {
             "credHelpers": { "ghcr.io": "gh" }
         })
         .to_string();
-        assert_eq!(find_credential(&with_store, "ghcr.io").helper.as_deref(), Some("gh"), "credHelpers 优先");
-        assert_eq!(find_credential(&with_store, "docker.io").helper.as_deref(), Some("pass"));
+        assert_eq!(
+            find_credential(&with_store, "ghcr.io").helper.as_deref(),
+            Some("gh"),
+            "credHelpers 优先"
+        );
+        assert_eq!(
+            find_credential(&with_store, "docker.io").helper.as_deref(),
+            Some("pass")
+        );
         assert_eq!(find_credential("not json", "docker.io"), Lookup::default());
 
         assert_eq!(
             logged_in(&config),
-            vec!["acr.example.com", "bad.example.com", "docker.io", "harbor.local:5000", "tok.example.com", "xxx.ecr.aws"],
+            vec![
+                "acr.example.com",
+                "bad.example.com",
+                "docker.io",
+                "harbor.local:5000",
+                "tok.example.com",
+                "xxx.ecr.aws"
+            ],
             "没有凭据的空项不算"
         );
         assert_eq!(logged_in(&with_store), vec!["ghcr.io"]);
@@ -892,8 +972,15 @@ mod tests {
             parse_helper_output(r#"{"Username":"<token>","Secret":"refresh"}"#),
             Some(Credential::Identity("refresh".into()))
         );
-        assert_eq!(parse_helper_output("credentials not found in native keychain"), None);
-        assert_eq!(format!("{:?}", basic("me", "secret")), "Basic(me)", "日志里不出现密码");
+        assert_eq!(
+            parse_helper_output("credentials not found in native keychain"),
+            None
+        );
+        assert_eq!(
+            format!("{:?}", basic("me", "secret")),
+            "Basic(me)",
+            "日志里不出现密码"
+        );
     }
 
     #[test]
@@ -921,7 +1008,9 @@ mod tests {
     #[test]
     fn parses_headers() {
         assert_eq!(
-            parse_challenge(r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/redis:pull,push""#),
+            parse_challenge(
+                r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/redis:pull,push""#
+            ),
             Some(Challenge::Bearer {
                 realm: "https://auth.docker.io/token".into(),
                 service: Some("registry.docker.io".into()),
@@ -934,7 +1023,10 @@ mod tests {
                 service: None,
             })
         );
-        assert_eq!(parse_challenge(r#"Basic realm="Registry""#), Some(Challenge::Basic));
+        assert_eq!(
+            parse_challenge(r#"Basic realm="Registry""#),
+            Some(Challenge::Basic)
+        );
         assert_eq!(parse_challenge("Bearer service=x"), None, "没有 realm");
         assert_eq!(parse_challenge("Negotiate"), None);
 
@@ -973,7 +1065,9 @@ mod tests {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
                     let head_end = loop {
-                        let Ok(n) = sock.read(&mut chunk).await else { return };
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
                         if n == 0 {
                             return;
                         }
@@ -988,16 +1082,23 @@ mod tests {
                     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
                     let mut lines = head.lines();
                     let mut first = lines.next().unwrap_or_default().split(' ');
-                    let (method, target) = (first.next().unwrap_or_default(), first.next().unwrap_or_default());
+                    let (method, target) = (
+                        first.next().unwrap_or_default(),
+                        first.next().unwrap_or_default(),
+                    );
                     let header = |name: &str| {
                         head.lines().find_map(|l| {
                             let (k, v) = l.split_once(':')?;
                             k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
                         })
                     };
-                    let len: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let len: usize = header("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
                     while buf.len() < head_end + len {
-                        let Ok(n) = sock.read(&mut chunk).await else { return };
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
                         if n == 0 {
                             break;
                         }
@@ -1060,7 +1161,9 @@ mod tests {
                     };
                 }
                 return match (expect_basic, &r.auth) {
-                    (Some(want), Some(got)) if got == want => (200, vec![], r#"{"token":"t1"}"#.into()),
+                    (Some(want), Some(got)) if got == want => {
+                        (200, vec![], r#"{"token":"t1"}"#.into())
+                    }
                     (Some(_), _) => (401, vec![], String::new()),
                     (None, _) => (200, vec![], r#"{"token":"t1"}"#.into()),
                 };
@@ -1090,9 +1193,17 @@ mod tests {
         let log = log.lock().unwrap();
         let token = log.iter().find(|r| r.target.starts_with("/token")).unwrap();
         assert!(token.target.contains("service=reg"));
-        assert!(token.target.contains("scope=repository%3Alibrary%2Fredis%3Apull"));
+        assert!(
+            token
+                .target
+                .contains("scope=repository%3Alibrary%2Fredis%3Apull")
+        );
         assert_eq!(token.auth, None);
-        assert!(log[0].target.ends_with("/v2/library/redis/tags/list?n=1000"));
+        assert!(
+            log[0]
+                .target
+                .ends_with("/v2/library/redis/tags/list?n=1000")
+        );
     }
 
     #[tokio::test]
@@ -1105,20 +1216,49 @@ mod tests {
             user: "u".into(),
             pass: "p".into(),
         };
-        assert_eq!(list_tags(&query(&http, &endpoint, Some(&good))).await.unwrap().len(), 3);
-        assert!(log.lock().unwrap().iter().any(|r| r.auth.as_deref() == Some(want)));
+        assert_eq!(
+            list_tags(&query(&http, &endpoint, Some(&good)))
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.auth.as_deref() == Some(want))
+        );
 
         let bad = Credential::Basic {
             user: "u".into(),
             pass: "wrong".into(),
         };
-        assert_eq!(list_tags(&query(&http, &endpoint, Some(&bad))).await, Err(FetchError::Denied));
+        assert_eq!(
+            list_tags(&query(&http, &endpoint, Some(&bad))).await,
+            Err(FetchError::Denied)
+        );
 
         let identity = Credential::Identity("refresh".into());
-        assert_eq!(list_tags(&query(&http, &endpoint, Some(&identity))).await.unwrap().len(), 3);
-        let post = log.lock().unwrap().iter().find(|r| r.method == "POST").cloned().unwrap();
+        assert_eq!(
+            list_tags(&query(&http, &endpoint, Some(&identity)))
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        let post = log
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.method == "POST")
+            .cloned()
+            .unwrap();
         assert!(post.body.contains("grant_type=refresh_token"));
-        assert!(post.body.contains("scope=repository%3Alibrary%2Fredis%3Apull"));
+        assert!(
+            post.body
+                .contains("scope=repository%3Alibrary%2Fredis%3Apull")
+        );
     }
 
     #[tokio::test]
@@ -1130,7 +1270,11 @@ mod tests {
             if r.auth.as_deref() == Some("Basic dTpw") {
                 (200, vec![], tags(&["1.0"]))
             } else {
-                (401, vec![("WWW-Authenticate", r#"Basic realm="r""#.into())], String::new())
+                (
+                    401,
+                    vec![("WWW-Authenticate", r#"Basic realm="r""#.into())],
+                    String::new(),
+                )
             }
         }))
         .await;
@@ -1140,8 +1284,16 @@ mod tests {
             user: "u".into(),
             pass: "p".into(),
         };
-        assert_eq!(list_tags(&query(&http, &endpoint, Some(&cred))).await.unwrap(), vec!["1.0"]);
-        assert_eq!(list_tags(&query(&http, &endpoint, None)).await, Err(FetchError::NeedLogin));
+        assert_eq!(
+            list_tags(&query(&http, &endpoint, Some(&cred)))
+                .await
+                .unwrap(),
+            vec!["1.0"]
+        );
+        assert_eq!(
+            list_tags(&query(&http, &endpoint, None)).await,
+            Err(FetchError::NeedLogin)
+        );
         let mut q = query(&http, &endpoint, None);
         q.path = "missing/app";
         assert_eq!(list_tags(&q).await, Err(FetchError::NotFound));
@@ -1149,7 +1301,10 @@ mod tests {
 
     #[tokio::test]
     async fn credentials_not_sent_to_other_plain_realm() {
-        let (auth_port, auth_log) = serve(Arc::new(|_: &Req, _| (200, vec![], r#"{"token":"t1"}"#.into()))).await;
+        let (auth_port, auth_log) = serve(Arc::new(|_: &Req, _| {
+            (200, vec![], r#"{"token":"t1"}"#.into())
+        }))
+        .await;
         let (port, _) = serve(Arc::new(move |r: &Req, _| {
             if r.auth.as_deref() == Some("Bearer t1") {
                 (200, vec![], tags(&["x"]))
@@ -1164,9 +1319,18 @@ mod tests {
             user: "u".into(),
             pass: "p".into(),
         };
-        let got = list_tags(&query(&http, &format!("http://127.0.0.1:{port}/"), Some(&cred))).await;
+        let got = list_tags(&query(
+            &http,
+            &format!("http://127.0.0.1:{port}/"),
+            Some(&cred),
+        ))
+        .await;
         assert_eq!(got.unwrap(), vec!["x"]);
-        assert_eq!(auth_log.lock().unwrap()[0].auth, None, "认证地址是别处的 http，不发送凭据");
+        assert_eq!(
+            auth_log.lock().unwrap()[0].auth,
+            None,
+            "认证地址是别处的 http，不发送凭据"
+        );
     }
 
     #[tokio::test]
@@ -1182,8 +1346,14 @@ mod tests {
                 return (401, vec![("WWW-Authenticate", challenge)], String::new());
             }
             match r.target.as_str() {
-                "/v2/library/redis/manifests/7" => (200, vec![("Docker-Content-Digest", reply.clone())], String::new()),
-                "/v2/library/redis/manifests/plain" if r.method == "HEAD" => (200, vec![], String::new()),
+                "/v2/library/redis/manifests/7" => (
+                    200,
+                    vec![("Docker-Content-Digest", reply.clone())],
+                    String::new(),
+                ),
+                "/v2/library/redis/manifests/plain" if r.method == "HEAD" => {
+                    (200, vec![], String::new())
+                }
                 "/v2/library/redis/manifests/plain" => (200, vec![], "{}".into()),
                 _ => (404, vec![], String::new()),
             }
@@ -1191,14 +1361,26 @@ mod tests {
         .await;
         let http = http();
         let q = query(&http, &format!("http://127.0.0.1:{port}/"), None);
-        assert_eq!(manifest_digest(&q, "7").await.unwrap(), digest.to_ascii_lowercase());
-        assert!(log.lock().unwrap().iter().all(|r| r.method != "GET" || r.target.starts_with("/token")), "有摘要时只用 HEAD");
+        assert_eq!(
+            manifest_digest(&q, "7").await.unwrap(),
+            digest.to_ascii_lowercase()
+        );
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.method != "GET" || r.target.starts_with("/token")),
+            "有摘要时只用 HEAD"
+        );
         assert_eq!(
             manifest_digest(&q, "plain").await.unwrap(),
             "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
             "HEAD 没有摘要时取清单内容自己算"
         );
-        assert_eq!(manifest_digest(&q, "missing").await, Err(FetchError::NotFound));
+        assert_eq!(
+            manifest_digest(&q, "missing").await,
+            Err(FetchError::NotFound)
+        );
     }
 
     #[tokio::test]
@@ -1206,7 +1388,10 @@ mod tests {
         let (port, _) = serve(Arc::new(|_: &Req, _| (200, vec![], tags(&["7"])))).await;
         let http = http();
         let mut q = query(&http, &format!("https://127.0.0.1:{port}/"), None);
-        assert!(matches!(list_tags(&q).await, Err(FetchError::Network(_))), "安全仓库不改用 http");
+        assert!(
+            matches!(list_tags(&q).await, Err(FetchError::Network(_))),
+            "安全仓库不改用 http"
+        );
         q.plain_fallback = true;
         assert_eq!(list_tags(&q).await.unwrap(), vec!["7"]);
 

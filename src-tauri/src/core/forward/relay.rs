@@ -24,7 +24,10 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { buffer: 16 * 1024 * 1024, stall: Duration::from_secs(10) }
+        Limits {
+            buffer: 16 * 1024 * 1024,
+            stall: Duration::from_secs(10),
+        }
     }
 }
 
@@ -46,7 +49,10 @@ pub struct Activity {
 
 impl Activity {
     pub fn new() -> Self {
-        Activity { start: Instant::now(), last_ms: AtomicU64::new(0) }
+        Activity {
+            start: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
     }
 }
 
@@ -58,7 +64,8 @@ impl Default for Activity {
 
 impl Activity {
     pub fn touch(&self) {
-        self.last_ms.store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.last_ms
+            .store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 
     /// 超过 idle 时长没有活动时返回。
@@ -252,7 +259,10 @@ mod tests {
 
     use super::*;
 
-    const LIMITS: Limits = Limits { buffer: 64 * 1024, stall: Duration::from_millis(500) };
+    const LIMITS: Limits = Limits {
+        buffer: 64 * 1024,
+        stall: Duration::from_millis(500),
+    };
 
     fn data(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
@@ -262,7 +272,11 @@ mod tests {
     struct FailAfter(Vec<u8>);
 
     impl AsyncRead for FailAfter {
-        fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
             if self.0.is_empty() {
                 return Poll::Ready(Err(io::Error::other("boom")));
             }
@@ -286,7 +300,11 @@ mod tests {
             let mut got = Vec::new();
             loop {
                 let before = got.len();
-                (&mut dst).take(STEP as u64).read_to_end(&mut got).await.unwrap();
+                (&mut dst)
+                    .take(STEP as u64)
+                    .read_to_end(&mut got)
+                    .await
+                    .unwrap();
                 if got.len() - before < STEP {
                     return got;
                 }
@@ -319,7 +337,9 @@ mod tests {
         });
         let (act, stop) = (Activity::new(), CancellationToken::new());
         let begin = Instant::now();
-        let e = pipe_ahead(&mut r, &mut w, |_| {}, &act, &stop, LIMITS).await.unwrap_err();
+        let e = pipe_ahead(&mut r, &mut w, |_| {}, &act, &stop, LIMITS)
+            .await
+            .unwrap_err();
         assert!(matches!(e, RelayError::Stalled), "{e:?}");
         assert!(begin.elapsed() >= LIMITS.stall);
         drop(r);

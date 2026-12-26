@@ -138,7 +138,11 @@ pub async fn rdp_pick_share_dir(app: AppHandle, default_dir: Option<String>) -> 
 /// 选择要上传的文件夹；取消时返回空字符串。
 #[tauri::command]
 pub async fn rdp_pick_upload_dir(app: AppHandle) -> ApiResult<String> {
-    let title = pick(["选择要上传的文件夹", "選擇要上傳的資料夾", "Choose a folder to upload"]);
+    let title = pick([
+        "选择要上传的文件夹",
+        "選擇要上傳的資料夾",
+        "Choose a folder to upload",
+    ]);
     Ok(pick_folder(&app, title, None).await)
 }
 

@@ -26,7 +26,12 @@ pub(crate) fn load(path: &Path, import_key: &mut ImportKey) -> Option<Vec<Connec
 }
 
 /// 解析一个会话文件：不是 Xshell 会话时返回 None，不是 SSH 会话时返回 Some(None)。
-fn parse(text: &str, name: &str, group: &str, import_key: &mut ImportKey) -> Option<Option<Connection>> {
+fn parse(
+    text: &str,
+    name: &str,
+    group: &str,
+    import_key: &mut ImportKey,
+) -> Option<Option<Connection>> {
     let ini = Ini::parse(text);
     if !ini.has_section("CONNECTION") {
         return None;
@@ -43,7 +48,9 @@ fn parse(text: &str, name: &str, group: &str, import_key: &mut ImportKey) -> Opt
         .collect();
     let mut params = sessions::ssh_params(
         host.to_string(),
-        ini.get("CONNECTION", "Port").parse::<u16>().map_or(0, i32::from),
+        ini.get("CONNECTION", "Port")
+            .parse::<u16>()
+            .map_or(0, i32::from),
         ini.get(AUTH, "UserName").to_string(),
         &keys,
         import_key,
@@ -143,27 +150,50 @@ InitRemoteDirectory=/srv/app
     #[test]
     fn parses_ssh_session() {
         let text = SSH.replace("KEYPATH", "C:\\keys\\id_ed25519");
-        let c = parse(&text, "db", "生产", &mut |p: &str| (p == "C:\\keys\\id_ed25519").then(|| "k1".into()))
-            .unwrap()
-            .unwrap();
-        assert_eq!((c.name.as_str(), c.group.as_str(), c.note.as_str()), ("db", "生产", "主库"));
+        let c = parse(&text, "db", "生产", &mut |p: &str| {
+            (p == "C:\\keys\\id_ed25519").then(|| "k1".into())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (c.name.as_str(), c.group.as_str(), c.note.as_str()),
+            ("db", "生产", "主库")
+        );
         let p = ssh_of(&c);
-        assert_eq!((p.host.as_str(), p.port, p.user.as_str()), ("10.0.0.1", 2222, "deploy"));
+        assert_eq!(
+            (p.host.as_str(), p.port, p.user.as_str()),
+            ("10.0.0.1", 2222, "deploy")
+        );
         assert_eq!((p.auth, p.key_id.as_str()), (AuthType::Key, "k1"));
         assert_eq!(p.init_dir, "/srv/app");
         assert!(p.password.is_empty(), "Xshell 加密的密码不导入");
 
-        let c = parse(&text, "db", "", &mut |_: &str| None).unwrap().unwrap();
-        assert_eq!(ssh_of(&c).auth, AuthType::Password, "私钥导入不了时用密码认证");
+        let c = parse(&text, "db", "", &mut |_: &str| None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ssh_of(&c).auth,
+            AuthType::Password,
+            "私钥导入不了时用密码认证"
+        );
         assert_eq!(ssh_of(&c).user, "deploy");
     }
 
     #[test]
     fn skips_telnet_and_rejects_other_files() {
         let telnet = "[CONNECTION]\nProtocol=TELNET\nHost=10.0.0.2\nPort=23\n";
-        assert!(parse(telnet, "t", "", &mut |_: &str| None).unwrap().is_none());
+        assert!(
+            parse(telnet, "t", "", &mut |_: &str| None)
+                .unwrap()
+                .is_none()
+        );
         assert!(parse("", "x", "", &mut |_: &str| None).is_none());
-        assert!(parse("Host web\n  HostName 1.2.3.4\n", "x", "", &mut |_: &str| None).is_none());
+        assert!(
+            parse("Host web\n  HostName 1.2.3.4\n", "x", "", &mut |_: &str| {
+                None
+            })
+            .is_none()
+        );
     }
 
     #[test]
@@ -172,15 +202,23 @@ InitRemoteDirectory=/srv/app
         write(&dir.join("web.xsh"), &utf16(&SSH.replace("KEYPATH", "")));
         write(
             &dir.join("生产").join("数据库").join("db.xsh"),
-            SSH.replace("10.0.0.1", "10.0.0.3").replace("KEYPATH", "").as_bytes(),
+            SSH.replace("10.0.0.1", "10.0.0.3")
+                .replace("KEYPATH", "")
+                .as_bytes(),
         );
         write(
             &dir.join("old").join("telnet.xsh"),
             b"[CONNECTION]\nProtocol=TELNET\nHost=10.0.0.2\n",
         );
         let conns = load(&dir, &mut |_: &str| None).unwrap();
-        let got: Vec<_> = conns.iter().map(|c| (c.name.as_str(), c.group.as_str(), ssh_of(c).host.as_str())).collect();
-        assert_eq!(got, [("web", "", "10.0.0.1"), ("db", "生产/数据库", "10.0.0.3")]);
+        let got: Vec<_> = conns
+            .iter()
+            .map(|c| (c.name.as_str(), c.group.as_str(), ssh_of(c).host.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [("web", "", "10.0.0.1"), ("db", "生产/数据库", "10.0.0.3")]
+        );
 
         let one = load(&dir.join("web.xsh"), &mut |_: &str| None).unwrap();
         assert_eq!(one.len(), 1, "选中单个文件时只导入这一份");

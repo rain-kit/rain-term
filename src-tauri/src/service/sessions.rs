@@ -29,7 +29,13 @@ pub(super) fn decode(bytes: &[u8]) -> String {
     let utf16 = |be: bool| {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
-            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+            .map(|c| {
+                if be {
+                    u16::from_be_bytes([c[0], c[1]])
+                } else {
+                    u16::from_le_bytes([c[0], c[1]])
+                }
+            })
             .collect();
         String::from_utf16_lossy(&units)
     };
@@ -48,7 +54,11 @@ pub(super) fn decode(bytes: &[u8]) -> String {
 
 /// 目录下（含子目录）扩展名为 ext 的文件，和它所在文件夹相对 root 的路径（多层用 / 连接，作为分组名）。
 /// skip 返回 true 的文件名跳过。按路径排序，导入顺序和文件夹里看到的一致。
-pub(super) fn session_files(root: &Path, ext: &str, skip: impl Fn(&str) -> bool) -> Vec<(PathBuf, String)> {
+pub(super) fn session_files(
+    root: &Path,
+    ext: &str,
+    skip: impl Fn(&str) -> bool,
+) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     walk(root, root, ext, &skip, 0, &mut out);
     out.sort_by_cached_key(|(p, _)| p.to_string_lossy().to_lowercase());
@@ -68,7 +78,9 @@ fn walk(
     }
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
         if kind.is_dir() {
             walk(root, &path, ext, skip, depth + 1, out);
@@ -120,7 +132,10 @@ pub(crate) fn no_local() -> Msg {
 }
 
 pub(crate) fn encrypted() -> Msg {
-    msg!("err.import.encrypted", "文件已加密，请在原软件里取消加密或改回默认主密码后再导入")
+    msg!(
+        "err.import.encrypted",
+        "文件已加密，请在原软件里取消加密或改回默认主密码后再导入"
+    )
 }
 
 /// `user@host` 拆成用户名和主机；没有写用户名时用 user。
@@ -147,7 +162,11 @@ impl Hops {
             return c.id.clone();
         }
         let id = format!("hop-{}", self.0.len());
-        let name = if p.user.is_empty() { p.host.clone() } else { format!("{}@{}", p.user, p.host) };
+        let name = if p.user.is_empty() {
+            p.host.clone()
+        } else {
+            format!("{}@{}", p.user, p.host)
+        };
         self.0.push(Connection {
             id: id.clone(),
             name,
@@ -178,8 +197,16 @@ pub(super) fn ssh_params(
     SshParams {
         host,
         port: if port > 0 { port } else { DEFAULT_SSH_PORT },
-        user: if user.trim().is_empty() { default_user() } else { user },
-        auth: if key_id.is_empty() { AuthType::Password } else { AuthType::Key },
+        user: if user.trim().is_empty() {
+            default_user()
+        } else {
+            user
+        },
+        auth: if key_id.is_empty() {
+            AuthType::Password
+        } else {
+            AuthType::Key
+        },
         key_id,
         ..SshParams::default()
     }
@@ -267,7 +294,10 @@ pub(super) mod tests {
             .collect();
         assert_eq!(
             got,
-            [("a.xsh".into(), String::new()), ("b.XSH".into(), "生产/db".into())]
+            [
+                ("a.xsh".into(), String::new()),
+                ("b.XSH".into(), "生产/db".into())
+            ]
         );
         let _ = fs::remove_dir_all(root);
     }
