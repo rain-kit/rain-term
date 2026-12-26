@@ -13,11 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironrdp_cliprdr::CliprdrClient;
-use ironrdp_connector::credssp::CredsspSequence;
+use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use ironrdp_connector::{
-    BitmapConfig, ClientConnector, ClientConnectorState, Config, ConnectionResult, ConnectorError,
-    ConnectorErrorKind, ConnectorResult, Credentials, DesktopSize, ServerName,
+    AudioPlaybackMode, BitmapConfig, ClientConnector, ClientConnectorState, Config, ConnectionOutcome,
+    ConnectionResult, ConnectorError, ConnectorErrorKind, ConnectorResult, Credentials, DesktopSize,
+    MonotonicInstant, MultitransportResult, Sequence, ServerName, State, Written,
 };
 use ironrdp_core::WriteBuf;
 use ironrdp_displaycontrol::client::DisplayControlClient;
@@ -27,10 +28,11 @@ use ironrdp_egfx::pdu::{
     CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
     CapabilitiesV107Flags, CapabilitySet,
 };
-use ironrdp_pdu::gcc;
+use ironrdp_pdu::{PduHint, gcc};
 use ironrdp_pdu::nego::FailureCode;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::CompressionType;
+use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
 use ironrdp_rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_tokio::{MovableTokioFramed, NetworkClient};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -160,6 +162,7 @@ impl RdpTarget {
                 color_depth: 32,
                 codecs: ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities(&[])
                     .expect("默认编解码器配置有效"),
+                drawing_orders: false,
             }),
             dig_product_id: String::new(),
             client_dir: String::new(),
@@ -170,16 +173,22 @@ impl RdpTarget {
             platform: platform(),
             hardware_id: None,
             request_data: None,
+            // 已由 audio_playback_mode 取代，但结构体里还必须填。
+            #[allow(deprecated)]
             enable_audio_playback: false,
             enable_audio_capture: false,
+            redirect_multiple_audio_devices: false,
+            audio_playback_mode: Some(AudioPlaybackMode::Disabled),
             performance_flags: Default::default(),
             license_cache: None,
             timezone_info: Default::default(),
+            dynamic_time_zone: None,
             compression_type: Some(CompressionType::K64),
             enable_server_pointer: true,
             pointer_software_rendering: false,
             multitransport_flags: None,
             support_dyn_vc_gfx_protocol: true,
+            rdp_version: gcc::RdpVersion::V5_PLUS,
         }
     }
 }
@@ -300,7 +309,6 @@ pub async fn dial_tcp(
 struct Secured {
     framed: Framed,
     connector: ClientConnector,
-    upgraded: ironrdp_tokio::Upgraded,
     server_public_key: Vec<u8>,
     share: Share,
 }
@@ -336,21 +344,11 @@ pub async fn connect(
     let Secured {
         mut framed,
         connector,
-        upgraded,
         server_public_key,
         share,
     } = s;
     let addr = t.addr();
-    let mut network = NoNetwork;
-    let login = boxed(ironrdp_tokio::connect_finalize(
-        upgraded,
-        connector,
-        &mut framed,
-        &mut network,
-        ServerName::new(&t.host),
-        server_public_key,
-        None,
-    ));
+    let login = boxed(finalize(connector, &mut framed, ServerName::new(&t.host), server_public_key));
     let outcome = tokio::select! {
         _ = cancel.cancelled() => return Err(RdpError::Cancelled),
         r = tokio::time::timeout(opts.timeout, login) => match r {
@@ -366,6 +364,78 @@ pub async fn connect(
         share,
         elapsed: begin.elapsed().saturating_sub(waited),
     })
+}
+
+/// 登录并走完连接流程，等同于 `ironrdp_tokio::connect_finalize`。
+/// 那个函数内部用了异步闭包，编译器证明不了它的 future 是 Send，不能放进 spawn 的任务里。
+async fn finalize(
+    mut connector: ClientConnector,
+    framed: &mut Framed,
+    server_name: ServerName,
+    server_public_key: Vec<u8>,
+) -> ConnectorResult<ConnectionOutcome> {
+    let mut buf = WriteBuf::new();
+    if connector.should_perform_credssp() {
+        let (sequence, ts_request) =
+            CredsspSequence::init_for_connector(&connector, server_name, server_public_key, CredsspAuth::Ntlm)?;
+        boxed(ironrdp_tokio::perform_credssp(framed, &mut NoNetwork, &mut buf, sequence, ts_request)).await?;
+        connector.mark_credssp_as_done();
+    }
+    loop {
+        // 没有声明支持 UDP 传输，服务器仍然请求时回复失败，继续用 TCP。
+        if connector.should_perform_multitransport() {
+            let refused = MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT);
+            boxed(ironrdp_tokio::complete_multitransport(&mut connector, framed, refused)).await?;
+            continue;
+        }
+        let mut step = Lenient(&mut connector);
+        boxed(ironrdp_tokio::single_sequence_step(framed, &mut step, &mut buf)).await?;
+        if let Some(outcome) = connector.state.take_outcome() {
+            return Ok(outcome);
+        }
+    }
+}
+
+/// 原样转给 `ClientConnector`，只在许可证阶段先经过 `accept_short_license_key`。
+struct Lenient<'a>(&'a mut ClientConnector);
+
+impl Sequence for Lenient<'_> {
+    fn next_pdu_hint(&self) -> Option<&dyn PduHint> {
+        self.0.next_pdu_hint()
+    }
+
+    fn state(&self) -> &dyn State {
+        Sequence::state(self.0)
+    }
+
+    fn step(
+        &mut self,
+        input: &[u8],
+        received_at: Option<MonotonicInstant>,
+        output: &mut WriteBuf,
+    ) -> ConnectorResult<Written> {
+        if !matches!(self.0.state, ClientConnectorState::LicensingExchange { .. }) {
+            return self.0.step(input, received_at, output);
+        }
+        let mut input = input.to_vec();
+        accept_short_license_key(&mut input);
+        self.0.step(&input, received_at, output)
+    }
+}
+
+/// xrdp 的许可证请求是写死的，里面 512 位 RSA 公钥的最高位是 0，IronRDP 会当成不足 512 位而拒绝连接。
+/// xrdp 不解密客户端的回复，把最高位补成 1 就能继续；位数足够的公钥不改。
+fn accept_short_license_key(pdu: &mut [u8]) {
+    const MODULUS: usize = 64;
+    // RSA_PUBLIC_KEY：magic、keylen、bitlen、datalen、pubExp 各 4 字节，后面是小端序的模数和 8 字节填充。
+    let mut head = *b"RSA1\0\0\0\0\0\0\0\0";
+    head[4..8].copy_from_slice(&(MODULUS as u32 + 8).to_le_bytes());
+    head[8..12].copy_from_slice(&(MODULUS as u32 * 8).to_le_bytes());
+    if let Some(at) = pdu.windows(head.len()).position(|w| w == head)
+        && let Some(top) = pdu.get_mut(at + 20 + MODULUS - 1)
+    {
+        *top |= 0x80;
+    }
 }
 
 /// 测试连接：只验证网络、证书和用户名密码，不登录桌面，避免挤掉这个用户正在使用的会话。
@@ -395,7 +465,7 @@ pub async fn probe(
             selected_protocol,
             ServerName::new(&t.host),
             server_public_key,
-            None,
+            CredsspAuth::Ntlm,
         )
         .map_err(|e| connector_error(&e))?;
         drop(connector);
@@ -474,13 +544,12 @@ async fn secure(
     let server_public_key = ironrdp_tls::extract_tls_server_public_key(&cert)
         .ok_or_else(|| RdpError::Other(msg!("err.rdp.certInvalid", "服务器证书无效")))?
         .to_owned();
-    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    let _ = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let framed = Framed::new_with_leftover(Box::new(tls) as BoxStream, leftover);
     Ok((
         Secured {
             framed,
             connector,
-            upgraded,
             server_public_key,
             share,
         },
@@ -572,6 +641,32 @@ fn connector_error(e: &ConnectorError) -> RdpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_license_key_accepted() {
+        let pdu = |bits: u32, top: u8| {
+            let len = bits as usize / 8;
+            let mut v = b"headRSA1".to_vec();
+            v.extend((len as u32 + 8).to_le_bytes());
+            v.extend(bits.to_le_bytes());
+            v.extend((len as u32 - 1).to_le_bytes());
+            v.extend(65537u32.to_le_bytes());
+            v.extend(vec![0x11; len - 1]);
+            v.push(top);
+            v.extend([0; 8]);
+            v
+        };
+        let patched = |mut v: Vec<u8>| {
+            accept_short_license_key(&mut v);
+            v
+        };
+        assert_eq!(patched(pdu(512, 0x2c)), pdu(512, 0xac));
+        assert_eq!(patched(pdu(512, 0xac)), pdu(512, 0xac));
+        assert_eq!(patched(pdu(2048, 0x2c)), pdu(2048, 0x2c));
+        // 数据不完整时不能越界。
+        let cut = pdu(512, 0x2c)[..40].to_vec();
+        assert_eq!(patched(cut.clone()), cut);
+    }
 
     #[test]
     fn target_from_params() {

@@ -33,8 +33,7 @@ fn icon() -> Image<'static> {
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let (menu, tooltip) = build_menu(app)?;
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon())
-        .icon_as_template(cfg!(target_os = "macos"))
+        .icon_templated(icon())
         .tooltip(tooltip)
         .menu(&menu)
         .show_menu_on_left_click(false)

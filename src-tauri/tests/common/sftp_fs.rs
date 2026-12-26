@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
 };
 
 pub const HOME: &str = "/home/tester";
@@ -56,7 +56,7 @@ pub struct FakeFs {
     /// 每个读写和读目录请求额外等待的毫秒数，用来把传输和遍历拖慢到能中途取消。
     pub delay_ms: Arc<AtomicU64>,
     faults: Arc<Faults>,
-    handles: HashMap<String, Opened>,
+    handles: HashMap<Vec<u8>, Opened>,
     next: u64,
 }
 
@@ -95,11 +95,11 @@ impl FakeFs {
         p
     }
 
-    fn add(&mut self, h: Opened) -> String {
+    fn add(&mut self, h: Opened) -> SftpHandle {
         self.next += 1;
-        let id = self.next.to_string();
+        let id = self.next.to_string().into_bytes();
         self.handles.insert(id.clone(), h);
-        id
+        id.into()
     }
 
     async fn slow(&self) {
@@ -164,8 +164,8 @@ impl russh_sftp::server::Handler for FakeFs {
         })
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
-        if let Opened::File(_) = self.handles.remove(&handle).ok_or(StatusCode::Failure)? {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, StatusCode> {
+        if let Opened::File(_) = self.handles.remove(handle.as_bytes()).ok_or(StatusCode::Failure)? {
             self.faults.open_files.fetch_sub(1, Ordering::SeqCst);
         }
         Ok(ok(id))
@@ -174,12 +174,12 @@ impl russh_sftp::server::Handler for FakeFs {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, StatusCode> {
         self.slow().await;
-        let Some(Opened::File(f)) = self.handles.get_mut(&handle) else {
+        let Some(Opened::File(f)) = self.handles.get_mut(handle.as_bytes()) else {
             return Err(StatusCode::Failure);
         };
         f.seek(SeekFrom::Start(offset)).map_err(code)?;
@@ -194,7 +194,7 @@ impl russh_sftp::server::Handler for FakeFs {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, StatusCode> {
@@ -206,7 +206,7 @@ impl russh_sftp::server::Handler for FakeFs {
         if fail {
             return Err(StatusCode::Failure);
         }
-        let Some(Opened::File(f)) = self.handles.get_mut(&handle) else {
+        let Some(Opened::File(f)) = self.handles.get_mut(handle.as_bytes()) else {
             return Err(StatusCode::Failure);
         };
         f.seek(SeekFrom::Start(offset)).map_err(code)?;
@@ -230,8 +230,8 @@ impl russh_sftp::server::Handler for FakeFs {
         })
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
-        let Some(Opened::File(f)) = self.handles.get(&handle) else {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, StatusCode> {
+        let Some(Opened::File(f)) = self.handles.get(handle.as_bytes()) else {
             return Err(StatusCode::Failure);
         };
         Ok(Attrs {
@@ -252,10 +252,10 @@ impl russh_sftp::server::Handler for FakeFs {
     async fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
-        let Some(Opened::File(f)) = self.handles.get(&handle) else {
+        let Some(Opened::File(f)) = self.handles.get(handle.as_bytes()) else {
             return Err(StatusCode::Failure);
         };
         if let Some(size) = attrs.size {
@@ -289,9 +289,9 @@ impl russh_sftp::server::Handler for FakeFs {
     }
 
     /// 和 OpenSSH 一样每次最多返回 100 项，大目录要读多次。
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, StatusCode> {
         self.slow().await;
-        let Some(Opened::Dir(files)) = self.handles.get_mut(&handle) else {
+        let Some(Opened::Dir(files)) = self.handles.get_mut(handle.as_bytes()) else {
             return Err(StatusCode::Failure);
         };
         if files.is_empty() {

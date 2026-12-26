@@ -17,40 +17,54 @@ path = "src/main.rs"
 [dependencies]
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
 base64 = "0.23.1"
-chrono = { version = "0.4.45", features = ["serde"] }
-des = "0.8.1"
-ecb = "0.1.2"
-encoding_rs = "0.8.35"
+chrono = { version = "0.4.46", features = ["serde"] }
+des = "0.9.0"
+ecb = "0.2.1"
+encoding_rs = "0.8.44"
 dirs = "7.0.0"
 fontdb = "0.24.0"
 hmac = "0.13.0"
-ironrdp-cliprdr = "0.9.0"
-ironrdp-connector = "0.12.0"
+ironrdp-cliprdr = "0.10.0"
+ironrdp-connector = "0.14.0"
 ironrdp-core = "0.3.1"
-ironrdp-displaycontrol = "0.10.0"
-ironrdp-dvc = "0.10.0"
-ironrdp-egfx = "0.5.0"
-ironrdp-graphics = "0.11.0"
-ironrdp-input = "0.9.0"
-ironrdp-pdu = "0.11.0"
-ironrdp-rdpdr = "0.9.0"
-ironrdp-rdpdr-native = "0.9.0"
-ironrdp-rdpsnd = "0.11.0"
-ironrdp-session = "0.13.0"
-ironrdp-svc = "0.10.0"
-ironrdp-tls = { version = "0.3.0", features = ["native-tls"] }
-ironrdp-tokio = "0.12.0"
-md-5 = "0.10.6"
+ironrdp-displaycontrol = "0.12.0"
+ironrdp-dvc = "0.11.0"
+ironrdp-egfx = "0.6.0"
+ironrdp-graphics = "0.12.0"
+ironrdp-input = "0.10.0"
+ironrdp-pdu = "0.12.0"
+ironrdp-rdpdr = "0.10.0"
+ironrdp-rdpdr-native = "0.10.0"
+ironrdp-rdpsnd = "0.12.0"
+ironrdp-session = "0.15.0"
+ironrdp-svc = "0.11.0"
+ironrdp-tls = { version = "0.3.2", features = ["native-tls"] }
+ironrdp-tokio = "0.14.0"
+md-5 = "0.11.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "native-tls", "system-proxy", "socks"] }
 ring = "0.17.14"
-roxmltree = "0.20.0"
-russh = { version = "0.65.1", default-features = false, features = ["ring", "rsa", "flate2"] }
-russh-sftp = "3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+roxmltree = "0.21.3"
+# 加密算法都是可选功能，少开一项不影响编译，但会连不上只支持它的服务器或读不了对应的私钥。
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "hash-sha1",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-encryption",
+    "key-rsa",
+] }
+russh-sftp = "4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 serde_yaml = "0.9.34"
 sha1 = "0.11.0"
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 subtle = "2.6.1"
 sys-locale = "0.3.2"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
@@ -60,13 +74,13 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy"] }
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full"] }
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["json", "registry", "chrono", "fmt"] }
-uuid = { version = "1.29.2", features = ["v4"] }
-x509-cert = "0.3.1"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["json", "registry", "chrono", "fmt"] }
+uuid = { version = "1.30.0", features = ["v4"] }
+x509-cert = "0.3.2"
 
 [dev-dependencies]
 futures = "0.3.34"

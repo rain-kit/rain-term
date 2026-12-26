@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use russh::client::{self, DisconnectReason, Handle, Session};
 use russh::keys::{PublicKey, PublicKeyOrCertificate};
-use russh::{Channel, ChannelOpenFailure};
+use russh::{Channel, ChannelOpenFailure, kex};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -726,12 +726,17 @@ where
         forwarded_tx,
     };
 
-    let mut config = client::Config {
-        keepalive_interval: opts.keepalive,
-        keepalive_max: KEEPALIVE_MAX,
-        nodelay: true,
-        ..Default::default()
-    };
+    let mut config = client::Config::default();
+    config.keepalive_interval = opts.keepalive;
+    config.keepalive_max = KEEPALIVE_MAX;
+    config.nodelay = true;
+    // russh 默认不再提供这些较慢的固定 DH 组；放在最后，只有服务器不支持别的算法时才会用到。
+    config.preferred.kex.to_mut().extend([
+        kex::DH_G16_SHA512,
+        kex::DH_G18_SHA512,
+        kex::DH_G15_SHA512,
+        kex::DH_G17_SHA512,
+    ]);
     let algos = opts.host_keys.known_algorithms(&t.host, t.port);
     if !algos.is_empty() {
         config.preferred.key = Cow::Owned(algos);

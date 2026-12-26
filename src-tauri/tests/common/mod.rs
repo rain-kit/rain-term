@@ -53,12 +53,11 @@ impl TestServer {
     }
 
     pub async fn start_on(bind: &str, key: PrivateKey) -> TestServer {
-        let cfg = Arc::new(server::Config {
-            keys: vec![key.clone()],
-            auth_rejection_time: Duration::from_millis(10),
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
+        let mut cfg = server::Config::default();
+        cfg.keys = vec![key.clone()];
+        cfg.auth_rejection_time = Duration::from_millis(10);
+        cfg.auth_rejection_time_initial = Some(Duration::ZERO);
+        let cfg = Arc::new(cfg);
         let ln = TcpListener::bind(bind).await.unwrap();
         let addr = ln.local_addr().unwrap();
         let authorized = Arc::new(Mutex::new(Vec::new()));

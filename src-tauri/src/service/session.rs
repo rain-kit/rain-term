@@ -421,6 +421,10 @@ fn read_all(mut reader: ShellReader, inbox: Arc<Inbox>, cancel: CancellationToke
                 ev = reader.next() => ev,
             };
             match ev {
+                // russh 会把排队的数据合成一条，最大到整个接收窗口；切开后再放进积压，免得一次推给前端太多。
+                Some(ShellEvent::Output(d)) if d.len() > FLUSH_BYTES => {
+                    d.chunks(FLUSH_BYTES).for_each(|c| inbox.push(c.to_vec()));
+                }
                 Some(ShellEvent::Output(d)) => inbox.push(d),
                 Some(ShellEvent::Exit(s)) => inbox.set_exit(s),
                 None => {

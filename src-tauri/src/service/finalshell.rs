@@ -660,11 +660,11 @@ fn signed_byte(b: u8) -> i64 {
 fn des_decrypt(key: &[u8; 8], data: &[u8]) -> Option<Vec<u8>> {
     use des::Des;
     use ecb::Decryptor;
-    use ecb::cipher::{BlockDecryptMut, KeyInit, block_padding::Pkcs7};
+    use ecb::cipher::{BlockModeDecrypt, KeyInit, block_padding::Pkcs7};
 
     let mut buf = data.to_vec();
     let cipher = Decryptor::<Des>::new_from_slice(key).ok()?;
-    let plain = cipher.decrypt_padded_mut::<Pkcs7>(&mut buf).ok()?;
+    let plain = cipher.decrypt_padded::<Pkcs7>(&mut buf).ok()?;
     Some(plain.to_vec())
 }
 
