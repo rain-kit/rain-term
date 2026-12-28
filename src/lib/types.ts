@@ -357,7 +357,7 @@ export interface FileSaved {
   mtime?: number;
 }
 
-/** 上次保存中断后再次保存时带上，后端据此认出自己写了一半的内容，不当成别人的修改。 */
+/** 每次保存都带原文；后端据此核对版本并识别上次保存中断留下的内容。 */
 export interface SaveRetry {
   /** 打开时或上次保存成功时的内容。 */
   base: string;
@@ -385,6 +385,8 @@ export type AutoSizeEnd = "done" | "timedOut" | "cancelled" | "unsupported";
 
 export interface SftpOpened {
   id: string;
+  /** 用于编辑器重连时核对目标及登录身份。 */
+  target: string;
   /** 初始目录。 */
   path: string;
   /** 是否用 sudo 以 root 身份打开。 */
@@ -392,6 +394,7 @@ export interface SftpOpened {
 }
 
 export interface SftpOpenOptions {
+  expectedTarget?: string;
   /** 是否用 sudo 以 root 身份打开；不传时按连接和设置里的 SFTP 设置。 */
   sudo?: boolean;
   /** 用户输入的 sudo 密码，只用于这一次打开。 */
@@ -426,6 +429,7 @@ export interface Transfer {
 
 /** 传输进度和面板断开通知；closed 一定是最后一条，用户主动关闭面板时不推送。 */
 export type SftpEvent =
+  | { type: "destination"; id: string; dst: string }
   | { type: "started"; id: string; total: number }
   | { type: "progress"; id: string; done: number; total: number }
   | { type: "done"; id: string }
@@ -549,7 +553,7 @@ export type TransferEvent =
   | { type: "cancelRefused"; hint: I18nMsg }
   | { type: "done" }
   /** reason 是 docker 报错的最后几行。 */
-  | { type: "failed"; reason: string[] }
+  | { type: "failed"; reason: string[]; error?: I18nMsg }
   | { type: "cancelled" }
   | { type: "disconnected"; error: I18nMsg };
 
@@ -566,6 +570,7 @@ export interface RecreateNetwork {
 /** 从原容器还原出的创建参数，见 src-tauri/src/core/docker_run.rs。 */
 export interface RecreatePlan {
   id: string;
+  revision: string;
   name: string;
   image: string;
   imageId: string;
@@ -593,6 +598,7 @@ export interface ImageTags {
 /** 交给后端的参数：结构化的数据，不是命令文本。id、imageId、state 是打开弹窗时读到的，后端用来确认期间没被改过。 */
 export interface RecreateInput {
   container: string;
+  revision: string;
   id: string;
   imageId: string;
   state: RecreateState;
@@ -629,6 +635,7 @@ export interface ComposeService {
 /** 更换 compose 项目里服务镜像的确认信息。 */
 export interface ComposePlan {
   project: string;
+  revision: string;
   dir: string;
   files: string[];
   /** compose 命令的开头，不含 sudo 和 up 的参数。 */
@@ -651,6 +658,7 @@ export interface ComposeChange {
 export interface ComposeInput {
   /** 项目的任意一个容器。 */
   container: string;
+  revision: string;
   changes: ComposeChange[];
 }
 
@@ -663,7 +671,7 @@ export interface RecreateCheckState {
 }
 
 /** none：失败在停止旧容器之前，原来的容器没有变化；unknown：脚本中途结束，不知道现在的状态。 */
-export type RecreateRollback = "none" | "restored" | "unrestored" | "unknown";
+export type RecreateRollback = "none" | "restored" | "filesRestored" | "unrestored" | "unknown";
 
 /** done、failed、cancelled、disconnected 一定是最后一条。 */
 export type RecreateEvent =
@@ -677,6 +685,7 @@ export type RecreateEvent =
       type: "failed";
       step: RecreateStep;
       reason: string[];
+      issues?: I18nMsg[];
       state?: RecreateCheckState;
       logs?: string[];
       rollback: RecreateRollback;

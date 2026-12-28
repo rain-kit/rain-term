@@ -1,7 +1,7 @@
 //! SFTP 文件管理：每个面板在连接池的 SSH 连接上开一个 sftp channel；传输任务按面板排队，一次执行一个。
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -128,7 +128,7 @@ pub struct Saved {
     pub mtime: Option<u32>,
 }
 
-/// 上次保存中断后再次保存时带上，用来认出远程文件里我们自己写了一半的内容。
+/// 每次保存都核对完整原文；只有保存中断后才允许识别自己写了一半的内容。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveRetry {
@@ -175,6 +175,8 @@ pub enum AutoSizeEnd {
 #[serde(rename_all = "camelCase")]
 pub struct Opened {
     pub id: String,
+    /// 编辑器断线重连时核对目标，防止同一连接的地址或登录身份已经改变。
+    pub target: String,
     /// 初始目录：连接设置了登录后初始目录时用它，否则是用户主目录。
     pub path: String,
     /// 是否用 sudo 以 root 身份打开。
@@ -185,6 +187,7 @@ pub struct Opened {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OpenOptions {
+    pub expected_target: Option<String>,
     /// 是否用 sudo 以 root 身份打开；为 None 时按设置。
     pub sudo: Option<bool>,
     /// 用户输入的 sudo 密码，只用于这一次打开。
@@ -215,6 +218,11 @@ pub struct Transfer {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum SftpEvent {
+    /// 下载时实际使用的防重名路径。
+    Destination {
+        id: String,
+        dst: String,
+    },
     /// 任务开始执行，total 为总字节数（目录为其中全部文件之和）。
     Started {
         id: String,
@@ -271,11 +279,54 @@ struct Job {
     direction: Direction,
     src: String,
     dst: String,
+    replace: Replace,
     cancel: CancellationToken,
 }
 
+enum Replace {
+    Never,
+    Upload,
+    Download(LocalVersion),
+}
+
+/// 确认覆盖只对这次选中的普通文件有效。入队后本地文件发生变化时改为保留两份。
+pub struct DownloadConflict {
+    panel: String,
+    src: String,
+    dst: PathBuf,
+    version: LocalVersion,
+}
+
+impl DownloadConflict {
+    pub fn path(&self) -> &Path {
+        &self.dst
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct LocalVersion {
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+async fn local_version(path: &Path) -> Option<LocalVersion> {
+    let m = tokio::fs::symlink_metadata(path).await.ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    Some(LocalVersion {
+        size: m.len(),
+        modified: m.modified().ok()?,
+    })
+}
+
+/// 断线时不能立即删除的临时文件，下次用同一身份连接同一目标时再清理。
+type PendingCleanup = Arc<Mutex<HashMap<String, Vec<String>>>>;
+
 struct Panel {
     conn_name: String,
+    target: String,
+    cleanup: PendingCleanup,
     client: Arc<Client>,
     sftp: Arc<SftpSession>,
     /// 是否用 sudo 以 root 身份打开；用 du 统计、压缩和解压时也要用 sudo。
@@ -299,6 +350,7 @@ pub struct SftpService {
     conns: Arc<ConnService>,
     pool: Arc<ClientPool>,
     panels: Mutex<HashMap<String, Arc<Panel>>>,
+    cleanup: PendingCleanup,
     /// 正在跟随的文件日志。
     logs: Mutex<HashMap<String, CancellationToken>>,
 }
@@ -309,6 +361,7 @@ impl SftpService {
             conns,
             pool,
             panels: Mutex::default(),
+            cleanup: Default::default(),
             logs: Mutex::default(),
         })
     }
@@ -327,6 +380,18 @@ impl SftpService {
         let sudo = opts
             .sudo
             .unwrap_or_else(|| p.sftp_sudo.enabled(global_sudo));
+        let target =
+            serde_json::to_string(&(conn_id, &p.host, p.port, &p.user, &p.jump_id, p.proxy, sudo))
+                .expect("连接目标只包含字符串和数字、布尔值");
+        if opts
+            .expected_target
+            .is_some_and(|expected| expected != target)
+        {
+            return Err(error::SFTP_OPEN_FAILED.msg(msg!(
+                "err.sftp.targetChanged",
+                "连接目标或登录身份已变更，无法重新连接原文件"
+            )));
+        }
 
         // 复用的连接可能刚断开、还没被发现，这时重新连接再试一次。
         let mut retry = true;
@@ -358,12 +423,23 @@ impl SftpService {
             }
         };
         let sftp = Arc::new(sftp);
+        let pending = self
+            .cleanup
+            .lock()
+            .unwrap()
+            .remove(&target)
+            .unwrap_or_default();
+        for path in pending {
+            remove_temp(&sftp, &self.cleanup, &target, path).await;
+        }
         let path = start_dir(&sftp, &p.init_dir).await;
 
         let id = new_id();
         let (jobs, rx) = mpsc::unbounded_channel();
         let panel = Arc::new(Panel {
             conn_name: conn.name.clone(),
+            target: target.clone(),
+            cleanup: self.cleanup.clone(),
             client,
             sftp,
             sudo,
@@ -399,7 +475,12 @@ impl SftpService {
                 }
             }
         });
-        Ok(Opened { id, path, sudo })
+        Ok(Opened {
+            id,
+            path,
+            sudo,
+            target,
+        })
     }
 
     fn panel(&self, id: &str) -> ApiResult<Arc<Panel>> {
@@ -524,7 +605,7 @@ impl SftpService {
         })
     }
 
-    /// 用 text 覆盖远程文件，权限和属主不变。size、mtime 是打开时预览给出的值，文件在这之后被改过、
+    /// 用 text 覆盖远程文件，权限和属主不变。核对原文、大小和修改时间，文件在打开之后被改过、
     /// 超过 PREVIEW_LIMIT 或不是 UTF-8 文本时拒绝，远程内容不变。
     /// 写到一半失败时返回 SFTP_SAVE_INTERRUPTED，再次保存时带上 retry，不会把自己写了一半的内容当成别人的修改。
     pub async fn save(
@@ -534,7 +615,7 @@ impl SftpService {
         text: &str,
         size: u64,
         mtime: Option<u32>,
-        retry: Option<&SaveRetry>,
+        retry: &SaveRetry,
     ) -> ApiResult<Saved> {
         let p = self.panel(id)?;
         let head = read_head(&p.sftp, path).await?;
@@ -544,21 +625,20 @@ impl SftpService {
                 msg!("err.sftp.tooLargeToEdit", "文件太大，不能在这里修改"),
             )));
         }
-        let retry = retry.filter(|r| own_partial(&head.buf, r));
-        if retry.is_none() {
+        if !own_partial(&head.buf, retry) {
             if head.buf.contains(&0) {
                 return Err(not_text(path));
-            }
-            if head.size != size || head.mtime != mtime {
-                return Err(error::SFTP_FILE_CHANGED.msg(on_path(
-                    path,
-                    msg!("err.sftp.changed", "文件已经变了，请重新打开"),
-                )));
             }
             if !is_utf8(&head.buf, false) {
                 return Err(error::SFTP_FAILED.msg(on_path(
                     path,
                     msg!("err.sftp.notUtf8", "不是 UTF-8 编码的文件，不能在这里修改"),
+                )));
+            }
+            if head.size != size || head.mtime != mtime || head.buf != retry.base.as_bytes() {
+                return Err(error::SFTP_FILE_CHANGED.msg(on_path(
+                    path,
+                    msg!("err.sftp.changed", "文件已经变了，请重新打开"),
                 )));
             }
         }
@@ -568,7 +648,7 @@ impl SftpService {
             .await
             .map_err(|e| failed(path, &e))?;
         if let Err(e) = target.write(&p.sftp, path, text.as_bytes()).await {
-            let old = retry.map_or(head.buf.as_slice(), |r| r.base.as_bytes());
+            let old = retry.base.as_bytes();
             let restored = tokio::time::timeout(RESTORE_TIMEOUT, async {
                 let target = Overwrite::open(&p.sftp, path, true).await?;
                 target.write(&p.sftp, path, old).await
@@ -650,29 +730,90 @@ impl SftpService {
         Ok(())
     }
 
-    /// 把本地文件或目录上传到远程目录 remote_dir，同名文件会被覆盖。
+    /// 未确认覆盖时，即使排队期间才出现的同名文件也不能替换。
     pub fn upload(
         &self,
         id: &str,
         local_paths: &[String],
         remote_dir: &str,
     ) -> ApiResult<Vec<Transfer>> {
+        self.upload_confirmed(id, local_paths, remote_dir, &[])
+    }
+
+    /// 仅授权本批次中用户确认过的来源下标，目录合并时包含其中的同名文件。
+    pub fn upload_confirmed(
+        &self,
+        id: &str,
+        local_paths: &[String],
+        remote_dir: &str,
+        overwrite: &[usize],
+    ) -> ApiResult<Vec<Transfer>> {
         let p = self.panel(id)?;
+        let remote_dir = normalize_remote(remote_dir).ok_or_else(|| error::PARAM_INVALID.err())?;
+        let overwrite: HashSet<_> = overwrite.iter().copied().collect();
         let list = local_paths
             .iter()
-            .map(|src| {
+            .enumerate()
+            .map(|(i, src)| {
                 let name = Path::new(src)
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| src.clone());
-                let dst = join_remote(remote_dir, &name);
-                enqueue(&p, Direction::Upload, name, src.clone(), dst)
+                    .ok_or_else(|| error::PARAM_INVALID.err())?;
+                let dst = join_remote(&remote_dir, &name);
+                Ok((name, src.clone(), dst, overwrite.contains(&i)))
             })
-            .collect();
-        Ok(list)
+            .collect::<ApiResult<Vec<_>>>()?;
+        Ok(list
+            .into_iter()
+            .map(|(name, src, dst, replace)| {
+                let replace = if replace {
+                    Replace::Upload
+                } else {
+                    Replace::Never
+                };
+                enqueue(&p, Direction::Upload, name, src, dst, replace)
+            })
+            .collect())
     }
 
-    /// 把远程文件或目录下载到本地目录 local_dir，同名文件会被覆盖。
+    /// 只允许单文件下载明确覆盖一个本地普通文件。批量、目录和链接冲突始终避让。
+    pub async fn download_conflict(
+        &self,
+        id: &str,
+        src: &str,
+        local_dir: &str,
+    ) -> ApiResult<Option<DownloadConflict>> {
+        let p = self.panel(id)?;
+        let dst = Path::new(local_dir).join(local_name(remote_name(src)));
+        let Some(version) = local_version(&dst).await else {
+            return Ok(None);
+        };
+        let meta = p
+            .sftp
+            .symlink_metadata(src)
+            .await
+            .map_err(|e| failed(src, &e))?;
+        Ok(meta.file_type().is_file().then(|| DownloadConflict {
+            panel: id.to_owned(),
+            src: src.to_owned(),
+            dst,
+            version,
+        }))
+    }
+
+    pub fn download_replacing(&self, conflict: DownloadConflict) -> ApiResult<Transfer> {
+        let p = self.panel(&conflict.panel)?;
+        Ok(enqueue(
+            &p,
+            Direction::Download,
+            local_name(remote_name(&conflict.src)),
+            conflict.src,
+            conflict.dst.display().to_string(),
+            Replace::Download(conflict.version),
+        ))
+    }
+
+    /// 把远程文件或目录下载到本地目录 local_dir，执行时自动避开已有的同名项。
     pub fn download(
         &self,
         id: &str,
@@ -683,12 +824,16 @@ impl SftpService {
         let list = remote_paths
             .iter()
             .map(|src| {
-                let name = remote_name(src).to_string();
-                let dst = Path::new(local_dir)
-                    .join(local_name(&name))
-                    .display()
-                    .to_string();
-                enqueue(&p, Direction::Download, name, src.clone(), dst)
+                let name = local_name(remote_name(src));
+                let dst = Path::new(local_dir).join(&name).display().to_string();
+                enqueue(
+                    &p,
+                    Direction::Download,
+                    name,
+                    src.clone(),
+                    dst,
+                    Replace::Never,
+                )
             })
             .collect();
         Ok(list)
@@ -866,7 +1011,14 @@ impl SftpService {
     }
 }
 
-fn enqueue(p: &Panel, direction: Direction, name: String, src: String, dst: String) -> Transfer {
+fn enqueue(
+    p: &Panel,
+    direction: Direction,
+    name: String,
+    src: String,
+    dst: String,
+    replace: Replace,
+) -> Transfer {
     let id = new_id();
     let cancel = CancellationToken::new();
     p.tasks.lock().unwrap().insert(id.clone(), cancel.clone());
@@ -875,6 +1027,7 @@ fn enqueue(p: &Panel, direction: Direction, name: String, src: String, dst: Stri
         direction,
         src: src.clone(),
         dst: dst.clone(),
+        replace,
         cancel,
     });
     Transfer {
@@ -1217,6 +1370,49 @@ fn local_name(name: &str) -> String {
     }
 }
 
+/// 保留扩展名，避免不同来源转换为同一个本地名字。
+fn numbered(path: &Path, index: usize) -> PathBuf {
+    if index == 0 {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut name = format!("{stem} ({index})");
+    if let Some(ext) = path.extension() {
+        name.push('.');
+        name.push_str(&ext.to_string_lossy());
+    }
+    path.with_file_name(name)
+}
+
+fn reserve_name(names: &mut HashSet<String>, name: &str) -> PathBuf {
+    let clean = local_name(name);
+    for i in 0.. {
+        let candidate = numbered(Path::new(&clean), i);
+        let name = candidate.to_string_lossy();
+        let key = if cfg!(any(windows, target_os = "macos")) {
+            name.to_lowercase()
+        } else {
+            name.into_owned()
+        };
+        if names.insert(key) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+async fn available_path(path: &Path) -> Result<PathBuf, Msg> {
+    for i in 0.. {
+        let candidate = numbered(path, i);
+        match tokio::fs::symlink_metadata(&candidate).await {
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(local_err(&candidate, e)),
+        }
+    }
+    unreachable!()
+}
+
 /// 是不是 UTF-8；truncated 为 true 时末尾被截断的半个字符不算错。
 fn is_utf8(buf: &[u8], truncated: bool) -> bool {
     match std::str::from_utf8(buf) {
@@ -1427,9 +1623,25 @@ enum Partial {
     Remote(String),
 }
 
+async fn remove_temp(sftp: &SftpSession, cleanup: &PendingCleanup, target: &str, path: String) {
+    match tokio::time::timeout(CLEANUP_TIMEOUT, sftp.remove_file(path.as_str())).await {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) if is_not_found(&e) => return,
+        _ => warn!(path, "未能删除上传临时文件，下次连接时重试"),
+    }
+    cleanup
+        .lock()
+        .unwrap()
+        .entry(target.to_string())
+        .or_default()
+        .push(path);
+}
+
 /// 一个传输任务的执行状态，同时传的几个文件共用。
 struct Ctx {
     sftp: Arc<SftpSession>,
+    cleanup: PendingCleanup,
+    target: String,
     sink: Arc<Sink>,
     id: String,
     done: AtomicU64,
@@ -1508,14 +1720,22 @@ impl Ctx {
         let partial = std::mem::take(&mut *self.partial.lock().unwrap());
         let removes = partial.into_iter().map(|p| {
             let sftp = self.sftp.clone();
+            let cleanup = self.cleanup.clone();
+            let target = self.target.clone();
             async move {
                 match p {
-                    Partial::Local(p) => drop(tokio::fs::remove_file(p).await),
-                    Partial::Remote(p) => drop(sftp.remove_file(p).await),
+                    Partial::Local(p) => {
+                        if let Err(e) = tokio::fs::remove_file(&p).await
+                            && e.kind() != io::ErrorKind::NotFound
+                        {
+                            warn!(path = %p.display(), err = %e, "删除下载临时文件失败");
+                        }
+                    }
+                    Partial::Remote(p) => remove_temp(&sftp, &cleanup, &target, p).await,
                 }
             }
         });
-        let _ = tokio::time::timeout(CLEANUP_TIMEOUT, concurrent(removes, META_CONCURRENCY)).await;
+        concurrent(removes, META_CONCURRENCY).await;
     }
 
     /// 传 size 字节的文件前占用在途名额，max 是单个文件最多占用的份数。大文件占满名额，小文件可以几个一起传。
@@ -1563,6 +1783,8 @@ async fn worker(panel: Arc<Panel>, mut rx: mpsc::UnboundedReceiver<Job>, pool: A
         } else {
             let ctx = Arc::new(Ctx {
                 sftp: panel.sftp.clone(),
+                target: panel.target.clone(),
+                cleanup: panel.cleanup.clone(),
                 sink: panel.sink.clone(),
                 id: id.clone(),
                 done: AtomicU64::new(0),
@@ -1620,11 +1842,23 @@ async fn run(ctx: &Arc<Ctx>, job: &Job) -> Result<(), Option<Msg>> {
                 r = plan_upload(Path::new(&job.src), &job.dst) => r?,
             };
             ctx.started(plan.total());
+            let overwrite = matches!(job.replace, Replace::Upload);
+            // 单文件一旦提交替换就等它返回，不能已经覆盖了却报告取消。
+            if plan.dirs.is_empty()
+                && let [file] = plan.files.as_slice()
+            {
+                let (temp, replace) = tokio::select! {
+                    biased;
+                    _ = job.cancel.cancelled() => return Err(None),
+                    r = stage_upload(ctx, file, overwrite) => r?,
+                };
+                return Ok(commit_upload(ctx, &file.dst, temp, replace).await?);
+            }
             // 同一层的目录互不依赖，可以一起建。
             for level in plan.dirs {
                 let mkdirs = level.into_iter().map(|d| {
                     let sftp = ctx.sftp.clone();
-                    async move { ensure_remote_dir(&sftp, &d).await }
+                    async move { ensure_remote_dir(&sftp, &d, overwrite).await }
                 });
                 try_concurrent(mkdirs, META_CONCURRENCY, &job.cancel).await?;
             }
@@ -1634,7 +1868,8 @@ async fn run(ctx: &Arc<Ctx>, job: &Job) -> Result<(), Option<Msg>> {
                     let ctx = ctx.clone();
                     async move {
                         for f in b {
-                            upload_file(&ctx, f).await?;
+                            let (temp, replace) = stage_upload(&ctx, &f, overwrite).await?;
+                            commit_upload(&ctx, &f.dst, temp, replace).await?;
                         }
                         Ok(())
                     }
@@ -1642,28 +1877,61 @@ async fn run(ctx: &Arc<Ctx>, job: &Job) -> Result<(), Option<Msg>> {
             try_concurrent(files, FILE_CONCURRENCY, &job.cancel).await
         }
         Direction::Download => {
+            let dst = if matches!(job.replace, Replace::Download(_)) {
+                PathBuf::from(&job.dst)
+            } else {
+                available_path(Path::new(&job.dst)).await?
+            };
+            if dst != Path::new(&job.dst) {
+                ctx.sink.send(SftpEvent::Destination {
+                    id: job.id.clone(),
+                    dst: dst.display().to_string(),
+                });
+            }
             let plan = tokio::select! {
                 biased;
                 _ = job.cancel.cancelled() => return Err(None),
-                r = plan_download(ctx.sftp.clone(), &job.src, Path::new(&job.dst)) => r?,
+                r = plan_download(ctx.sftp.clone(), &job.src, &dst) => r?,
             };
             ctx.started(plan.total());
+            if plan.dirs.is_empty()
+                && let [file] = plan.files.as_slice()
+            {
+                let temp = tokio::select! {
+                    biased;
+                    _ = job.cancel.cancelled() => return Err(None),
+                    r = stage_download(ctx, file) => r?,
+                };
+                if let Replace::Download(version) = &job.replace
+                    && local_version(&dst).await.as_ref() == Some(version)
+                {
+                    if job.cancel.is_cancelled() {
+                        return Err(None);
+                    }
+                    tokio::fs::rename(&temp, &dst)
+                        .await
+                        .map_err(|e| local_err(&dst, e))?;
+                    ctx.untrack(Partial::Local(temp));
+                    return Ok(());
+                }
+                return Ok(publish_download(ctx, &dst, temp, true).await?);
+            }
             for d in plan.dirs.iter().flatten() {
-                tokio::fs::create_dir_all(d)
+                if job.cancel.is_cancelled() {
+                    return Err(None);
+                }
+                // 目录按层建立，不能合并到刚出现的目录或跟随已有的目录链接。
+                tokio::fs::create_dir(d)
                     .await
                     .map_err(|e| local_err(d, e))?;
             }
-            let files = batches(plan.files, |d| d.to_string_lossy().to_lowercase())
-                .into_iter()
-                .map(|b| {
-                    let ctx = ctx.clone();
-                    async move {
-                        for f in b {
-                            download_file(&ctx, f).await?;
-                        }
-                        Ok(())
-                    }
-                });
+            let files = plan.files.into_iter().map(|f| {
+                let ctx = ctx.clone();
+                async move {
+                    let temp = stage_download(&ctx, &f).await?;
+                    publish_download(&ctx, &f.dst, temp, false).await
+                }
+            });
             try_concurrent(files, FILE_CONCURRENCY, &job.cancel).await
         }
         Direction::Compress | Direction::Extract => unreachable!("压缩和解压由 spawn_archive 执行"),
@@ -1706,8 +1974,7 @@ impl<S, D> Plan<S, D> {
     }
 }
 
-/// 按目标路径分组，不撞名的各成一组。本地文件系统不区分大小写时，远程的 README 和 readme
-/// 会写到同一个文件，撞名的放在一组按顺序传，结果和逐个传时一样是后传的覆盖先传的。
+/// 可能映射到同一个远程路径的上传串行执行，每个文件提交时仍需检查覆盖授权。
 fn batches<S, D>(
     files: Vec<FileItem<S, D>>,
     key: impl Fn(&D) -> String,
@@ -1810,8 +2077,12 @@ async fn plan_download(
             break;
         };
         let (depth, remote, local, r) = unwind(joined);
+        let mut names = HashSet::new();
         for e in r.map_err(|e| remote_err(&remote, &e))? {
-            let (path, child) = (e.path(), local.join(local_name(&e.file_name())));
+            let (path, child) = (
+                e.path(),
+                local.join(reserve_name(&mut names, &e.file_name())),
+            );
             match e.file_type() {
                 FileType::Dir => {
                     plan.add_dir(depth + 1, child.clone());
@@ -1888,9 +2159,17 @@ async fn dir_size(sftp: Arc<SftpSession>, root: &str) -> Result<DirSize, Msg> {
     Ok(size)
 }
 
-/// 远程目录不存在时新建；已存在同名文件时报错。
-async fn ensure_remote_dir(sftp: &SftpSession, path: &str) -> Result<(), Msg> {
-    match sftp.metadata(path).await {
+fn unconfirmed(path: &str) -> Msg {
+    on_path(
+        path,
+        msg!("err.sftp.unconfirmed", "已有同名项，未确认覆盖，请重新上传"),
+    )
+}
+
+/// 只合并用户明确确认过的目录，不跟随远端符号链接。
+async fn ensure_remote_dir(sftp: &SftpSession, path: &str, overwrite: bool) -> Result<(), Msg> {
+    match sftp.symlink_metadata(path).await {
+        Ok(_) if !overwrite => Err(unconfirmed(path)),
         Ok(m) if m.file_type().is_dir() => Ok(()),
         Ok(_) => Err(on_path(path, msg!("err.sftp.notDir", "已存在同名文件"))),
         Err(e) if is_not_found(&e) => sftp
@@ -1901,21 +2180,48 @@ async fn ensure_remote_dir(sftp: &SftpSession, path: &str) -> Result<(), Msg> {
     }
 }
 
-async fn upload_file(ctx: &Arc<Ctx>, f: FileItem<PathBuf, String>) -> Result<(), Msg> {
+async fn stage_upload(
+    ctx: &Arc<Ctx>,
+    f: &FileItem<PathBuf, String>,
+    overwrite: bool,
+) -> Result<(String, bool), Msg> {
     let (local, remote) = (f.src.as_path(), f.dst.as_str());
     let _flight = ctx.reserve(f.size, UPLOAD_FLIGHT).await;
     let mut src = tokio::fs::File::open(local)
         .await
         .map_err(|e| local_err(local, e))?;
-    let (sftp, path) = (ctx.sftp.clone(), f.dst.clone());
+    let existing = match ctx.sftp.symlink_metadata(remote).await {
+        Ok(_) if !overwrite => return Err(unconfirmed(remote)),
+        Ok(m) if m.file_type().is_file() => Some(m),
+        Ok(_) => return Err(on_path(remote, msg!("err.sftp.notFile", "不是普通文件"))),
+        Err(e) if is_not_found(&e) => None,
+        Err(e) => return Err(remote_err(remote, &e)),
+    };
+    let permissions = existing
+        .as_ref()
+        .and_then(|m| m.permissions)
+        .map(|mode| mode & 0o777);
+    let temp = join_remote(
+        parent_remote(remote),
+        &format!(".rain-term-{}.part", new_id()),
+    );
+    let (sftp, path) = (ctx.sftp.clone(), temp.clone());
     let mut dst = ctx
-        .open_tracked(Partial::Remote(f.dst.clone()), async move {
-            sftp.create(path.as_str())
-                .await
-                .map_err(|e| remote_err(&path, &e))
+        .open_tracked(Partial::Remote(temp.clone()), async move {
+            sftp.open_with_flags_and_attributes(
+                path.as_str(),
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                FileAttributes {
+                    permissions,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| remote_err(&path, &e))
         })
         .await?;
     let mut buf = vec![0u8; BUF_SIZE];
+    let mut copied = 0;
     loop {
         let n = src.read(&mut buf).await.map_err(|e| local_err(local, e))?;
         if n == 0 {
@@ -1924,14 +2230,50 @@ async fn upload_file(ctx: &Arc<Ctx>, f: FileItem<PathBuf, String>) -> Result<(),
         dst.write_all(&buf[..n])
             .await
             .map_err(|e| remote_io_err(remote, e))?;
+        copied += n as u64;
         ctx.advance(n as u64);
     }
     dst.shutdown().await.map_err(|e| remote_io_err(remote, e))?;
-    ctx.untrack(Partial::Remote(remote.to_string()));
+    if copied < f.size {
+        return Err(local_err(local, io::ErrorKind::UnexpectedEof.into()));
+    }
+    Ok((temp, existing.is_some()))
+}
+
+async fn commit_upload(ctx: &Ctx, remote: &str, temp: String, replace: bool) -> Result<(), Msg> {
+    if replace {
+        // 不支持原子替换时绝不先删旧文件。
+        if !ctx
+            .sftp
+            .posix_rename(temp.as_str(), remote)
+            .await
+            .map_err(|e| remote_err(remote, &e))?
+        {
+            return Err(on_path(
+                remote,
+                msg!(
+                    "err.sftp.noReplace",
+                    "服务器不支持安全覆盖，请使用其他文件名"
+                ),
+            ));
+        }
+    } else {
+        // 部分服务器的 rename 会覆盖目标，提交前再检查；最后一步仍用 v3 拒绝覆盖的普通 rename。
+        match ctx.sftp.symlink_metadata(remote).await {
+            Ok(_) => return Err(unconfirmed(remote)),
+            Err(e) if is_not_found(&e) => {}
+            Err(e) => return Err(remote_err(remote, &e)),
+        }
+        ctx.sftp
+            .rename(temp.as_str(), remote)
+            .await
+            .map_err(|e| remote_err(remote, &e))?;
+    }
+    ctx.untrack(Partial::Remote(temp));
     Ok(())
 }
 
-async fn download_file(ctx: &Arc<Ctx>, f: FileItem<String, PathBuf>) -> Result<(), Msg> {
+async fn stage_download(ctx: &Arc<Ctx>, f: &FileItem<String, PathBuf>) -> Result<PathBuf, Msg> {
     let (remote, local) = (f.src.as_str(), f.dst.as_path());
     let _flight = ctx.reserve(f.size, DOWNLOAD_FLIGHT).await;
     let mut src = ctx
@@ -1939,15 +2281,17 @@ async fn download_file(ctx: &Arc<Ctx>, f: FileItem<String, PathBuf>) -> Result<(
         .open(remote)
         .await
         .map_err(|e| remote_err(remote, &e))?;
-    let path = f.dst.clone();
+    let temp = local.with_file_name(format!(".rain-term-{}.part", new_id()));
+    let path = temp.clone();
     let mut dst = ctx
-        .open_tracked(Partial::Local(f.dst.clone()), async move {
-            tokio::fs::File::create(&path)
+        .open_tracked(Partial::Local(temp.clone()), async move {
+            tokio::fs::File::create_new(&path)
                 .await
                 .map_err(|e| local_err(&path, e))
         })
         .await?;
     let mut buf = vec![0u8; BUF_SIZE];
+    let mut copied = 0;
     loop {
         let n = src
             .read(&mut buf)
@@ -1959,12 +2303,46 @@ async fn download_file(ctx: &Arc<Ctx>, f: FileItem<String, PathBuf>) -> Result<(
         dst.write_all(&buf[..n])
             .await
             .map_err(|e| local_err(local, e))?;
+        copied += n as u64;
         ctx.advance(n as u64);
     }
     dst.flush().await.map_err(|e| local_err(local, e))?;
     drop(dst);
-    let _ = src.close().await;
-    ctx.untrack(Partial::Local(local.to_path_buf()));
+    src.close().await.map_err(|e| remote_io_err(remote, e))?;
+    if copied < f.size {
+        return Err(remote_io_err(remote, io::ErrorKind::UnexpectedEof.into()));
+    }
+    Ok(temp)
+}
+
+async fn publish_download(ctx: &Ctx, local: &Path, temp: PathBuf, single: bool) -> Result<(), Msg> {
+    // 使用系统的不覆盖移动，避免 Windows 的 FAT/exFAT 盘不支持硬链接。
+    let src = temp.clone();
+    let target = local.to_owned();
+    let dst = tokio::task::spawn_blocking(move || -> io::Result<PathBuf> {
+        let mut path = tempfile::TempPath::try_from_path(src)?;
+        // 失败时仍由传输任务统一清理。
+        path.disable_cleanup(true);
+        for i in 0.. {
+            let dst = numbered(&target, i);
+            match path.persist_noclobber(&dst) {
+                Ok(()) => return Ok(dst),
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => path = e.path,
+                Err(e) => return Err(e.error),
+            }
+        }
+        unreachable!()
+    })
+    .await
+    .map_err(|e| local_err(local, io::Error::other(e)))?
+    .map_err(|e| local_err(local, e))?;
+    ctx.untrack(Partial::Local(temp));
+    if single && dst != local {
+        ctx.sink.send(SftpEvent::Destination {
+            id: ctx.id.clone(),
+            dst: dst.display().to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -1982,6 +2360,30 @@ mod tests {
         assert_eq!(local_name(".."), "_");
         if cfg!(windows) {
             assert_eq!(local_name("x:y*?. "), "x_y__");
+        }
+    }
+
+    #[test]
+    fn downloads_assign_unique_names_before_writing() {
+        let mut names = HashSet::new();
+        assert_eq!(reserve_name(&mut names, "a_b.txt"), Path::new("a_b.txt"));
+        assert_eq!(
+            reserve_name(&mut names, "a_b (1).txt"),
+            Path::new("a_b (1).txt")
+        );
+        assert_eq!(
+            reserve_name(&mut names, "a\\b.txt"),
+            Path::new("a_b (2).txt")
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                reserve_name(&mut names, "a:b.txt"),
+                Path::new("a_b (3).txt")
+            );
+            assert_eq!(
+                reserve_name(&mut names, "A_B.TXT"),
+                Path::new("A_B (4).TXT")
+            );
         }
     }
 

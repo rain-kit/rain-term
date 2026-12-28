@@ -1,6 +1,6 @@
 import { Download, Loader2, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
-import { connApi, ErrorCode, errorCode } from "../lib/api";
+import { connApi, ErrorCode, errorCode, type ApiError } from "../lib/api";
 import { t, useI18n } from "../lib/i18n";
 import { isEnter } from "../lib/reconnectKey";
 import { useToast } from "../lib/store";
@@ -14,12 +14,13 @@ const tunnelsPart = (count: number) => (count > 0 ? t("backup.tunnels", { count 
 
 /** 导出时设置、导入时输入导出密码：私钥和各类密码用它加密后放在导出文件里。 */
 export default function BackupDialog({ task, onClose }: { task: BackupTask | null; onClose: () => void }) {
-  const { t } = useI18n();
+  const { t, tm } = useI18n();
   const toast = useToast();
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState("");
   const [confirmError, setConfirmError] = useState("");
+  const [partial, setPartial] = useState<{ resume: string; error: ApiError } | null>(null);
   const [busy, setBusy] = useState(false);
   const exporting = task?.mode === "export";
 
@@ -28,6 +29,7 @@ export default function BackupDialog({ task, onClose }: { task: BackupTask | nul
     setConfirm("");
     setError("");
     setConfirmError("");
+    setPartial(null);
   }, [task]);
 
   const submit = async () => {
@@ -46,12 +48,16 @@ export default function BackupDialog({ task, onClose }: { task: BackupTask | nul
         const r = await connApi.exportTo(task.ids, password);
         if (r) toast.success(t("backup.exported", { ...r, tunnels: tunnelsPart(r.tunnels) }));
       } else {
-        const { settings, ...counts } = await connApi.importFrom(task.path, password);
+        const { settings, ...counts } = await connApi.importFrom(task.path, password, partial?.resume);
         toast.success(t(settings ? "backup.importedWithSettings" : "backup.imported", { ...counts, tunnels: tunnelsPart(counts.tunnels) }));
       }
       onClose();
     } catch (e) {
-      if (errorCode(e) === ErrorCode.importWrongPassword) setError(t("err.importWrongPassword"));
+      const failure = e as ApiError;
+      const resume = failure?.params?.resume;
+      if (task.mode === "import" && failure?.i18n === "backup.partial" && typeof resume === "string") {
+        setPartial({ resume, error: failure });
+      } else if (errorCode(e) === ErrorCode.importWrongPassword) setError(t("err.importWrongPassword"));
       else toast.error(e);
     } finally {
       setBusy(false);
@@ -86,13 +92,14 @@ export default function BackupDialog({ task, onClose }: { task: BackupTask | nul
             {t("common.cancel")}
           </Button>
           <Button variant="primary" icon={busy ? <Loader2 size={14} className="animate-spin" /> : undefined} onClick={submit} disabled={busy}>
-            {t(exporting ? "backup.export" : "backup.import")}
+            {t(exporting ? "backup.export" : partial ? "backup.retry" : "backup.import")}
           </Button>
         </>
       }
     >
       <p className="mb-3 text-sm text-muted">{desc}</p>
       <div className="flex flex-col gap-3">
+        {partial && <p role="alert" className="text-sm break-words text-red-600 dark:text-red-400">{tm(partial.error)}</p>}
         <Field label={t("backup.password")} error={error || undefined} hint={!error && exporting ? t("backup.passwordHint") : undefined}>
           <PasswordInput
             autoFocus

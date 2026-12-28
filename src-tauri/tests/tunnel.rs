@@ -17,6 +17,7 @@ use rain_term::model::{ConnParams, Connection, SaveConnReq, SshParams};
 use rain_term::secrets::{MemoryBackend, Secrets};
 use rain_term::service::conn::ConnService;
 use rain_term::service::hostkey::HostKeyService;
+use rain_term::service::traffic::{TrafficService, UsageStore};
 use rain_term::service::tunnel::{Tuning, TunnelService};
 use rain_term::store::{ConnStore, TunnelStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,6 +28,7 @@ use common::{PASSWORD, TestServer, USER, echo_server, temp_dir};
 
 struct Fixture {
     svc: Arc<TunnelService>,
+    traffic: Arc<TrafficService>,
     conns: Arc<ConnService>,
     host_keys: Arc<HostKeyService>,
     dir: PathBuf,
@@ -59,7 +61,10 @@ fn fixture(trusted: &[&TestServer]) -> Fixture {
         host_keys.clone(),
         Arc::new(NoopSink),
     ));
-    let svc = TunnelService::new(
+    let traffic = Arc::new(TrafficService::new(UsageStore::open(
+        dir.join("traffic.json"),
+    )));
+    let svc = TunnelService::with_traffic(
         TunnelStore::new(dir.join("tunnels.json")),
         conns.clone(),
         Arc::new(NoopSink),
@@ -74,9 +79,11 @@ fn fixture(trusted: &[&TestServer]) -> Fixture {
                 max_bytes: u64::MAX,
             },
         },
+        Some(traffic.clone()),
     );
     Fixture {
         svc,
+        traffic,
         conns,
         host_keys,
         dir,
@@ -252,6 +259,56 @@ async fn local_forward() {
     f.svc.stop(&id).await;
     assert_closed(&mut s).await;
     assert_eq!(f.svc.get(&id).unwrap().status.state, TunnelState::Stopped);
+}
+
+#[tokio::test]
+async fn restart_rejects_stale_close_and_settles_each_instance_once() {
+    let srv = TestServer::start().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let id = f
+        .add(to_echo(TunnelType::Local, &c, echo_server().await))
+        .await;
+
+    // 第一个实例在两次采样之间启动和停止。
+    f.svc.start(&id).await.unwrap();
+    let mut first = TcpStream::connect(f.listen_addr(&id)).await.unwrap();
+    echo_roundtrip(&mut first, b"old").await;
+    let old = f.svc.connections()[0].conn_id;
+    f.svc.stop(&id).await;
+    assert_eq!(f.traffic.usage(1).tunnels[&id].total.up, 3);
+
+    f.svc.start(&id).await.unwrap();
+    let mut second = TcpStream::connect(f.listen_addr(&id)).await.unwrap();
+    echo_roundtrip(&mut second, b"new").await;
+    assert_ne!(old, f.svc.connections()[0].conn_id);
+    assert_eq!(
+        f.svc.close_connection(&id, old).unwrap_err().code,
+        error::TUNNEL_CONN_NOT_FOUND.0
+    );
+    f.traffic.sample();
+    echo_roundtrip(&mut second, b"still open").await;
+    f.svc.stop_all().await;
+    f.traffic.sample();
+    f.traffic.flush();
+
+    let usage = f.traffic.usage(1);
+    let u = &usage.tunnels[&id];
+    assert_eq!((u.total.up, u.total.down), (16, 16));
+    assert_eq!(u.days[&usage.today], u.total);
+    let reopened = UsageStore::open(f.dir.join("traffic.json"));
+    assert_eq!(reopened.view(usage.today, 1).tunnels[&id], *u);
+
+    f.svc.delete(&id).await.unwrap();
+    f.traffic.sample();
+    f.traffic.flush();
+    assert!(f.traffic.usage(1).tunnels.is_empty());
+    assert!(
+        UsageStore::open(f.dir.join("traffic.json"))
+            .view(usage.today, 1)
+            .tunnels
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -698,6 +755,52 @@ async fn port_in_use_fails_fast() {
 }
 
 #[tokio::test]
+async fn editing_to_busy_port_keeps_original_listener_and_credentials() {
+    let srv = TestServer::start().await;
+    let echo = echo_server().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let mut t = tunnel(TunnelType::Dynamic, &c);
+    t.proxy_user = "pu".into();
+    t.proxy_pass = "old".into();
+    let id = f.add(t).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Connected).await;
+    let addr = f.listen_addr(&id);
+    let mut stream = socks5_connect(&addr, echo, Some(("pu", "old")))
+        .await
+        .unwrap();
+    let saved = f.svc.get(&id).unwrap().tunnel;
+    let mut edit = saved.clone();
+    let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    edit.listen_port = busy.local_addr().unwrap().port().into();
+    edit.proxy_pass = "new".into();
+    let err = f
+        .svc
+        .save(SaveTunnelReq {
+            tunnel: edit.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.msg.i18n, "err.listen.addrInUse");
+    assert_eq!(f.svc.get(&id).unwrap().tunnel, saved);
+    assert_eq!(f.svc.export().unwrap()[0].proxy_pass, "old");
+    assert_eq!(f.listen_addr(&id), addr);
+    echo_roundtrip(&mut stream, b"not interrupted").await;
+
+    // 在编辑框里改回原来可用的实际端口，保存后仍自动运行。
+    edit.listen_port = addr.parse::<SocketAddr>().unwrap().port().into();
+    f.add(edit).await;
+    f.wait_state(&id, TunnelState::Connected).await;
+    let mut stream = socks5_connect(&addr, echo, Some(("pu", "new")))
+        .await
+        .unwrap();
+    echo_roundtrip(&mut stream, b"restarted").await;
+    f.svc.stop(&id).await;
+}
+
+#[tokio::test]
 async fn deleting_conn_stops_and_deletes_tunnels() {
     let srv = TestServer::start().await;
     let echo = echo_server().await;
@@ -709,9 +812,14 @@ async fn deleting_conn_stops_and_deletes_tunnels() {
     let addr = f.listen_addr(&id);
     let mut s = TcpStream::connect(&addr).await.unwrap();
     echo_roundtrip(&mut s, b"x").await;
+    f.traffic.sample();
 
     f.conns.delete(&c).unwrap();
     assert_eq!(f.svc.delete_by_conn(&c).await, vec![id.clone()]);
+    assert!(f.traffic.current().tunnels.is_empty());
+    f.traffic.sample();
+    f.traffic.flush();
+    assert!(f.traffic.usage(1).tunnels.is_empty());
     assert_closed(&mut s).await;
     assert!(f.svc.list().unwrap().is_empty());
     assert_eq!(f.svc.running_count(), (0, 0));

@@ -11,11 +11,13 @@ pub const SETTINGS_CHANGED: &str = "settings:changed";
 pub const HOST_KEY: &str = "hostkey:prompt";
 /// 指纹确认请求已结束（已回答、超时或连接取消），载荷为 requestId，前端据此关闭弹窗。
 pub const HOST_KEY_DONE: &str = "hostkey:done";
-/// 点击了托盘菜单里的最近连接，载荷为连接 ID，前端打开终端标签。
+/// 托盘有待打开的连接，前端从工作区队列取出。
 pub const TRAY_OPEN: &str = "tray:open";
+/// 关闭前检查未保存内容、提交标签布局。
+pub const WORKSPACE_CLOSE: &str = "workspace:close";
 /// 检查更新的结果，载荷为 UpdateInfo。
 pub const UPDATE: &str = "update:status";
-/// 下载更新的进度，载荷为 { downloaded, total }。
+/// 下载和安装更新的进度，载荷为 { downloaded, total, installing }。
 pub const UPDATE_PROGRESS: &str = "update:progress";
 /// 点击了托盘菜单里的“发现新版本”，前端打开更新窗口。
 pub const UPDATE_OPEN: &str = "update:open";

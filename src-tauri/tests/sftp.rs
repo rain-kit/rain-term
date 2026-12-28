@@ -130,6 +130,13 @@ struct Panel {
     rx: UnboundedReceiver<SftpEvent>,
 }
 
+fn original(base: &str) -> SaveRetry {
+    SaveRetry {
+        base: base.into(),
+        tried: vec![],
+    }
+}
+
 /// 一个任务从开始到结束收到的事件。
 #[derive(Debug)]
 struct Run {
@@ -192,7 +199,8 @@ impl Panel {
 
 fn event_id(ev: &SftpEvent) -> &str {
     match ev {
-        SftpEvent::Started { id, .. }
+        SftpEvent::Destination { id, .. }
+        | SftpEvent::Started { id, .. }
         | SftpEvent::Progress { id, .. }
         | SftpEvent::Done { id }
         | SftpEvent::Failed { id, .. }
@@ -341,7 +349,14 @@ async fn save_edited_text() {
     assert!(v.mtime.is_some());
     let saved = f
         .sftp
-        .save(&p.id, path, "port=8080\n", v.size, v.mtime, None)
+        .save(
+            &p.id,
+            path,
+            "port=8080\n",
+            v.size,
+            v.mtime,
+            &original(&v.text),
+        )
         .await
         .unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"port=8080\n");
@@ -349,7 +364,14 @@ async fn save_edited_text() {
     let again = f.sftp.preview(&p.id, path).await.unwrap();
     assert_eq!((again.size, again.mtime), (saved.size, saved.mtime));
     f.sftp
-        .save(&p.id, path, "port=9090\n", saved.size, saved.mtime, None)
+        .save(
+            &p.id,
+            path,
+            "port=9090\n",
+            saved.size,
+            saved.mtime,
+            &original("port=8080\n"),
+        )
         .await
         .expect("用保存返回的大小和时间可以继续保存");
 
@@ -358,7 +380,7 @@ async fn save_edited_text() {
     write(&file, b"port=1\n");
     let err = f
         .sftp
-        .save(&p.id, path, "mine\n", v.size, v.mtime, None)
+        .save(&p.id, path, "mine\n", v.size, v.mtime, &original(&v.text))
         .await
         .unwrap_err();
     assert_eq!(err.code, error::SFTP_FILE_CHANGED.0);
@@ -374,7 +396,7 @@ async fn save_edited_text() {
         .unwrap();
     let err = f
         .sftp
-        .save(&p.id, path, "mine\n", v.size, v.mtime, None)
+        .save(&p.id, path, "mine\n", v.size, v.mtime, &original(&v.text))
         .await
         .unwrap_err();
     assert_eq!(
@@ -384,7 +406,7 @@ async fn save_edited_text() {
     );
     let v = f.sftp.preview(&p.id, path).await.unwrap();
     f.sftp
-        .save(&p.id, path, "mine\n", v.size, v.mtime, None)
+        .save(&p.id, path, "mine\n", v.size, v.mtime, &original(&v.text))
         .await
         .expect("重新读取后可以再改");
     assert_eq!(std::fs::read(&file).unwrap(), b"mine\n");
@@ -397,7 +419,14 @@ async fn save_edited_text() {
     assert!(v.truncated);
     let err = f
         .sftp
-        .save(&p.id, "/home/tester/big.log", "x", v.size, v.mtime, None)
+        .save(
+            &p.id,
+            "/home/tester/big.log",
+            "x",
+            v.size,
+            v.mtime,
+            &original(&v.text),
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code, error::SFTP_FAILED.0);
@@ -419,7 +448,7 @@ async fn save_edited_text() {
         .mtime;
     let err = f
         .sftp
-        .save(&p.id, "/home/tester/bin", "x", 6, mtime, None)
+        .save(&p.id, "/home/tester/bin", "x", 6, mtime, &original(""))
         .await
         .unwrap_err();
     assert!(
@@ -431,7 +460,7 @@ async fn save_edited_text() {
 
     let err = f
         .sftp
-        .save(&p.id, "/home/tester/nope", "x", 0, None, None)
+        .save(&p.id, "/home/tester/nope", "x", 0, None, &original(""))
         .await
         .unwrap_err();
     assert_eq!(err.code, error::SFTP_FAILED.0);
@@ -457,10 +486,84 @@ async fn save_keeps_crlf() {
     let edited = v.text.replace("\r\n", "\n").replace("x=1", "x=2\ny=3");
     let out = edited.replace('\n', "\r\n");
     f.sftp
-        .save(&p.id, path, &out, v.size, v.mtime, None)
+        .save(&p.id, path, &out, v.size, v.mtime, &original(&v.text))
         .await
         .unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"[a]\r\nx=2\r\ny=3\r\n");
+}
+
+#[tokio::test]
+async fn reconnect_checks_target_and_original_even_without_mtime() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let path = "/home/tester/app.ini";
+    let file = srv.remote_file(path);
+    let base = "\u{feff}port=80\r\n";
+    let edited = "\u{feff}port=81\r\n";
+    for no_mtime in [false, true] {
+        faults(&srv.sftp_root)
+            .no_mtime
+            .store(no_mtime, Ordering::SeqCst);
+        write(&file, base.as_bytes());
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let p = f
+            .sftp
+            .open(&id, OpenOptions::default(), false, Box::new(|_| {}))
+            .await
+            .unwrap();
+        let v = f.sftp.preview(&p.id, path).await.unwrap();
+        assert_eq!(v.mtime.is_none(), no_mtime);
+        assert!(v.bom);
+        f.sftp.close(&p.id);
+        let opts = OpenOptions {
+            expected_target: Some(p.target),
+            ..Default::default()
+        };
+        let err = f
+            .sftp
+            .open(
+                &id,
+                OpenOptions {
+                    sudo: Some(true),
+                    ..opts.clone()
+                },
+                false,
+                Box::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.msg.i18n, "err.sftp.targetChanged");
+        let q = f
+            .sftp
+            .open(&id, opts, false, Box::new(|_| {}))
+            .await
+            .unwrap();
+        write(&file, edited.as_bytes());
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let current = f.sftp.preview(&q.id, path).await.unwrap();
+        assert_eq!((v.size, v.mtime), (current.size, current.mtime));
+        let err = f
+            .sftp
+            .save(
+                &q.id,
+                path,
+                "\u{feff}port=82\r\n",
+                v.size,
+                v.mtime,
+                &original(base),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, error::SFTP_FILE_CHANGED.0);
+        assert_eq!(std::fs::read(&file).unwrap(), edited.as_bytes());
+        f.sftp.close(&q.id);
+    }
 }
 
 /// 不是 UTF-8 的文件存回去会把认不出的字节换成替换字符，只能看不能改。
@@ -478,7 +581,7 @@ async fn save_refuses_non_utf8() {
     assert!(v.lossy && !v.bom && !v.truncated);
     let err = f
         .sftp
-        .save(&p.id, path, &v.text, v.size, v.mtime, None)
+        .save(&p.id, path, &v.text, v.size, v.mtime, &original(&v.text))
         .await
         .unwrap_err();
     assert_eq!(err.code, error::SFTP_FAILED.0);
@@ -506,7 +609,14 @@ async fn preview_reports_bom() {
     let v = f.sftp.preview(&p.id, path).await.unwrap();
     assert_eq!((v.text.as_str(), v.bom, v.lossy), ("a=1\n", true, false));
     f.sftp
-        .save(&p.id, path, "\u{feff}a=2\n", v.size, v.mtime, None)
+        .save(
+            &p.id,
+            path,
+            "\u{feff}a=2\n",
+            v.size,
+            v.mtime,
+            &original("\u{feff}a=1\n"),
+        )
         .await
         .unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), "\u{feff}a=2\n".as_bytes());
@@ -527,13 +637,20 @@ async fn save_shorter_text() {
         let v = f.sftp.preview(&p.id, path).await.unwrap();
         let saved = f
             .sftp
-            .save(&p.id, path, "short\n", v.size, v.mtime, None)
+            .save(&p.id, path, "short\n", v.size, v.mtime, &original(&v.text))
             .await
             .unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"short\n", "{mode:?}");
         assert_eq!(saved.size, 6);
         f.sftp
-            .save(&p.id, path, "", saved.size, saved.mtime, None)
+            .save(
+                &p.id,
+                path,
+                "",
+                saved.size,
+                saved.mtime,
+                &original("short\n"),
+            )
             .await
             .unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"", "{mode:?}");
@@ -559,7 +676,7 @@ async fn interrupted_save_can_be_retried() {
     *faults.fail_writes.lock().unwrap() = vec![false, true];
     let err = f
         .sftp
-        .save(&p.id, path, &text, v.size, v.mtime, None)
+        .save(&p.id, path, &text, v.size, v.mtime, &original(&v.text))
         .await
         .unwrap_err();
     assert_eq!(err.code, error::SFTP_SAVE_INTERRUPTED.0);
@@ -573,7 +690,7 @@ async fn interrupted_save_can_be_retried() {
     let v = f.sftp.preview(&p.id, path).await.unwrap();
     *faults.fail_writes.lock().unwrap() = vec![false, true, true, true, true, true];
     f.sftp
-        .save(&p.id, path, &text, v.size, v.mtime, None)
+        .save(&p.id, path, &text, v.size, v.mtime, &original(&v.text))
         .await
         .unwrap_err();
     // 服务器按顺序处理请求，等前面发出的写请求都处理完。
@@ -592,7 +709,7 @@ async fn interrupted_save_can_be_retried() {
     write(&file, &other);
     let err = f
         .sftp
-        .save(&p.id, path, &text, v.size, v.mtime, Some(&retry))
+        .save(&p.id, path, &text, v.size, v.mtime, &retry)
         .await
         .unwrap_err();
     assert_eq!(err.code, error::SFTP_FILE_CHANGED.0);
@@ -604,12 +721,19 @@ async fn interrupted_save_can_be_retried() {
     let draft = "m".repeat(150_000);
     let saved = f
         .sftp
-        .save(&q.id, path, &draft, v.size, v.mtime, Some(&retry))
+        .save(&q.id, path, &draft, v.size, v.mtime, &retry)
         .await
         .unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), draft.as_bytes());
     f.sftp
-        .save(&q.id, path, "done\n", saved.size, saved.mtime, None)
+        .save(
+            &q.id,
+            path,
+            "done\n",
+            saved.size,
+            saved.mtime,
+            &original(&draft),
+        )
         .await
         .unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"done\n");
@@ -628,7 +752,7 @@ async fn save_denied_keeps_content() {
     *faults(&srv.sftp_root).deny_open.lock().unwrap() = Some("ro.conf".into());
     let err = f
         .sftp
-        .save(&p.id, path, "x\n", v.size, v.mtime, None)
+        .save(&p.id, path, "x\n", v.size, v.mtime, &original(&v.text))
         .await
         .unwrap_err();
     assert_eq!(err.code, error::SFTP_FAILED.0, "没有开始写，不算保存中断");
@@ -793,7 +917,7 @@ async fn upload_and_download_trees() {
     write(&srv.remote_file("/home/tester/one.bin"), b"old content");
 
     let paths = vec![src.display().to_string(), single_file.display().to_string()];
-    let list = f.sftp.upload(&p.id, &paths, HOME).unwrap();
+    let list = f.sftp.upload_confirmed(&p.id, &paths, HOME, &[1]).unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(
         (
@@ -887,6 +1011,268 @@ async fn upload_and_download_trees() {
         SftpEvent::Failed { error, .. } => assert_eq!(error.i18n, "err.sftp.onPath"),
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn upload_authorization_is_per_source_and_rechecked_in_queue() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+    let paths = ["a/file", "b/file", "c/file", "d/other"].map(|s| f.local(s).display().to_string());
+    for (src, contents) in paths.iter().zip(["first", "second", "third", "fourth"]) {
+        write(Path::new(src), contents.as_bytes());
+    }
+    assert!(f.sftp.upload(&p.id, &paths, "").is_err());
+    let same = f.sftp.upload(&p.id, &paths[..2], HOME).unwrap();
+    let next = f.sftp.upload(&p.id, &paths[2..], HOME).unwrap();
+    write(&srv.remote_file(&format!("{HOME}/other")), b"external");
+    assert!(matches!(
+        p.finish(&same[0].id).await.end,
+        SftpEvent::Done { .. }
+    ));
+    for t in [&same[1], &next[0], &next[1]] {
+        assert!(matches!(
+            p.finish(&t.id).await.end,
+            SftpEvent::Failed { .. }
+        ));
+    }
+    let dest = srv.remote_file(&format!("{HOME}/file"));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+    let retry = f
+        .sftp
+        .upload_confirmed(&p.id, &paths[2..], HOME, &[0])
+        .unwrap();
+    assert!(matches!(
+        p.finish(&retry[0].id).await.end,
+        SftpEvent::Done { .. }
+    ));
+    assert!(matches!(
+        p.finish(&retry[1].id).await.end,
+        SftpEvent::Failed { .. }
+    ));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"third");
+    assert_eq!(
+        std::fs::read(srv.remote_file(&format!("{HOME}/other"))).unwrap(),
+        b"external"
+    );
+}
+
+#[tokio::test]
+async fn upload_does_not_truncate_or_remove_an_occupied_temp_name() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+    let src = f.local("test.txt");
+    write(&src, b"new");
+    faults(&srv.sftp_root)
+        .collide_temp
+        .store(true, Ordering::SeqCst);
+    let t = single(
+        f.sftp
+            .upload(&p.id, &[src.display().to_string()], HOME)
+            .unwrap(),
+    );
+    assert!(matches!(
+        p.finish(&t.id).await.end,
+        SftpEvent::Failed { .. }
+    ));
+    let mut files = srv.remote_file(HOME).read_dir().unwrap();
+    let occupied = files.next().unwrap().unwrap().path();
+    assert_eq!(std::fs::read(occupied).unwrap(), b"someone else");
+    assert!(files.next().is_none());
+}
+
+#[tokio::test]
+async fn transfer_does_not_replace_late_arrivals() {
+    let srv = TestServer::start().await;
+    srv.sftp_delay_ms.store(5, Ordering::SeqCst);
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+    let src = f.local("up/big.bin");
+    let remote = format!("{HOME}/big.bin");
+    let dst = srv.remote_file(&remote);
+    let dl = f.local("down");
+    let data = pattern(8 * 1024 * 1024, 6);
+    write(&src, &data);
+    let t = single(
+        f.sftp
+            .upload(&p.id, &[src.display().to_string()], HOME)
+            .unwrap(),
+    );
+    p.wait_progress(&t.id).await;
+    write(&dst, b"external");
+    assert!(matches!(
+        p.finish(&t.id).await.end,
+        SftpEvent::Failed { .. }
+    ));
+    assert_eq!(std::fs::read(&dst).unwrap(), b"external");
+    assert_eq!(srv.remote_file(HOME).read_dir().unwrap().count(), 1);
+    write(&dst, &data);
+    std::fs::create_dir(&dl).unwrap();
+    let t = single(
+        f.sftp
+            .download(&p.id, &[remote], &dl.display().to_string())
+            .unwrap(),
+    );
+    p.wait_progress(&t.id).await;
+    write(&dl.join("big.bin"), b"external");
+    assert!(matches!(p.finish(&t.id).await.end, SftpEvent::Done { .. }));
+    assert_eq!(std::fs::read(dl.join("big.bin")).unwrap(), b"external");
+    assert_eq!(std::fs::read(dl.join("big (1).bin")).unwrap(), data);
+    assert_eq!(dl.read_dir().unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn overwrite_failures_leave_original_and_no_temp() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let faults = faults(&srv.sftp_root);
+    let src = f.local("test.txt");
+    let dst = srv.remote_file(&format!("{HOME}/test.txt"));
+    write(&src, b"new");
+    write(&dst, b"original");
+    for no_replace in [false, true] {
+        faults.no_replace.store(no_replace, Ordering::SeqCst);
+        *faults.fail_writes.lock().unwrap() = vec![!no_replace];
+        let mut p = f.open(&id).await;
+        let t = single(
+            f.sftp
+                .upload_confirmed(&p.id, &[src.display().to_string()], HOME, &[0])
+                .unwrap(),
+        );
+        assert!(matches!(
+            p.finish(&t.id).await.end,
+            SftpEvent::Failed { .. }
+        ));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+        assert_eq!(srv.remote_file(HOME).read_dir().unwrap().count(), 1);
+        f.sftp.close(&p.id);
+    }
+}
+
+#[tokio::test]
+async fn download_avoids_existing_and_queued_names() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+    let dl = f.local("down");
+    write(&dl.join("same.txt"), b"original");
+    let files = [format!("{HOME}/a/same.txt"), format!("{HOME}/b/same.txt")];
+    write(&srv.remote_file(&files[0]), b"one");
+    write(&srv.remote_file(&files[1]), b"two");
+    let tasks = f
+        .sftp
+        .download(&p.id, &files, &dl.display().to_string())
+        .unwrap();
+    for (i, task) in tasks.iter().enumerate() {
+        let path = dl.join(format!("same ({}).txt", i + 1));
+        assert_eq!(
+            p.next().await,
+            SftpEvent::Destination {
+                id: task.id.clone(),
+                dst: path.display().to_string()
+            }
+        );
+        assert!(matches!(
+            p.finish(&task.id).await.end,
+            SftpEvent::Done { .. }
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), [b"one", b"two"][i].as_slice());
+    }
+    assert_eq!(std::fs::read(dl.join("same.txt")).unwrap(), b"original");
+    assert_eq!(dl.read_dir().unwrap().count(), 3);
+}
+
+#[tokio::test]
+async fn download_replaces_only_the_confirmed_version() {
+    let srv = TestServer::start().await;
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+    let dl = f.local("down");
+    let dir = dl.display().to_string();
+    let remote = format!("{HOME}/file.txt");
+    let dst = dl.join("file.txt");
+    write(&srv.remote_file(&remote), b"new");
+    write(&dst, b"original");
+    for changed in [false, true] {
+        let conflict = f
+            .sftp
+            .download_conflict(&p.id, &remote, &dir)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conflict.path(), dst);
+        if changed {
+            write(&dst, b"changed after confirmation");
+        }
+        let task = f.sftp.download_replacing(conflict).unwrap();
+        assert!(matches!(
+            p.finish(&task.id).await.end,
+            SftpEvent::Done { .. }
+        ));
+        if changed {
+            assert_eq!(std::fs::read(&dst).unwrap(), b"changed after confirmation");
+            assert_eq!(std::fs::read(dl.join("file (1).txt")).unwrap(), b"new");
+        } else {
+            assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+            assert_eq!(dl.read_dir().unwrap().count(), 1);
+        }
+    }
+    assert_eq!(dl.read_dir().unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn cancelled_replacements_preserve_both_originals() {
+    let srv = TestServer::start().await;
+    srv.sftp_delay_ms.store(5, Ordering::SeqCst);
+    let f = fixture(&srv);
+    let id = f.add_conn(&srv, "");
+    let mut p = f.open(&id).await;
+    let src = f.local("up/big.bin");
+    let remote = format!("{HOME}/big.bin");
+    let dst = srv.remote_file(&remote);
+    let dl = f.local("down");
+    let data = pattern(16 * 1024 * 1024, 3);
+    write(&src, &data);
+    write(&dst, b"remote");
+    write(&dl.join("big.bin"), b"local");
+    let t = single(
+        f.sftp
+            .upload_confirmed(&p.id, &[src.display().to_string()], HOME, &[0])
+            .unwrap(),
+    );
+    p.wait_progress(&t.id).await;
+    assert_eq!(std::fs::read(&dst).unwrap(), b"remote");
+    f.sftp.cancel(&p.id, &t.id).unwrap();
+    assert!(matches!(
+        p.finish(&t.id).await.end,
+        SftpEvent::Cancelled { .. }
+    ));
+    assert_eq!(std::fs::read(&dst).unwrap(), b"remote");
+    assert_eq!(srv.remote_file(HOME).read_dir().unwrap().count(), 1);
+    write(&dst, &data);
+    let conflict = f
+        .sftp
+        .download_conflict(&p.id, &remote, &dl.display().to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    let t = f.sftp.download_replacing(conflict).unwrap();
+    p.wait_progress(&t.id).await;
+    assert_eq!(std::fs::read(dl.join("big.bin")).unwrap(), b"local");
+    f.sftp.cancel(&p.id, &t.id).unwrap();
+    assert!(matches!(
+        p.finish(&t.id).await.end,
+        SftpEvent::Cancelled { .. }
+    ));
+    assert_eq!(std::fs::read(dl.join("big.bin")).unwrap(), b"local");
+    assert_eq!(dl.read_dir().unwrap().count(), 1);
 }
 
 #[tokio::test]
@@ -1099,7 +1485,7 @@ async fn failed_open_is_not_deleted() {
         b"keep"
     );
 
-    // 下载：本地目标是同名目录，打不开，目录和里面的内容都还在。
+    // 下载：本地目标是同名目录，自动改名，目录和里面的内容都还在。
     write(&srv.remote_file("/home/tester/one.txt"), b"x");
     let dl = f.local("dl");
     write(&dl.join("one.txt/inside"), b"keep");
@@ -1113,7 +1499,8 @@ async fn failed_open_is_not_deleted() {
             .unwrap(),
     );
     let ev = p.finish(&t.id).await.end;
-    assert!(matches!(ev, SftpEvent::Failed { .. }), "{ev:?}");
+    assert!(matches!(ev, SftpEvent::Done { .. }), "{ev:?}");
+    assert_eq!(std::fs::read(dl.join("one (1).txt")).unwrap(), b"x");
     assert_eq!(std::fs::read(dl.join("one.txt/inside")).unwrap(), b"keep");
 }
 
@@ -1335,6 +1722,11 @@ async fn server_disconnect_closes_panel() {
 
     let q = f.open(&id).await;
     assert_eq!(q.home, HOME, "断开后可以重新打开");
+    assert_eq!(
+        srv.remote_file(HOME).read_dir().unwrap().count(),
+        0,
+        "重连时清理上次断线留下的临时文件"
+    );
     assert_eq!(srv.accepted.load(Ordering::SeqCst), 2);
 }
 

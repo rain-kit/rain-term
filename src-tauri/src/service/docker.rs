@@ -187,6 +187,8 @@ pub struct ServicePlan {
     pub suffix: String,
     /// 容器正在用的镜像；配置文件改过但没有 up 时和 image 不同。
     pub running: String,
+    #[serde(skip)]
+    image_id: String,
     pub containers: Vec<ServiceContainer>,
     /// 有一个容器在运行就算运行中，更换后启动并检查；都没在运行时只重建不启动。
     pub state: RunState,
@@ -203,6 +205,7 @@ pub struct ServicePlan {
 #[serde(rename_all = "camelCase")]
 pub struct ComposePlan {
     pub project: String,
+    pub revision: String,
     pub dir: String,
     pub files: Vec<String>,
     /// compose 命令的开头，不含 sudo 和 up 的参数；读不到 compose 命令时为空。
@@ -232,6 +235,7 @@ pub struct ComposeChange {
 pub struct ComposeInput {
     /// 项目的任意一个容器，后端用它重新读取项目信息。
     pub container: String,
+    pub revision: String,
     pub changes: Vec<ComposeChange>,
 }
 
@@ -254,6 +258,8 @@ pub enum TransferEvent {
     /// docker 命令失败，reason 是它报错的最后几行。
     Failed {
         reason: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<Msg>,
     },
     Cancelled,
     /// SSH 连接断开或命令无法执行。
@@ -450,7 +456,7 @@ impl DockerService {
         if let Some(m) = unsupported(&plan) {
             return Err(error::DOCKER_RECREATE_UNSUPPORTED.msg(m));
         }
-        if plan.id != input.id || plan.image_id != input.image_id || plan.state != input.state {
+        if !input.matches(&plan) {
             return Err(error::DOCKER_RECREATE_CHANGED.err());
         }
 
@@ -529,10 +535,15 @@ impl DockerService {
         let changed = || {
             error::DOCKER_RECREATE_CHANGED.msg(msg!(
                 "err.composeRecreate.changed",
-                "配置文件在打开弹窗后被修改过，请重新打开“更换镜像”"
+                "配置或容器在打开弹窗后有变化，请重新打开“更换镜像”"
             ))
         };
 
+        if read.plan.revision != input.revision {
+            return Err(changed());
+        }
+        let config_before = compose::config_revision(&read.config, &[]).ok_or_else(changed)?;
+        let mut targets = Vec::new();
         // 按配置文件分组：同一个文件里的几行一起改，一个文件只备份一次。
         let mut running = Vec::new();
         let mut stopped = Vec::new();
@@ -540,6 +551,15 @@ impl DockerService {
         let mut by_file: Vec<(&str, Vec<(&compose::ImageLine, &str)>)> = Vec::new();
         let mut images: Vec<&str> = Vec::new();
         for c in &changes {
+            // nginx、nginx:latest、docker.io/library/nginx:latest 是同一可变标签。
+            // 也不能拉取另一个待修改服务的旧标签，否则可能先破坏它的回滚基准。
+            if changes.iter().any(|old| same_tag(&old.from, &c.image)) {
+                return Err(error::DOCKER_RECREATE_UNSUPPORTED.msg(msg!(
+                    "err.composeRecreate.tagConflict",
+                    "目标镜像 {image} 会覆盖回滚所需的标签，请使用其他版本或摘要",
+                    image = c.image
+                )));
+            }
             let svc = read
                 .plan
                 .services
@@ -562,6 +582,13 @@ impl DockerService {
                 running.push(c.service.as_str());
             }
             scales.extend(svc.scale.map(|n| (c.service.as_str(), n)));
+            targets.push(compose::Target {
+                service: &c.service,
+                old_ref: &c.from,
+                old_id: &svc.image_id,
+                new_ref: &c.image,
+                count: svc.containers.len(),
+            });
             if !images.contains(&c.image.as_str()) {
                 images.push(&c.image);
             }
@@ -570,7 +597,24 @@ impl DockerService {
                 None => by_file.push((&c.file, vec![(line, &c.image)])),
             }
         }
-        let stamp = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
+        let config_after = compose::config_revision(
+            &read.config,
+            &targets
+                .iter()
+                .map(|t| (t.service, t.new_ref))
+                .collect::<Vec<_>>(),
+        )
+        .ok_or_else(|| {
+            error::DOCKER_RECREATE_UNSUPPORTED.msg(msg!(
+                "err.composeRecreate.configMismatch",
+                "无法确认合并后的 Compose 配置与预期一致，已停止自动部署"
+            ))
+        })?;
+        let stamp = format!(
+            "{}.{}",
+            chrono::Local::now().format("%Y%m%d%H%M%S"),
+            &new_id()[..8]
+        );
         let backups: Vec<String> = by_file
             .iter()
             .map(|(f, _)| format!("{f}.{stamp}.bak"))
@@ -590,6 +634,9 @@ impl DockerService {
             marker: &marker,
             sudo,
             project: &project,
+            targets: &targets,
+            config_before: &config_before,
+            config_after: &config_after,
             images: &images,
             edits: &edits,
             running: &running,
@@ -609,7 +656,7 @@ impl DockerService {
             key,
             &script,
             marker,
-            backups.join(", "),
+            String::new(),
             0,
             sink,
         )
@@ -695,6 +742,7 @@ impl DockerService {
                 None => RunEvent::Failed {
                     step: parser.step().unwrap_or(Step::Pull),
                     reason: parser.reason(),
+                    issues: Vec::new(),
                     state: None,
                     logs: None,
                     rollback: if gate == GATE_COMMITTED {
@@ -855,13 +903,17 @@ impl DockerService {
         self: &Arc<Self>,
         conn_id: &str,
         source: &str,
+        source_id: &str,
         target: &str,
         sudo: bool,
         sink: TransferSink,
     ) -> ApiResult<String> {
         check_image(source)?;
         check_image(target)?;
-        let command = docker_transfer::push_command(sudo, source, target);
+        if !docker_run::valid_image_id(source_id) {
+            return Err(error::DOCKER_IMAGE_INVALID.err());
+        }
+        let command = docker_transfer::push_command(sudo, source, source_id, target);
         self.spawn_transfer(conn_id, Direction::Push, target, command, sink)
     }
 
@@ -936,8 +988,15 @@ impl DockerService {
                 Some(Ok(_)) if asked.load(Ordering::SeqCst) && !parser.stop_refused() => {
                     TransferEvent::Cancelled
                 }
-                Some(Ok(_)) => TransferEvent::Failed {
+                Some(Ok(code)) => TransferEvent::Failed {
                     reason: parser.reason(),
+                    error: (dir == Direction::Push && code == Some(docker_transfer::TAG_CHANGED))
+                        .then(|| {
+                            msg!(
+                                "err.docker.tagChanged",
+                                "镜像标签已指向另一镜像，已停止推送。请刷新列表后重新确认"
+                            )
+                        }),
                 },
             };
             info!(conn = %conn_name, ?dir, image, task = %tid, result = ?ev, "传输镜像结束");
@@ -1024,6 +1083,7 @@ async fn read_plan(client: &Client, sudo: bool, container: &str) -> ApiResult<Pl
 /// 读取到的 compose 项目：确认信息，能更换时要执行的项目，以及各服务要改的那一行。
 struct ComposeRead {
     plan: ComposePlan,
+    config: String,
     project: Option<Project>,
     lines: HashMap<String, compose::ImageLine>,
 }
@@ -1058,7 +1118,14 @@ fn compose_probe_script(
 echo '{tag} tool'
 t=; if {d} compose version >/dev/null 2>&1; then t=v2; elif command -v docker-compose >/dev/null 2>&1; then t=v1; fi; echo "$t"
 echo '{tag} containers'
-{d} ps -a --no-trunc {} {} --format '{{{{.ID}}}} {{{{.Names}}}} {{{{.State}}}} {{{{.Image}}}} {{{{.Label "{}"}}}}' 2>/dev/null
+ids=$({d} ps -aq --no-trunc {} {}) || exit 1
+if [ -n "$ids" ]; then
+  rows=$({d} inspect --type container --format '{{{{.Id}}}} {{{{.Name}}}} {{{{.State.Status}}}} {{{{.Config.Image}}}} {{{{index .Config.Labels "{}"}}}} {{{{.Image}}}}' -- $ids) || exit 1
+  printf '%s\n' "$rows" | while read -r id name state image service actual; do
+    local_id=$({d} image inspect --format '{{{{.Id}}}}' -- "$image" 2>/dev/null) || local_id=-
+    printf '%s %s %s %s %s %s %s\n' "$id" "$name" "$state" "$image" "$service" "$actual" "$local_id"
+  done
+fi
 "##,
         filter(compose::PROJECT_LABEL, project),
         filter(compose::ONEOFF_LABEL, "False"),
@@ -1079,7 +1146,7 @@ echo '{tag} containers'
     out.push_str(&format!(
         r##"cfg() {{ case "$t" in v2) {d} compose {args} config ;; v1) {s}docker-compose {args} config ;; esac; }}
 echo '{tag} config'
-{{ e=$(cfg </dev/null 2>&1 >&3 3>&-); }} 3>&1
+{{ e=$(cfg </dev/null 2>&1 >&3 3>&-); }} 3>&1 && echo '{tag} verified'
 echo '{tag} warn'; printf '%s\n' "$e"
 "##
     ));
@@ -1089,14 +1156,18 @@ echo '{tag} warn'; printf '%s\n' "$e"
 /// 配置文件的内容，或读取失败的原因。
 type FileText = Result<String, String>;
 
+#[derive(Serialize)]
 struct ProbeContainer {
     container: ServiceContainer,
     image: String,
     service: String,
+    image_id: String,
+    local_id: String,
 }
 
 struct Probe {
     tool: Option<Tool>,
+    verified: bool,
     containers: Vec<ProbeContainer>,
     files: Vec<FileText>,
     /// compose config 的标准输出和标准错误。
@@ -1107,6 +1178,7 @@ struct Probe {
 fn parse_probe(text: &str, tag: &str) -> Probe {
     let mut p = Probe {
         tool: None,
+        verified: false,
         containers: Vec::new(),
         files: Vec::new(),
         config: String::new(),
@@ -1120,12 +1192,15 @@ fn parse_probe(text: &str, tag: &str) -> Probe {
             "file" => p.files.push(Ok(s)),
             "error" => p.files.push(Err(s.trim().to_string())),
             "config" => p.config = s,
+            "verified" => p.verified = true,
             "warn" => p.warn = s,
             _ => {}
         }
     };
     for line in text.split_inclusive('\n') {
-        if let Some(name @ ("tool" | "containers" | "file" | "error" | "config" | "warn")) = line
+        if let Some(
+            name @ ("tool" | "containers" | "file" | "error" | "config" | "verified" | "warn"),
+        ) = line
             .trim_end()
             .strip_prefix(tag)
             .and_then(|r| r.strip_prefix(' '))
@@ -1141,18 +1216,18 @@ fn parse_probe(text: &str, tag: &str) -> Probe {
                 _ => {}
             },
             "containers" => {
-                let mut it = line.split_whitespace();
-                if let (Some(id), Some(name), Some(state), Some(image), Some(service)) =
-                    (it.next(), it.next(), it.next(), it.next(), it.next())
-                {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                if let &[id, name, state, image, service, image_id, local_id] = fields.as_slice() {
                     p.containers.push(ProbeContainer {
                         container: ServiceContainer {
                             id: id.to_string(),
-                            name: name.to_string(),
+                            name: name.trim_start_matches('/').to_string(),
                             state: state.to_string(),
                         },
                         image: image.to_string(),
                         service: service.to_string(),
+                        image_id: image_id.to_string(),
+                        local_id: local_id.to_string(),
                     });
                 }
             }
@@ -1210,6 +1285,7 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
     let mut read = ComposeRead {
         plan: ComposePlan {
             project: name.clone(),
+            revision: String::new(),
             dir: dir.clone(),
             files: files.clone(),
             command: Vec::new(),
@@ -1218,6 +1294,7 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
             blocked: None,
         },
         project: None,
+        config: String::new(),
         lines: HashMap::new(),
     };
     if !valid_project(&name) {
@@ -1243,8 +1320,24 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
         LIST_TIMEOUT,
     )
     .await?;
-    let probe = parse_probe(&out, &tag);
+    let mut probe = parse_probe(&out, &tag);
+    probe
+        .containers
+        .sort_by(|a, b| a.container.id.cmp(&b.container.id));
+    read.plan.revision = docker_run::revision(
+        serde_json::to_vec(&(
+            &name,
+            &dir,
+            &files,
+            &env_files,
+            &probe.files,
+            &probe.config,
+            &probe.containers,
+        ))
+        .map_err(|_| error::DOCKER_FAILED.err())?,
+    );
     let resolved = compose::parse_config(&probe.config);
+    read.config = probe.config;
     let unset = compose::unset_variables(&probe.warn);
     if !unset.is_empty() {
         read.plan.warning = Some(msg!(
@@ -1287,11 +1380,7 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
 
     for (service, containers) in groups {
         let resolved = resolved.get(&service);
-        // 正在删除的容器不算服务的容器数。
-        let count = containers
-            .iter()
-            .filter(|c| !matches!(c.container.state.as_str(), "removing" | "dead"))
-            .count() as u32;
+        let count = containers.len() as u32;
         let mut s = ServicePlan {
             service: service.clone(),
             file: None,
@@ -1299,10 +1388,8 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
             image: None,
             prefix: String::new(),
             suffix: String::new(),
-            running: containers
-                .first()
-                .map(|c| c.image.clone())
-                .unwrap_or_default(),
+            running: containers[0].image.clone(),
+            image_id: containers[0].image_id.clone(),
             state: if containers.iter().any(|c| {
                 matches!(
                     c.container.state.as_str(),
@@ -1313,7 +1400,7 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
             } else {
                 RunState::Stopped
             },
-            containers: containers.into_iter().map(|c| c.container).collect(),
+            containers: Vec::new(),
             scale: compose::keep_scale(count, resolved),
             blocked: None,
         };
@@ -1321,6 +1408,7 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
             let effective = resolved.and_then(|r| r.image.as_deref());
             match find_service_image(&texts, &files, &service, effective) {
                 Ok((i, line)) => {
+                    s.blocked = baseline_error(&containers, &line.value);
                     s.file = Some(files[i].clone());
                     s.line = line.index + 1;
                     s.image = Some(line.value.clone());
@@ -1331,6 +1419,7 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
                 Err(m) => s.blocked = Some(m),
             }
         }
+        s.containers = containers.into_iter().map(|c| c.container).collect();
         read.plan.services.push(s);
     }
 
@@ -1345,6 +1434,17 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
         ));
         return Ok(read);
     };
+    if tool == Tool::V1 {
+        read.plan.blocked = Some(msg!(
+            "err.composeRecreate.v2",
+            "自动更换镜像需要支持 --pull never 的 Docker Compose V2 插件，请升级或手动部署"
+        ));
+    } else if !probe.verified || resolved.is_empty() {
+        read.plan.blocked = Some(msg!(
+            "err.composeRecreate.configMismatch",
+            "无法确认合并后的 Compose 配置与预期一致，已停止自动部署"
+        ));
+    }
     let project = Project {
         tool,
         name,
@@ -1355,6 +1455,34 @@ async fn read_compose(client: &Client, sudo: bool, container: &str) -> ApiResult
     read.plan.command = project.base();
     read.project = Some(project);
     Ok(read)
+}
+
+/// Compose up 只能按服务统一启动或停止；混合状态、标签漂移等无法安全自动回滚。
+fn baseline_error(containers: &[ProbeContainer], image: &str) -> Option<Msg> {
+    let first = containers.first()?;
+    for c in containers {
+        if c.image != image {
+            return Some(msg!(
+                "composeRecreate.drift",
+                "容器使用 {running}，配置指定 {image}。请先手动统一镜像，再更换",
+                running = c.image,
+                image
+            ));
+        }
+        if !docker_run::valid_image_id(&c.image_id)
+            || c.image_id != first.image_id
+            || c.image_id != c.local_id
+            || !matches!(c.container.state.as_str(), "running" | "created" | "exited")
+            || (c.container.state == "running") != (first.container.state == "running")
+        {
+            return Some(msg!(
+                "err.composeRecreate.serviceMismatch",
+                "服务 {service} 的镜像标签、镜像 ID、容器数或状态与预期不符，或无法核实",
+                service = c.service
+            ));
+        }
+    }
+    None
 }
 
 /// 在配置文件里找服务的 image 那一行，返回所在文件的序号；不能更换时返回原因。
@@ -1375,8 +1503,12 @@ fn find_service_image(
     let (i, found) = compose::find_in_files(texts, service);
     let file = &files[i];
     match found {
-        Found::Image(line) => match effective.filter(|e| *e != line.value) {
-            None => Ok((i, line)),
+        Found::Image(line) => match effective {
+            None => Err(msg!(
+                "err.composeRecreate.configMismatch",
+                "无法确认合并后的 Compose 配置与预期一致，已停止自动部署"
+            )),
+            Some(effective) if effective == line.value => Ok((i, line)),
             Some(effective) => Err(msg!(
                 "err.composeRecreate.overridden",
                 "服务 {service} 实际使用的镜像是 {effective}，不是 {file} 里写的 {image}，可能被其他配置覆盖，请手动编辑",
@@ -1591,6 +1723,15 @@ fn tag_of(image: &str) -> &str {
     match image.rfind(':') {
         Some(i) if !image[i + 1..].contains('/') => &image[i + 1..],
         _ => "latest",
+    }
+}
+
+fn same_tag(a: &str, b: &str) -> bool {
+    match (ImageName::parse(a), ImageName::parse(b)) {
+        (Some(x), Some(y)) => {
+            x.registry == y.registry && x.path == y.path && tag_of(a) == tag_of(b)
+        }
+        _ => false,
     }
 }
 
@@ -2172,7 +2313,7 @@ mod tests {
             &["/srv/.env".into()],
         );
         assert!(s.contains("--filter 'label=com.docker.compose.project=site'"));
-        assert!(s.contains("{{.Label \"com.docker.compose.service\"}}"));
+        assert!(s.contains("{{index .Config.Labels \"com.docker.compose.service\"}} {{.Image}}"));
         assert!(s.contains("if o=$(sudo -n cat -- '/srv/a b.yml' 2>&1); then echo '#rc-1 file'"));
         let args = "'-p' 'site' '--project-directory' '/srv' '-f' '/srv/a b.yml' '--env-file' '/srv/.env' config ;;";
         assert!(
@@ -2182,9 +2323,12 @@ mod tests {
             "参数和 up 相同"
         );
 
-        let out = "#rc-1 tool\nv2\n#rc-1 containers\nabc site-web-1 running nginx:1.25 web\ndef site-db-1 exited postgres:16 db\nxyz no-service running x \n\
-#rc-1 file\nservices:\n  web:\n    image: nginx:1.25\r\n#rc-1 file\n#rc-1 file x\n#rc-1 error\ncat: x: Permission denied\n#rc-1 config\nservices: {}\n#rc-1 warn\nWARNING: x\n";
+        let out = "#rc-1 tool\nv2\n#rc-1 containers\nabc /site-web-1 running nginx:1.25 web old new\ndef /site-db-1 exited postgres:16 db pg pg\nxyz no-service running x \n\
+#rc-1 file\nservices:\n  web:\n    image: nginx:1.25\r\n#rc-1 file\n#rc-1 file x\n#rc-1 error\ncat: x: Permission denied\n#rc-1 config\nservices: {}\n#rc-1 verified\n#rc-1 warn\nWARNING: x\n";
         let p = parse_probe(out, tag);
+        assert!(p.verified);
+        assert_eq!(p.containers[0].image_id, "old");
+        assert_eq!(p.containers[0].local_id, "new");
         assert_eq!(p.tool, Some(Tool::V2));
         assert_eq!(p.containers.len(), 2, "没有服务标签的容器不算");
         let db = &p.containers[1];
@@ -2221,12 +2365,42 @@ mod tests {
         let text = "services:\n  web:\n    image: nginx:1.25\n";
         let files = ["/srv/compose.yaml".to_string()];
         let find = |effective| find_service_image(&[text], &files, "web", effective);
-        assert!(find(None).is_ok(), "读不到合并后的配置时照常");
+        assert!(find(None).is_err(), "读不到合并后的配置时不能自动更换");
         assert!(find(Some("nginx:1.25")).is_ok());
         assert_eq!(
             find(Some("nginx:1.26")).unwrap_err().i18n,
             "err.composeRecreate.overridden"
         );
+    }
+
+    #[test]
+    fn compose_requires_a_reproducible_baseline() {
+        let id = format!("sha256:{}", "a".repeat(64));
+        let mut p = parse_probe(
+            &format!(
+                "#r containers\na a running nginx web {id} {id}\nb b running nginx web {id} {id}\n"
+            ),
+            "#r",
+        );
+        let c = &mut p.containers;
+        assert_eq!(c.len(), 2);
+        assert!(baseline_error(c, "nginx").is_none());
+        assert_eq!(
+            baseline_error(c, "nginx:1.26").unwrap().i18n,
+            "composeRecreate.drift"
+        );
+        c[1].local_id = format!("sha256:{}", "b".repeat(64));
+        assert!(baseline_error(c, "nginx").is_some(), "标签移动");
+        c[1].image_id = c[1].local_id.clone();
+        assert!(baseline_error(c, "nginx").is_some(), "副本镜像不一致");
+        c[1].image_id = id.clone();
+        c[1].local_id = id;
+        for state in ["exited", "paused", "dead", "restarting"] {
+            c[1].container.state = state.into();
+            assert!(baseline_error(c, "nginx").is_some(), "{state}");
+        }
+        assert!(same_tag("nginx", "docker.io/library/nginx:latest"));
+        assert!(!same_tag("nginx", "nginx:1.26"));
     }
 
     #[test]
@@ -2465,6 +2639,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(TransferEvent::Failed {
+                error: None,
                 reason: vec!["x".into()]
             })
             .unwrap(),

@@ -35,7 +35,7 @@ function useDebounced(value: string, ms: number) {
 function failReason(task: TransferTask) {
   const end = task.end;
   if (end?.type === "disconnected") return tm(end.error);
-  if (end?.type === "failed") return end.reason.at(-1) ?? t(task.kind === "pull" ? "pull.failed" : "push.failed");
+  if (end?.type === "failed") return end.error ? tm(end.error) : end.reason.at(-1) ?? t(task.kind === "pull" ? "pull.failed" : "push.failed");
   return "";
 }
 
@@ -286,12 +286,12 @@ function LoginStatus({ host, logins }: { host: string; logins: string[] | null |
  * 镜像页的“推送镜像”，分两页：推送到原来的仓库，只改版本号；推送到其他仓库（如从 Docker Hub 拉的镜像推到 GitHub），
  * 名称默认是镜像名，由用户补上仓库地址和命名空间。source 是要推送的镜像（名称:版本）。
  */
-export function PushDialog({ source, ...props }: Props & { source: string | null }) {
+export function PushDialog({ source, ...props }: Props & { source: { name: string; id: string } | null }) {
   if (!source) return null;
-  return <PushForm key={source} source={source} {...props} />;
+  return <PushForm key={`${source.name}:${source.id}`} source={source.name} sourceId={source.id} {...props} />;
 }
 
-function PushForm({ source, tabKey, connId, sudo, onClose }: Props & { source: string }) {
+function PushForm({ source, sourceId, tabKey, connId, sudo, onClose }: Props & { source: string; sourceId: string }) {
   const { t } = useI18n();
   const notify = useNotify();
   const { submitting, error, submit } = useSubmit(onClose);
@@ -310,7 +310,7 @@ function PushForm({ source, tabKey, connId, sudo, onClose }: Props & { source: s
   const valid = validImageRef(target);
   const ok = valid && !missingNamespace;
   const docker = sudo ? "sudo docker" : "docker";
-  const preview = [...(target !== source ? [`${docker} tag ${shellQuote(source)} ${shellQuote(target)}`] : []), `${docker} push ${shellQuote(target)}`].join("\n");
+  const preview = [...(target !== source ? [`${docker} tag ${shellQuote(sourceId)} ${shellQuote(target)}`] : []), `${docker} push ${shellQuote(target)}`].join("\n");
 
   // 默认的镜像名还没改时只显示说明，改过之后再提示缺少命名空间。
   const fieldError = !valid ? t("recreate.imageInvalid") : missingNamespace && repo !== defaultName ? t("push.needNamespace", { registry: registryLabel(host) }) : undefined;
@@ -322,12 +322,13 @@ function PushForm({ source, tabKey, connId, sudo, onClose }: Props & { source: s
       ok={ok}
       submitting={submitting}
       error={error}
-      onSubmit={() => ok && submit(() => startPush({ tabKey, connId, sudo, source, target, onEnd: notify }))}
+      onSubmit={() => ok && submit(() => startPush({ tabKey, connId, sudo, source, sourceId, target, onEnd: notify }))}
       onClose={onClose}
     >
       <p className="text-xs leading-relaxed text-muted">{t("push.notice")}</p>
       <p className="min-w-0 text-sm break-all">
         <span className="text-muted">{t("push.source")}</span> <span className="font-mono text-[13px] select-text">{source}</span>
+        <span className="ml-2 font-mono text-xs text-muted select-text" title={sourceId}>{sourceId.replace(/^sha256:/, "").slice(0, 12)}</span>
       </p>
       <Segmented<PushMode>
         className="self-start"
@@ -393,7 +394,7 @@ function TransferRow({ task }: { task: TransferTask }) {
         : p && p.total > 0
           ? t("recreate.layers", { done: p.done, total: p.total })
           : t(push ? "push.pushing" : "pull.pulling");
-  const reason = task.end?.type === "failed" ? task.end.reason.slice(-2).join("\n") : task.end?.type === "disconnected" ? tm(task.end.error) : "";
+  const reason = task.end?.type === "failed" && !task.end.error ? task.end.reason.slice(-2).join("\n") : failReason(task);
   const name = push && task.source && task.source !== task.image ? `${task.source} → ${task.image}` : task.image;
   return (
     <div className="flex flex-col gap-1 px-4 py-2">

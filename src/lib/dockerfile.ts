@@ -9,11 +9,11 @@ export const isDockerfile = (name: string) => name.toLowerCase().includes("docke
 
 const ARG_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-/** 按空白拆开 ARG 后面的内容，引号里的空白不拆，并去掉引号；双引号里可以用反斜杠转义。 */
+/** 按引号外的空白分词，同时保留原文以区分 <<'EOF' 和 '<<EOF'。 */
 function tokens(s: string) {
-  const out: string[] = [];
+  const out: { raw: string; value: string }[] = [];
   let cur = "";
-  let has = false;
+  let start = 0;
   let quote = "";
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
@@ -23,18 +23,32 @@ function tokens(s: string) {
       else cur += c;
     } else if (c === '"' || c === "'") {
       quote = c;
-      has = true;
     } else if (/\s/.test(c)) {
-      if (has) out.push(cur);
+      if (i > start) out.push({ raw: s.slice(start, i), value: cur });
       cur = "";
-      has = false;
+      start = i + 1;
     } else {
       cur += c;
-      has = true;
     }
   }
-  if (has) out.push(cur);
+  if (start < s.length) out.push({ raw: s.slice(start), value: cur });
   return out;
+}
+
+/** 一条指令可以依次带多个内嵌文件，只有 <<- 允许结束符前有制表符。 */
+function heredocs(line: string) {
+  const docs: { tag: string; stripTabs: boolean }[] = [];
+  if (!line.includes("<<") || !/^\s*(?:ONBUILD\s+)?(?:COPY|ADD|RUN)\s/i.test(line)) return docs;
+  const words = tokens(line);
+  for (let i = 0; i < words.length; i++) {
+    const { raw, value } = words[i];
+    if (raw.startsWith("#")) break;
+    const m = /^\d*<<(?!<)(-?)/.exec(raw);
+    if (!m) continue;
+    const tag = (raw === m[0] ? words[++i]?.value : value.slice(m[0].length))?.replace(/^\\/, "");
+    if (tag) docs.push({ tag, stripTabs: !!m[1] });
+  }
+  return docs;
 }
 
 /** 列出 Dockerfile 里声明的全部 ARG，按第一次出现的顺序去重；同名参数只要有一处写了默认值就用它。 */
@@ -50,7 +64,8 @@ export function parseBuildArgs(text: string): BuildArg[] {
 
   const logical: string[] = [];
   let cur: string | null = null;
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     // 注释行整行忽略，末尾的续行符也不算；出现在续行中间时同样跳过。
     if (/^\s*#/.test(line)) continue;
     const trimmed = line.replace(/\s+$/, "");
@@ -59,6 +74,13 @@ export function parseBuildArgs(text: string): BuildArg[] {
     cur = cur === null ? part : `${cur} ${part}`;
     if (!more) {
       logical.push(cur);
+      // 正文不是 Dockerfile 指令，不能先处理其中的注释或续行符。
+      for (const { tag, stripTabs } of heredocs(cur)) {
+        while (++i < lines.length) {
+          const end = stripTabs ? lines[i].replace(/^\t+/, "") : lines[i];
+          if (end === tag) break;
+        }
+      }
       cur = null;
     }
   }
@@ -68,7 +90,7 @@ export function parseBuildArgs(text: string): BuildArg[] {
   for (const line of logical) {
     const m = /^\s*ARG\s+(.+)$/i.exec(line);
     if (!m) continue;
-    for (const tok of tokens(m[1])) {
+    for (const { value: tok } of tokens(m[1])) {
       const eq = tok.indexOf("=");
       const name = eq < 0 ? tok : tok.slice(0, eq);
       if (!ARG_NAME.test(name)) continue;

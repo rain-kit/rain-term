@@ -466,7 +466,7 @@ impl Builder<'_> {
             Some(Proxy::Jump(hops)) => {
                 let mut prev = String::new();
                 for (k, spec) in hops.iter().enumerate() {
-                    prev = self.hop(spec, &prev, k == 0, import_key);
+                    prev = self.hop(spec, prev, k == 0, import_key);
                 }
                 prev
             }
@@ -479,14 +479,26 @@ impl Builder<'_> {
 
     /// 一跳对应的连接 ID，prev 是它的上一跳。第一跳按它自己的配置连（包括它自己的跳板），
     /// 后面的跳要经过 prev；已有的连接对得上就复用，否则补一条。
-    fn hop(&mut self, spec: &str, prev: &str, first: bool, import_key: &mut ImportKey) -> String {
+    fn hop(
+        &mut self,
+        spec: &str,
+        mut prev: String,
+        first: bool,
+        import_key: &mut ImportKey,
+    ) -> String {
         let h = parse_hop(spec);
-        if h.user.is_none()
-            && h.port.is_none()
-            && let Some(i) = self.alias_index(&h.host)
-            && (first || self.own_jump(i, import_key) == prev)
-        {
-            return self.conns[i].id.clone();
+        if let Some(i) = self.alias_index(&h.host) {
+            if self.visiting.contains(&i) {
+                return prev;
+            }
+            if h.user.is_none() && h.port.is_none() {
+                if first || self.own_jump(i, import_key) == prev {
+                    return self.conns[i].id.clone();
+                }
+            } else if first {
+                // 覆盖别名的用户或端口不改变它自己的跳板链。
+                prev = self.own_jump(i, import_key);
+            }
         }
         let r = resolve(self.blocks, &h.host);
         let id = format!("ssh-jump-{}", self.extras.len());
@@ -502,16 +514,11 @@ impl Builder<'_> {
         let ConnParams::Ssh(p) = &c.params else {
             unreachable!()
         };
-        let key = (
-            p.host.to_lowercase(),
-            p.port,
-            p.user.clone(),
-            prev.to_string(),
-        );
+        let key = (p.host.to_lowercase(), p.port, p.user.clone(), prev.clone());
         if let Some(id) = self.extras.get(&key) {
             return id.clone();
         }
-        set_jump(&mut c, prev.to_string());
+        set_jump(&mut c, prev);
         self.extras.insert(key, c.id.clone());
         let id = c.id.clone();
         self.conns.push(c);
@@ -649,6 +656,54 @@ Host legacy
         assert_eq!(jump_of("app"), id("inner"), "已有连接的跳板对得上时直接用");
         assert_eq!(jump_of("legacy"), "", "ProxyCommand 表达不了，跳板留空");
         assert_eq!(conns.len(), 6);
+    }
+
+    #[test]
+    fn jump_overrides_inherit_only_the_first_alias_chain() {
+        let text = "\
+Host app
+    ProxyJump ops@inner
+Host port
+    ProxyJump inner:2200
+Host multi
+    ProxyJump other,ops@inner
+Host inner
+    HostName 10.0.0.2
+    User original
+    Port 2222
+    ProxyJump outer
+Host outer
+    HostName 10.0.0.1
+Host other
+    HostName 10.0.0.3
+";
+        let conns = parse_str(text, &mut no_key).unwrap();
+        let via = |name| {
+            let id = by_name(&conns, name).jump_ref().unwrap();
+            ssh_of(conns.iter().find(|c| c.id == id).unwrap())
+        };
+        let app = via("app");
+        assert_eq!((app.user.as_str(), app.port), ("ops", 2222));
+        assert_eq!(app.jump_id, by_name(&conns, "outer").id);
+        let port = via("port");
+        assert_eq!((port.user.as_str(), port.port), ("original", 2200));
+        assert_eq!(port.jump_id, app.jump_id);
+        assert_eq!(via("multi").jump_id, by_name(&conns, "other").id);
+    }
+
+    #[test]
+    fn cyclic_jump_overrides_stop_at_the_visited_alias() {
+        let conns = parse_str(
+            "Host a\n ProxyJump ops@b\nHost b\n ProxyJump a:2222\n",
+            &mut no_key,
+        )
+        .unwrap();
+        assert!(by_name(&conns, "b").jump_ref().is_none());
+        assert!(by_name(&conns, "ops@b").jump_ref().is_none());
+        assert_eq!(
+            by_name(&conns, "a").jump_ref(),
+            Some(by_name(&conns, "ops@b").id.as_str())
+        );
     }
 
     #[test]

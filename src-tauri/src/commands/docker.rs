@@ -59,6 +59,7 @@ pub async fn docker_push(
     s: S<'_>,
     conn_id: String,
     source: String,
+    source_id: String,
     target: String,
     sudo: bool,
     on_event: Channel<TransferEvent>,
@@ -66,6 +67,7 @@ pub async fn docker_push(
     s.docker.push(
         &conn_id,
         source.trim(),
+        &source_id,
         target.trim(),
         sudo,
         transfer_sink(on_event),

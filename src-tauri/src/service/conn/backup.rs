@@ -9,6 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use chrono::{DateTime, Local};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::digest::{SHA256, digest};
 use ring::pbkdf2;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -19,6 +20,7 @@ use crate::config::{
 };
 use crate::core::ssh::keyfile;
 use crate::error::{self, ApiError, ApiResult};
+use crate::i18n::Param;
 use crate::model::tunnel::Tunnel;
 use crate::model::{Account, AuthType, ConnKind, ConnParams, Connection, SshKey, validate_refs};
 use crate::secrets::random;
@@ -108,6 +110,16 @@ pub struct Counts {
     pub keys: usize,
     pub accounts: usize,
     pub tunnels: usize,
+}
+
+/// 只在当前进程记住已提交的 ID 和数量。重试仍需用密码重新打开同一份备份。
+#[derive(Default)]
+pub(super) struct Progress {
+    counts: Counts,
+    key_ids: HashMap<String, String>,
+    account_ids: Option<HashMap<String, String>>,
+    conn_ids: Option<HashMap<String, String>>,
+    tunnels_saved: bool,
 }
 
 /// 导入的结果。文件里带的工具配置、系统设置和隧道已经校验过，由调用方保存。
@@ -267,9 +279,74 @@ impl ConnService {
         Ok(text)
     }
 
-    /// 导入本应用导出的文件。密钥和用户先导入，连接里对它们的引用随之换成本机的 ID；
-    /// 写入前先检查全部内容，有一项无效时什么都不导入。
+    /// 同一份文件在失败后可重新选择，也可用 resume 明确续传；成功后再导入则按用户意图新增。
+    pub fn import_backup(
+        &self,
+        text: &str,
+        password: &str,
+        resume: Option<&str>,
+        save_tunnels: impl FnOnce(Vec<Tunnel>) -> ApiResult<usize>,
+        save_config: impl FnOnce(Option<ToolsConfig>, Option<Settings>, Option<String>) -> ApiResult<()>,
+    ) -> ApiResult<(Counts, bool)> {
+        let id = B64.encode(digest(&SHA256, text.as_bytes()));
+        // 锁覆盖整次导入，避免两次重试同时执行尚未提交的步骤。
+        let mut pending = self.pending_imports.lock().unwrap();
+        if resume.is_some_and(|r| r != id || !pending.contains_key(r)) {
+            return Err(error::IMPORT_FAILED.msg(msg!(
+                "backup.resumeUnavailable",
+                "备份文件已改变或导入已完成，无法继续。请核对已导入的内容。"
+            )));
+        }
+        let mut progress = pending.remove(&id).unwrap_or_default();
+        let result = self
+            .import_parts(text, password, &mut progress)
+            .and_then(|r| {
+                if !progress.tunnels_saved {
+                    progress.counts.tunnels = save_tunnels(r.tunnels)?;
+                    progress.tunnels_saved = true;
+                }
+                let settings = r.tools.is_some() || r.settings.is_some();
+                if settings {
+                    save_config(r.tools, r.settings, r.proxy_pass)?;
+                }
+                Ok((progress.counts, settings))
+            });
+        let counts = progress.counts;
+        match result {
+            Err(e) if counts != Counts::default() => {
+                pending.insert(id.clone(), progress);
+                if e.code == error::IMPORT_WRONG_PASSWORD.0 {
+                    return Err(e);
+                }
+                let mut msg = msg!(
+                    "backup.partial",
+                    "已导入 {connections} 个连接、{keys} 个密钥、{accounts} 个用户、{tunnels} 条隧道。退出应用前可重试未完成的部分。失败原因：{reason}",
+                    connections = counts.connections,
+                    keys = counts.keys,
+                    accounts = counts.accounts,
+                    tunnels = counts.tunnels,
+                    reason = e.msg
+                );
+                msg.params.insert("resume", Param::Text(id));
+                Err(error::IMPORT_FAILED.msg(msg))
+            }
+            other => other,
+        }
+    }
+
+    /// 仅导入连接相关数据，隧道和设置交给调用方。
     pub fn import(&self, text: &str, password: &str) -> ApiResult<Imported> {
+        self.import_parts(text, password, &mut Progress::default())
+    }
+
+    /// 密钥和用户先导入，连接里对它们的引用随之换成本机的 ID；
+    /// 写入前先检查全部内容，有一项无效时什么都不导入。
+    fn import_parts(
+        &self,
+        text: &str,
+        password: &str,
+        progress: &mut Progress,
+    ) -> ApiResult<Imported> {
         let mut file = parse(text)?;
         let mut cfg = AppConfig {
             tools: file.tools.clone().unwrap_or_default(),
@@ -356,61 +433,77 @@ impl ConnService {
             &mut payload,
         )?;
 
-        let mut counts = Counts::default();
-        let mut key_ids: HashMap<String, String> = HashMap::new();
+        let counts = &mut progress.counts;
+        let key_ids = &mut progress.key_ids;
         for (k, s) in file.keys.iter().zip(key_secrets) {
+            if key_ids.contains_key(&k.id) {
+                continue;
+            }
             let (saved, existed) = self.keys.add(&k.name, &s.private_key, &s.passphrase)?;
             if !existed {
                 counts.keys += 1;
             }
             key_ids.insert(k.id.clone(), saved.id);
         }
-        let accounts = file
-            .accounts
-            .into_iter()
-            .map(|mut a| {
-                if let Some(id) = key_ids.get(&a.key_id) {
-                    a.key_id = id.clone();
-                }
-                let password = payload.accounts.remove(&a.id).unwrap_or_default();
-                (a, password)
-            })
-            .collect();
-        let (account_ids, added) = self.accounts.import(accounts)?;
-        counts.accounts = added;
+        let account_ids = match &progress.account_ids {
+            Some(ids) => ids,
+            None => {
+                let accounts = file
+                    .accounts
+                    .into_iter()
+                    .map(|mut a| {
+                        if let Some(id) = key_ids.get(&a.key_id) {
+                            a.key_id = id.clone();
+                        }
+                        let password = payload.accounts.remove(&a.id).unwrap_or_default();
+                        (a, password)
+                    })
+                    .collect();
+                let (ids, added) = self.accounts.import(accounts)?;
+                counts.accounts = added;
+                progress.account_ids.insert(ids)
+            }
+        };
 
-        let mut conns = file.connections;
-        for c in &mut conns {
-            let account = c.account_ref_mut();
-            if let Some(id) = account_ids.get(account.as_str()) {
-                *account = id.clone();
+        if progress.conn_ids.is_none() && !file.connections.is_empty() {
+            let mut conns = file.connections;
+            for c in &mut conns {
+                let account = c.account_ref_mut();
+                if let Some(id) = account_ids.get(account.as_str()) {
+                    *account = id.clone();
+                }
+                if let ConnParams::Ssh(p) = &mut c.params
+                    && let Some(id) = key_ids.get(&p.key_id)
+                {
+                    p.key_id = id.clone();
+                }
+                if let Some(password) = payload.connections.remove(&c.id) {
+                    *c.password_mut() = password;
+                }
             }
-            if let ConnParams::Ssh(p) = &mut c.params
-                && let Some(id) = key_ids.get(&p.key_id)
-            {
-                p.key_id = id.clone();
-            }
-            if let Some(password) = payload.connections.remove(&c.id) {
-                *c.password_mut() = password;
-            }
-        }
-        let mut tunnels = tunnels;
-        if !conns.is_empty() {
             let (count, conn_ids) = self.commit_import_ids(conns, ImportSource::Rain)?;
             counts.connections = count;
+            progress.conn_ids = Some(conn_ids);
+        }
+        let mut tunnels = tunnels;
+        if let Some(conn_ids) = &progress.conn_ids {
             for t in &mut tunnels {
                 t.conn_id = conn_ids.get(&t.conn_id).cloned().unwrap_or_default();
             }
         }
         tunnels.retain(|t| !t.conn_id.is_empty());
-        info!(keys = counts.keys, accounts = counts.accounts, "导入完成");
+        info!(
+            keys = counts.keys,
+            accounts = counts.accounts,
+            "连接数据已导入"
+        );
         let proxy_pass = file
             .settings
             .as_ref()
             .and_then(|s| s.proxy.as_ref())
             .map(|_| std::mem::take(&mut payload.proxy));
         Ok(Imported {
-            counts,
+            counts: *counts,
             tools: file.tools,
             settings: file.settings,
             tunnels,
@@ -672,6 +765,197 @@ mod tests {
         );
         assert_eq!(dst.svc.accounts.list().unwrap().len(), 2);
         assert_eq!(dst.svc.keys.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retry_after_tunnel_and_settings_failures_keeps_committed_rows() {
+        use crate::model::tunnel::TunnelType;
+        use crate::model::tunnel::tests::tunnel;
+
+        let src = fixture();
+        let a = create(&src.svc, ssh("a", "")).conn;
+        let mut t = tunnel(TunnelType::Dynamic, &a.id);
+        t.id = "t1".into();
+        t.proxy_user = "user".into();
+        t.proxy_pass = "tunnel-secret".into();
+        let mut cfg = AppConfig::default();
+        cfg.ui.theme = "dark".into();
+        let (text, expected) = src.svc.export(&[], &cfg, "p", vec![t]).unwrap();
+        let dst = fixture();
+        let svc = &dst.svc;
+        let first = svc
+            .import_backup(
+                &text,
+                "p",
+                None,
+                |_| Err(error::TUNNEL_FILE_IO.err()),
+                |_, _, _| panic!("隧道失败后不改设置"),
+            )
+            .unwrap_err();
+        assert_eq!(first.msg.i18n, "backup.partial");
+        assert_eq!(first.msg.params["connections"].to_string(), "1");
+        assert_eq!(first.msg.params["tunnels"].to_string(), "0");
+        let retry = first.msg.params["resume"].to_string();
+        let id = svc.list().unwrap()[0].conn.id.clone();
+        assert_ne!(id, a.id);
+        create(svc, ssh("unrelated", ""));
+
+        // 原路径换了文件，或重试时密码错误，都不能提交新数据或丢掉原进度。
+        let reject = |text: &str, password: &str| {
+            svc.import_backup(
+                text,
+                password,
+                Some(&retry),
+                |_| unreachable!(),
+                |_, _, _| unreachable!(),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            reject(&format!("{text}\n"), "p").msg.i18n,
+            "backup.resumeUnavailable"
+        );
+        assert_eq!(reject(&text, "wrong").code, error::IMPORT_WRONG_PASSWORD.0);
+
+        let mut saved = Vec::new();
+        let second = svc
+            .import_backup(
+                &text,
+                "p",
+                Some(&retry),
+                |tunnels| {
+                    saved.extend(tunnels);
+                    Ok(saved.len())
+                },
+                |_, _, _| Err(error::SERVICE_ERROR.cause("write failed")),
+            )
+            .unwrap_err();
+        assert_eq!(second.msg.params["tunnels"].to_string(), "1");
+        assert!(second.msg.text().contains("write failed"));
+        assert!(
+            !serde_json::to_string(&second)
+                .unwrap()
+                .contains("tunnel-secret")
+        );
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].conn_id, id);
+        assert_eq!(saved[0].proxy_pass, "tunnel-secret");
+
+        // 关闭对话框后重新选择原文件，也只重试设置。
+        let result = svc
+            .import_backup(
+                &text,
+                "p",
+                None,
+                |_| panic!("不能重复导入隧道"),
+                |_, settings, _| {
+                    assert_eq!(settings.unwrap().ui.theme, "dark");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(result, (expected, true));
+        assert_eq!(reject(&text, "p").msg.i18n, "backup.resumeUnavailable");
+        assert_eq!(svc.list().unwrap().len(), 2);
+        assert_eq!(svc.get(&id).unwrap().conn.name, "a");
+        // 成功后主动再导入仍然新增。
+        svc.import_backup(&text, "p", None, |t| Ok(t.len()), |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(svc.list().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn retry_after_config_io_failure_preserves_connection_and_tunnel_ids() {
+        use crate::config;
+        use crate::model::tunnel::TunnelType;
+        use crate::model::tunnel::tests::tunnel;
+        use crate::service::tunnel::TunnelService;
+        use crate::store::TunnelStore;
+
+        let src = fixture();
+        let conn = create(&src.svc, ssh("a", "")).conn;
+        let mut cfg = AppConfig::default();
+        cfg.ui.theme = "dark".into();
+        let (text, counts) = src
+            .svc
+            .export(&[], &cfg, "p", vec![tunnel(TunnelType::Dynamic, &conn.id)])
+            .unwrap();
+        let dst = fixture();
+        let tunnels = TunnelService::new(
+            TunnelStore::new(dst.dir.join("tunnels.json")),
+            dst.svc.clone(),
+            dst.svc.events.clone(),
+            Default::default(),
+        );
+        let import = |resume: Option<&str>| {
+            dst.svc.import_backup(
+                &text,
+                "p",
+                resume,
+                |list| tunnels.import(list),
+                |_, settings, _| {
+                    let cfg = AppConfig {
+                        ui: settings.unwrap().ui,
+                        ..Default::default()
+                    };
+                    config::save(&dst.dir, &cfg).map_err(|e| error::SETTING_SAVE_FAILED.cause(e))
+                },
+            )
+        };
+
+        // 用目录占住配置文件路径，让真实写盘在连接和隧道保存之后失败。
+        let path = config::config_file(&dst.dir);
+        std::fs::create_dir_all(&path).unwrap();
+        let err = import(None).unwrap_err();
+        assert_eq!(err.msg.i18n, "backup.partial");
+        let resume = err.msg.params["resume"].to_string();
+        let before = tunnels.export().unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].conn_id, dst.svc.list().unwrap()[0].conn.id);
+
+        std::fs::remove_dir(path).unwrap();
+        assert_eq!(import(Some(&resume)).unwrap(), (counts, true));
+        assert_eq!(config::load(&dst.dir).unwrap().ui.theme, "dark");
+        let conns = dst.svc.list().unwrap();
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0].conn.id, before[0].conn_id);
+        let after = tunnels.export().unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, before[0].id);
+        assert_eq!(after[0].conn_id, before[0].conn_id);
+    }
+
+    #[test]
+    fn retry_after_connection_write_failure_keeps_key_and_account_mappings() {
+        let src = fixture();
+        sample(&src);
+        let (text, expected) = src
+            .svc
+            .export(&[], &AppConfig::default(), "p", vec![])
+            .unwrap();
+        let dst = fixture();
+        let blocked = dst.dir.join("connections.json");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let import = || {
+            dst.svc
+                .import_backup(&text, "p", None, |t| Ok(t.len()), |_, _, _| Ok(()))
+        };
+        let failure = import().unwrap_err();
+        assert_eq!(failure.msg.params["keys"].to_string(), "1");
+        assert_eq!(failure.msg.params["accounts"].to_string(), "2");
+        assert_eq!(failure.msg.params["connections"].to_string(), "0");
+        std::fs::remove_dir(blocked).unwrap();
+        assert_eq!(import().unwrap(), (expected, true));
+        assert_eq!(dst.svc.keys.list().unwrap().len(), 1);
+        assert_eq!(dst.svc.accounts.list().unwrap().len(), 2);
+        let list = dst.svc.list().unwrap();
+        let resolve = |name| {
+            dst.svc
+                .resolve(&list.iter().find(|v| v.conn.name == name).unwrap().conn.id)
+                .unwrap()
+        };
+        assert_eq!(ssh_of(&resolve("b")).password, "apw");
+        assert_eq!(ssh_of(&resolve("k")).key_passphrase, "kp");
     }
 
     #[test]

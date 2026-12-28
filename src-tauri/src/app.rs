@@ -47,7 +47,7 @@ pub struct AppState {
     pub monitor: Arc<MonitorService>,
     pub docker: Arc<DockerService>,
     pub tunnels: Arc<TunnelService>,
-    pub traffic: TrafficService,
+    pub traffic: Arc<TrafficService>,
     pub workspace: WorkspaceService,
     pub updater: Updater,
 }
@@ -109,13 +109,16 @@ pub fn setup(
         sink.clone(),
     ));
     conns.proxy().set_config(cfg.proxy.clone());
-    let tunnels = TunnelService::new(
+    let traffic = Arc::new(TrafficService::new(UsageStore::open(
+        data_dir.join("tunnel_traffic.json"),
+    )));
+    let tunnels = TunnelService::with_traffic(
         TunnelStore::new(data_dir.join("tunnels.json")),
         conns.clone(),
         sink,
         Tuning::default(),
+        Some(traffic.clone()),
     );
-    let traffic = TrafficService::new(UsageStore::open(data_dir.join("tunnel_traffic.json")));
     let keys = conns.keys().clone();
     let accounts = conns.accounts().clone();
     let pool = ClientPool::new(conns.clone());
@@ -174,21 +177,17 @@ pub fn setup(
     Ok(())
 }
 
-/// 每秒采样一次隧道流量。只在有隧道运行时推送，最后一条停止后再推一次清零。
+/// 每秒采样一次，最后一条停止后继续推送一个完整的图表窗口，再停止空闲推送。
 fn spawn_traffic(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut was_running = false;
         for n in 1u64.. {
             tick.tick().await;
             let st = app.state::<AppState>();
-            let running = st.tunnels.snapshot_running();
-            let tr = st.traffic.sample(&running);
-            if !running.is_empty() || was_running {
+            if let Some(tr) = st.traffic.sample() {
                 let _ = app.emit(events::TUNNEL_TRAFFIC, tr);
             }
-            was_running = !running.is_empty();
             if n % USAGE_SAVE_SECS == 0 {
                 st.traffic.save_usage();
             }
@@ -203,6 +202,10 @@ pub fn on_run_event(app: &AppHandle, ev: RunEvent) {
         RunEvent::ExitRequested {
             code: None, api, ..
         } => {
+            if window::request_close(app, window::CloseAction::Quit) {
+                api.prevent_exit();
+                return;
+            }
             let to_tray = window::take_closed_by_minimize()
                 || app
                     .state::<AppState>()

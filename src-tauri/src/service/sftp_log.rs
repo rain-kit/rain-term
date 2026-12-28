@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::client::fs::File;
+use russh_sftp::client::fs::{File, Metadata};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,9 @@ const MAX_BACK: u64 = 4 * 1024 * 1024;
 const MAX_READ: u64 = 8 * 1024 * 1024;
 /// 打开时最多显示的最近行数，和前端最多保留的行数一致。
 const MAX_TAIL: u32 = 5000;
+/// SFTP v3 不提供 inode，等长且修改时间相同时，每隔几次空闲轮询按路径核对已读末尾。
+const SAMPLE_SIZE: usize = 4096;
+const SAMPLE_INTERVAL: u8 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +75,8 @@ pub struct Follower {
     file: Option<File>,
     /// 下次从这里读。
     offset: u64,
+    sample: Vec<u8>,
+    sample_wait: u8,
     batch: Batch,
     /// 从行中间开始读，第一个换行之前的内容丢掉。
     mid_line: bool,
@@ -106,11 +111,13 @@ impl Follower {
             path: path.to_string(),
             file: Some(file),
             offset: 0,
+            sample: Vec::new(),
+            sample_wait: 0,
             batch: Batch::default(),
             mid_line: false,
             sink,
         };
-        let size = f.handle_size().await.map_err(fail)?;
+        let size = f.handle_meta().await.map_err(fail)?.len();
         let tail = tail.clamp(1, MAX_TAIL) as usize;
         let mut start = size;
         let mut buf: Vec<u8> = Vec::new();
@@ -141,7 +148,7 @@ impl Follower {
             )));
         }
         f.batch.feed(false, data);
-        f.offset = start + buf.len() as u64;
+        f.advance(start, &buf);
         Ok(f)
     }
 
@@ -184,41 +191,46 @@ impl Follower {
             }
             self.restart(ResetReason::Recreated).await?
         } else {
-            // 先查句柄再查路径：同一个文件在两次查询之间只会变长，路径反而更短说明已经换成了另一个文件。
-            let handle = self.handle_size().await?;
+            let mut handle = self.handle_meta().await?;
             let path = match self.sftp.metadata(self.path.as_str()).await {
-                Ok(m) => Some(m.len()),
-                Err(e) if is_not_found(&e) => None,
-                Err(e) => return Err(sftp_err(&self.path, &e)),
-            };
-            match path.map(|p| change(self.offset, handle, p)) {
-                None => {
-                    self.read_to(handle).await?;
+                Ok(m) => m,
+                Err(e) if is_not_found(&e) => {
+                    self.read_to(handle.len()).await?;
                     self.batch.finish();
                     self.close_file().await;
                     self.emit(FileLogEvent::Missing);
                     return Ok(());
                 }
-                Some(Change::None) => false,
-                Some(Change::Grew) => self.read_to(handle).await?,
-                Some(Change::Truncated) => {
+                Err(e) => return Err(sftp_err(&self.path, &e)),
+            };
+            // 路径更长可能只是两次查询之间又有追加。再查一次句柄，正常追加时长度应已追上。
+            let before = handle.len();
+            if path.len() > before || (path.len() == before && different_mtime(&path, &handle)) {
+                handle = self.handle_meta().await?;
+            }
+            let mut state = change(self.offset, before, path.len(), handle.len());
+            if (path.len() == handle.len() && different_mtime(&path, &handle))
+                || (state == Change::None && self.sample_changed().await?)
+            {
+                state = Change::Replaced;
+            }
+            match state {
+                Change::None => false,
+                Change::Grew => self.read_to(handle.len()).await?,
+                Change::Truncated => {
                     self.batch.finish();
-                    self.offset = 0;
-                    self.mid_line = false;
-                    self.emit(FileLogEvent::Reset {
-                        reason: ResetReason::Truncated,
-                    });
-                    self.read_to(handle).await?
+                    self.reset(ResetReason::Truncated);
+                    self.read_to(handle.len()).await?
                 }
-                Some(Change::Replaced) => {
-                    self.read_to(handle).await?;
+                Change::Replaced => {
+                    self.read_to(handle.len()).await?;
                     self.restart(ResetReason::Replaced).await?
                 }
             }
         };
         // 一段时间没有新内容时，最后没有换行的半行也显示出来。
         if !got {
-            self.batch.finish();
+            self.batch.idle();
         }
         Ok(())
     }
@@ -235,11 +247,49 @@ impl Follower {
             }
             Err(e) => return Err(sftp_err(&self.path, &e)),
         }
+        self.reset(reason);
+        let end = self.handle_meta().await?.len();
+        self.read_to(end).await
+    }
+
+    fn reset(&mut self, reason: ResetReason) {
         self.offset = 0;
+        self.sample.clear();
+        self.sample_wait = 0;
         self.mid_line = false;
         self.emit(FileLogEvent::Reset { reason });
-        let end = self.handle_size().await?;
-        self.read_to(end).await
+    }
+
+    /// 从已经读到的内容更新样本，小块追加也保留此前的末尾。
+    fn advance(&mut self, from: u64, buf: &[u8]) {
+        let tail = &buf[buf.len().saturating_sub(SAMPLE_SIZE)..];
+        let keep = if from == self.offset {
+            SAMPLE_SIZE - tail.len()
+        } else {
+            0
+        };
+        self.sample.drain(..self.sample.len().saturating_sub(keep));
+        self.sample.extend_from_slice(tail);
+        self.offset = from + buf.len() as u64;
+    }
+
+    async fn sample_changed(&mut self) -> Result<bool, Msg> {
+        if self.sample.is_empty() {
+            return Ok(false);
+        }
+        if self.sample_wait > 0 {
+            self.sample_wait -= 1;
+            return Ok(false);
+        }
+        self.sample_wait = SAMPLE_INTERVAL - 1;
+        let mut file = match self.sftp.open(self.path.as_str()).await {
+            Ok(f) => f,
+            Err(e) if is_not_found(&e) => return Ok(true),
+            Err(e) => return Err(sftp_err(&self.path, &e)),
+        };
+        let len = self.sample.len() as u64;
+        let buf = read_range(&self.path, &mut file, self.offset - len, len).await?;
+        Ok(buf != self.sample)
     }
 
     /// 读到 end；落后太多时跳到末尾附近。返回是否读到了内容。
@@ -254,7 +304,7 @@ impl Follower {
             self.emit(FileLogEvent::Skipped { bytes: skipped });
         }
         let buf = self.read_range(from, end - from).await?;
-        self.offset = from + buf.len() as u64;
+        self.advance(from, &buf);
         let data = if self.mid_line {
             match buf.iter().position(|&b| b == b'\n') {
                 Some(i) => {
@@ -271,30 +321,16 @@ impl Follower {
     }
 
     async fn read_range(&mut self, offset: u64, len: u64) -> Result<Vec<u8>, Msg> {
-        let path = &self.path;
-        let read_err =
-            |e: std::io::Error| on_path(path, msg!("err.sftp.read", "读取失败").with_cause(e));
         let Some(file) = self.file.as_mut() else {
             return Ok(Vec::new());
         };
-        // 读到过结尾后句柄会一直报告结尾，seek 才会清掉这个状态。
-        file.seek(SeekFrom::Start(offset)).await.map_err(read_err)?;
-        let mut buf = Vec::new();
-        file.take(len)
-            .read_to_end(&mut buf)
-            .await
-            .map_err(read_err)?;
-        Ok(buf)
+        read_range(&self.path, file, offset, len).await
     }
 
-    async fn handle_size(&self) -> Result<u64, Msg> {
+    async fn handle_meta(&self) -> Result<Metadata, Msg> {
         match &self.file {
-            Some(f) => f
-                .metadata()
-                .await
-                .map(|m| m.len())
-                .map_err(|e| sftp_err(&self.path, &e)),
-            None => Ok(0),
+            Some(f) => f.metadata().await.map_err(|e| sftp_err(&self.path, &e)),
+            None => Ok(Metadata::default()),
         }
     }
 
@@ -316,6 +352,19 @@ impl Follower {
             (self.sink)(FileLogEvent::Lines { lines });
         }
     }
+}
+
+async fn read_range(path: &str, file: &mut File, offset: u64, len: u64) -> Result<Vec<u8>, Msg> {
+    let read_err =
+        |e: std::io::Error| on_path(path, msg!("err.sftp.read", "读取失败").with_cause(e));
+    // 读到过结尾后句柄会一直报告结尾，seek 才会清掉这个状态。
+    file.seek(SeekFrom::Start(offset)).await.map_err(read_err)?;
+    let mut buf = Vec::new();
+    file.take(len)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(read_err)?;
+    Ok(buf)
 }
 
 fn sftp_err(path: &str, e: &SftpError) -> Msg {
@@ -357,9 +406,13 @@ enum Change {
     Replaced,
 }
 
-/// handle 是已打开的句柄当前的大小，path 是随后按路径查到的大小，offset 是已经读到的位置。
-fn change(offset: u64, handle: u64, path: u64) -> Change {
-    if path < handle {
+fn different_mtime(path: &Metadata, handle: &Metadata) -> bool {
+    matches!((path.mtime, handle.mtime), (Some(p), Some(h)) if p != h)
+}
+
+/// 同一文件只追加时，按路径查得的长度应在前后两次查询句柄的长度之间。
+fn change(offset: u64, before: u64, path: u64, handle: u64) -> Change {
+    if path < before || path > handle {
         Change::Replaced
     } else if handle < offset {
         Change::Truncated
@@ -379,6 +432,11 @@ fn read_from(offset: u64, end: u64) -> (u64, u64) {
         (offset, 0)
     }
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../tests/common/sftp_fs.rs"]
+mod sftp_fs;
 
 #[cfg(test)]
 mod tests {
@@ -412,13 +470,92 @@ mod tests {
 
     #[test]
     fn detects_changes() {
-        assert_eq!(change(100, 100, 100), Change::None);
-        assert_eq!(change(100, 150, 150), Change::Grew);
-        assert_eq!(change(100, 150, 180), Change::Grew, "两次查询之间又写入了");
-        assert_eq!(change(100, 20, 20), Change::Truncated);
-        assert_eq!(change(100, 0, 0), Change::Truncated, "被清空");
-        assert_eq!(change(100, 120, 10), Change::Replaced, "轮转后新文件更小");
-        assert_eq!(change(100, 100, 0), Change::Replaced);
+        assert_eq!(change(100, 100, 100, 100), Change::None);
+        assert_eq!(change(100, 150, 150, 150), Change::Grew);
+        assert_eq!(change(100, 100, 150, 150), Change::Grew, "查询之间有追加");
+        assert_eq!(change(100, 150, 180, 200), Change::Grew, "持续追加");
+        assert_eq!(change(100, 20, 20, 20), Change::Truncated);
+        assert_eq!(change(100, 0, 0, 0), Change::Truncated, "被清空");
+        assert_eq!(change(100, 120, 10, 120), Change::Replaced, "新文件更小");
+        assert_eq!(change(100, 100, 150, 100), Change::Replaced, "新文件更大");
+    }
+
+    #[tokio::test]
+    async fn follows_rotations_and_only_emits_appends_once() {
+        use std::fs;
+        use std::io::Write;
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("rt-log-{}", crate::util::new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.log");
+        fs::write(&path, "a\nb\n").unwrap();
+        let (client, server) = tokio::io::duplex(65536);
+        let fs = sftp_fs::FakeFs::new(dir.clone(), Default::default());
+        russh_sftp::server::run(server, fs).await;
+        let sftp = Arc::new(SftpSession::new(client).await.unwrap());
+        let (tx, rx) = mpsc::channel();
+        let sink = Box::new(move |ev| tx.send(ev).unwrap());
+        let mut f = Follower::open(sftp, "/app.log", 1, sink).await.unwrap();
+        let lines = |text: &str| FileLogEvent::Lines {
+            lines: text
+                .lines()
+                .map(|s| LogLine {
+                    text: s.into(),
+                    err: false,
+                })
+                .collect(),
+        };
+        f.flush();
+        assert_eq!(rx.try_recv().unwrap(), lines("b"));
+
+        let append = |text: &str| {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        };
+        append("c\n");
+        f.poll().await.unwrap();
+        f.flush();
+        assert_eq!(rx.try_recv().unwrap(), lines("c"));
+        f.poll().await.unwrap();
+        f.flush();
+        assert!(rx.try_recv().is_err());
+
+        // 第一次轮转等长、同修改时间，连最后一次追加的内容也相同；之后分别更大、更小。
+        for (i, text) in ["X\nb\nc\n", "longer log file\n", "z\n"].iter().enumerate() {
+            let modified = path.metadata().unwrap().modified().unwrap();
+            fs::rename(&path, dir.join(format!("app.log.{i}"))).unwrap();
+            fs::write(&path, text).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            for _ in 0..SAMPLE_INTERVAL {
+                f.poll().await.unwrap();
+                f.flush();
+            }
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                vec![
+                    FileLogEvent::Reset {
+                        reason: ResetReason::Replaced
+                    },
+                    lines(text),
+                ]
+            );
+            append("next\n");
+            f.poll().await.unwrap();
+            f.flush();
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![lines("next")]);
+        }
+        f.close_file().await;
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

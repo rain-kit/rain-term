@@ -61,6 +61,7 @@ const STEP_LABEL: Record<RecreateStep, MessageKey> = {
 /** 原来没在运行时只备份，不停止；compose 服务删除的是配置文件的备份，回滚是恢复配置文件再重建。 */
 function stepLabel(step: RecreateStep, state: RecreateState, compose?: boolean) {
   if (compose && step === "cleanup") return t("recreate.step.cleanupBackup");
+  if (compose && step === "check") return t("composeRecreate.check");
   if (compose && step === "rollback") return t("recreate.step.rollbackCompose");
   return t(step === "stop" && state === "stopped" ? "recreate.step.backup" : STEP_LABEL[step]);
 }
@@ -72,18 +73,22 @@ function composeResult(task: RecreateTask, end: NonNullable<RecreateTask["end"]>
       const done = count > 1 ? t("composeRecreate.doneMany", { count }) : t("recreate.done", { image: task.to });
       return end.leftover ? { text: `${done}${t("composeRecreate.leftover", { backup: end.leftover })}`, tone: "warn" } : { text: done, tone: "ok" };
     }
-    case "failed":
+    case "failed": {
+      const backups = end.backup ? `\n${t("composeRecreate.backups")}\n${end.backup}` : "";
       switch (end.rollback) {
         case "none":
           return { text: t("composeRecreate.unchanged"), tone: "warn" };
         case "restored":
-          return { text: t(end.step === "edit" ? "composeRecreate.editFailed" : "composeRecreate.restored"), tone: "warn" };
+          return { text: t(end.step === "edit" ? "composeRecreate.editFailed" : "composeRecreate.restored") + backups, tone: "warn" };
+        case "filesRestored":
+          return { text: t("composeRecreate.filesRestored") + backups, tone: "error" };
         case "unrestored":
-          return { text: t("composeRecreate.unrestored", { backup: end.backup }), tone: "error" };
+          return { text: t("composeRecreate.unrestored") + backups, tone: "error" };
         case "unknown":
-          return { text: t("composeRecreate.unknown", { backup: end.backup }), tone: "error" };
+          return { text: t("composeRecreate.unknown"), tone: "error" };
       }
       break;
+    }
     case "cancelled":
       return { text: t("composeRecreate.cancelled"), tone: "warn" };
     case "disconnected":
@@ -190,7 +195,6 @@ function ServiceCard({
   const from = svc.image ?? "";
   const image = joinImage(value.repo, value.tag);
   const changed = editable && image !== from;
-  const drift = svc.running && from && svc.running !== from ? svc.running : undefined;
   const running = svc.state !== "stopped";
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-line px-3 py-2.5">
@@ -223,7 +227,6 @@ function ServiceCard({
               onRepo={(repo) => onChange({ ...value, repo })}
               onTag={(tag) => onChange({ ...value, tag })}
             />
-            {drift && <div className="text-xs text-amber-700 dark:text-amber-400">{t("composeRecreate.drift", { running: drift, image: from })}</div>}
             {changed && (
               <div className="overflow-auto rounded-lg bg-subtle px-2.5 py-2 font-mono text-xs whitespace-pre select-text">
                 <div className="text-red-600 dark:text-red-400">- {svc.prefix + from + svc.suffix}</div>
@@ -279,6 +282,7 @@ function ComposeForm({ target, container, connId, connName, production, sudo, on
   const sudoPrefix = sudo ? "sudo " : "";
   const compose = `${sudoPrefix}${plan.command.map(shellQuote).join(" ")}`;
   const upWords = (services: string[]) => [
+    "--no-build", "--pull", "never",
     ...plan.services.flatMap((s) => (s.scale && services.includes(s.service) ? ["--scale", `${s.service}=${s.scale}`] : [])),
     ...services,
   ];
@@ -293,7 +297,7 @@ function ComposeForm({ target, container, connId, connName, production, sudo, on
     if (!ok || submitting || sudo === undefined) return;
     setSubmitting(true);
     setSubmitError(undefined);
-    const input = { container, changes: changes.map((c) => ({ service: c.svc.service, file: c.svc.file ?? "", from: c.svc.image ?? "", image: c.image })) };
+    const input = { container, revision: plan.revision, changes: changes.map((c) => ({ service: c.svc.service, file: c.svc.file ?? "", from: c.svc.image ?? "", image: c.image })) };
     startComposeRecreate({ target, connId, sudo, plan, input, onEnd }).catch((e) => {
       setSubmitError(errorMessage(e));
       setSubmitting(false);
@@ -354,7 +358,7 @@ function ComposeForm({ target, container, connId, connName, production, sudo, on
         {!plan.blocked && editable.length > 0 && (
           <>
             {changes.length > 0 && plan.command.length > 0 && <Preview text={preview} />}
-            <StepList steps={plannedComposeSteps(anyRunning)} state={anyRunning ? "running" : "stopped"} compose />
+            <StepList steps={plannedComposeSteps()} state={anyRunning ? "running" : "stopped"} compose />
             {stopped.length > 0 && <div className="text-xs text-muted">{t("composeRecreate.stopped", { services: stopped.join(", ") })}</div>}
           </>
         )}
@@ -638,7 +642,7 @@ function ConfirmForm({ target, connId, connName, production, sudo, onEnd, onClos
       connId,
       sudo,
       plan,
-      input: { container: plan.id, id: plan.id, imageId: plan.imageId, state: plan.state, image, options, command: commandWords ?? [], networks: nets },
+      input: { container: plan.id, id: plan.id, imageId: plan.imageId, revision: plan.revision, state: plan.state, image, options, command: commandWords ?? [], networks: nets },
       onEnd,
     }).catch((e) => {
       setSubmitError(errorMessage(e));
@@ -830,7 +834,7 @@ function StepIcon({ status }: { status: StepStatus }) {
 }
 
 function RunView({ task, onClose }: { task: RecreateTask; onClose: () => void }) {
-  const { t } = useI18n();
+  const { t, tm } = useI18n();
   const [now, setNow] = useState(Date.now);
   const [cancelling, setCancelling] = useState(false);
   const step = currentStep(task);
@@ -858,7 +862,7 @@ function RunView({ task, onClose }: { task: RecreateTask; onClose: () => void })
     const p = task.progress;
     if (s === "pull" && p && p.total > 0) return t("recreate.layers", { done: p.done, total: p.total });
     if (s === "network" && p && p.total > 0) return `${p.done}/${p.total}`;
-    if (s === "check" && task.checkAt) return t("recreate.countdown", { n: Math.max(0, Math.ceil((CHECK_MS - (now - task.checkAt)) / 1000)) });
+    if (s === "check" && task.checkAt && task.state !== "stopped") return t("recreate.countdown", { n: Math.max(0, Math.ceil((CHECK_MS - (now - task.checkAt)) / 1000)) });
     return null;
   };
 
@@ -934,8 +938,9 @@ function RunView({ task, onClose }: { task: RecreateTask; onClose: () => void })
                 {isFailed && failed && (
                   <div className="mb-1 ml-6.5 flex flex-col gap-1 text-xs">
                     {failed.state && <div className="text-red-600 dark:text-red-400">{stateText(failed.state)}</div>}
+                    {failed.issues?.map((issue, i) => <div key={i} className="text-red-600 dark:text-red-400">{tm(issue)}</div>)}
                     {failed.reason.length > 0 && (
-                      <div className="font-mono break-all whitespace-pre-wrap text-red-600 select-text dark:text-red-400">{failed.reason.slice(-2).join("\n")}</div>
+                      <div className="font-mono break-all whitespace-pre-wrap text-red-600 select-text dark:text-red-400">{(task.compose ? failed.reason : failed.reason.slice(-2)).join("\n")}</div>
                     )}
                     {failed.logs && (
                       <details className="text-muted">
@@ -956,7 +961,7 @@ function RunView({ task, onClose }: { task: RecreateTask; onClose: () => void })
           <Banner tone={result.tone}>
             <div className="flex items-start gap-1.5">
               {result.tone === "error" && <TriangleAlert size={14} className="mt-0.5 shrink-0" />}
-              <span className="select-text">{result.text}</span>
+              <span className="break-all whitespace-pre-wrap select-text">{result.text}</span>
             </div>
           </Banner>
         ) : (

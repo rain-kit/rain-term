@@ -1,6 +1,6 @@
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 
 use crate::app::AppState;
 use crate::core::ssh::archive::{Format, Tools};
@@ -57,7 +57,7 @@ pub async fn sftp_preview(s: S<'_>, id: String, path: String) -> ApiResult<Previ
 }
 
 /// 把编辑后的文本写回文件；size、mtime 是打开时预览给出的值，文件之后被改过时拒绝。
-/// 上次保存中断后再保存时带上 retry。
+/// retry 总是带原文；上次保存中断时还带上尝试过的内容。
 #[tauri::command]
 pub async fn sftp_save(
     s: S<'_>,
@@ -66,11 +66,9 @@ pub async fn sftp_save(
     text: String,
     size: u64,
     mtime: Option<u32>,
-    retry: Option<SaveRetry>,
+    retry: SaveRetry,
 ) -> ApiResult<Saved> {
-    s.sftp
-        .save(&id, &path, &text, size, mtime, retry.as_ref())
-        .await
+    s.sftp.save(&id, &path, &text, size, mtime, &retry).await
 }
 
 /// 计算目录大小；被取消时返回 null。
@@ -112,17 +110,54 @@ pub async fn sftp_upload(
     id: String,
     local_paths: Vec<String>,
     remote_dir: String,
+    overwrite: Option<Vec<usize>>,
 ) -> ApiResult<Vec<Transfer>> {
-    s.sftp.upload(&id, &local_paths, &remote_dir)
+    s.sftp.upload_confirmed(
+        &id,
+        &local_paths,
+        &remote_dir,
+        overwrite.as_deref().unwrap_or_default(),
+    )
 }
 
 #[tauri::command]
 pub async fn sftp_download(
+    app: AppHandle,
     s: S<'_>,
     id: String,
     remote_paths: Vec<String>,
     local_dir: String,
 ) -> ApiResult<Vec<Transfer>> {
+    if let [src] = remote_paths.as_slice()
+        && let Some(conflict) = s.sftp.download_conflict(&id, src, &local_dir).await?
+    {
+        let path = conflict.path().display();
+        let keep = pick(["保留两份", "保留兩份", "Keep both"]);
+        let replace = pick(["覆盖", "覆寫", "Replace"]);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .message(crate::tr!(
+                "本地文件已存在：\n{path}\n\n是否保留两份？如果选择覆盖，将在下载完成后替换原文件。",
+                "本機檔案已存在：\n{path}\n\n是否保留兩份？如果選擇覆寫，會在下載完成後取代原檔案。",
+                "A local file already exists:\n{path}\n\nKeep both files? If you choose Replace, the original will be replaced only after the download finishes."
+            ))
+            .buttons(MessageDialogButtons::YesNoCancelCustom(
+                keep.into(),
+                replace.into(),
+                pick(["取消", "取消", "Cancel"]).into(),
+            ))
+            .show_with_result(move |answer| {
+                let _ = tx.send(answer);
+            });
+        match rx.await.unwrap_or_default() {
+            MessageDialogResult::Custom(label) if label == replace => {
+                return Ok(vec![s.sftp.download_replacing(conflict)?]);
+            }
+            MessageDialogResult::Custom(label) if label == keep => {}
+            MessageDialogResult::Yes => {}
+            _ => return Ok(vec![]),
+        }
+    }
     s.sftp.download(&id, &remote_paths, &local_dir)
 }
 

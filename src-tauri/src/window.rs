@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::window::Color;
-use tauri::{AppHandle, Manager, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tracing::error;
 
 use crate::app::AppState;
@@ -12,6 +12,41 @@ pub const MAIN: &str = "main";
 static CREATING: AtomicBool = AtomicBool::new(false);
 /// 最小化时关闭了主界面：这次窗口全部关闭不退出程序，不受“关闭到托盘”影响。
 static CLOSED_BY_MINIMIZE: AtomicBool = AtomicBool::new(false);
+static CLOSE_READY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum CloseAction {
+    Close,
+    Minimize,
+    Quit,
+}
+
+pub fn close_ready() {
+    CLOSE_READY.store(true, Ordering::SeqCst);
+}
+
+/// 只有界面已订阅才拦截，避免加载失败或静默启动时无法退出。
+pub fn request_close(app: &AppHandle, action: CloseAction) -> bool {
+    CLOSE_READY.load(Ordering::SeqCst)
+        && app.get_webview_window(MAIN).is_some()
+        && app.emit(crate::events::WORKSPACE_CLOSE, action).is_ok()
+}
+
+pub fn finish_close(app: &AppHandle, action: CloseAction) -> tauri::Result<()> {
+    if action == CloseAction::Quit {
+        app.exit(0);
+    } else if let Some(w) = app.get_webview_window(MAIN) {
+        if action == CloseAction::Minimize && CLOSED_BY_MINIMIZE.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Err(e) = w.destroy() {
+            CLOSED_BY_MINIMIZE.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
 
 pub fn native_theme(theme: &str) -> Option<Theme> {
     match theme {
@@ -121,11 +156,23 @@ fn create_main(app: &AppHandle) -> tauri::Result<()> {
 /// 最小化方式为 close 时，主窗口一最小化就销毁，程序留在托盘。
 /// 没有专门的最小化事件：Windows 最小化时会触发 Resized，macOS 不一定，所以失去焦点时也检查一次。
 pub fn on_window_event(w: &tauri::Window, ev: &WindowEvent) {
-    let maybe_minimized = matches!(ev, WindowEvent::Resized(_) | WindowEvent::Focused(false));
-    if w.label() != MAIN || !maybe_minimized || !w.is_minimized().unwrap_or(false) {
+    if w.label() != MAIN {
         return;
     }
     let app = w.app_handle();
+    match ev {
+        WindowEvent::Destroyed => CLOSE_READY.store(false, Ordering::SeqCst),
+        WindowEvent::CloseRequested { api, .. } => {
+            if request_close(app, CloseAction::Close) {
+                api.prevent_close();
+            }
+        }
+        _ => {}
+    }
+    let maybe_minimized = matches!(ev, WindowEvent::Resized(_) | WindowEvent::Focused(false));
+    if !maybe_minimized || !w.is_minimized().unwrap_or(false) {
+        return;
+    }
     if app
         .state::<AppState>()
         .config
@@ -137,14 +184,13 @@ pub fn on_window_event(w: &tauri::Window, ev: &WindowEvent) {
     {
         return;
     }
+    if request_close(app, CloseAction::Minimize) {
+        return;
+    }
     // 在事件回调里直接销毁窗口不安全，放到之后执行。
-    let w = w.clone();
+    let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if CLOSED_BY_MINIMIZE.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if let Err(e) = w.destroy() {
-            CLOSED_BY_MINIMIZE.store(false, Ordering::SeqCst);
+        if let Err(e) = finish_close(&app, CloseAction::Minimize) {
             error!(err = %e, "最小化时关闭主界面失败");
         }
     });

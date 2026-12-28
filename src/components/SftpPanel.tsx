@@ -31,7 +31,7 @@ import {
 import { memo, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { directFix, ErrorCode, errorCode, errorMessage, sftpApi, type DirectFix } from "../lib/api";
 import { detectArchive, isWithin } from "../lib/archive";
-import { formatBytes, formatTime } from "../lib/format";
+import { formatBytes, formatTime, isWindows } from "../lib/format";
 import { isDockerfile } from "../lib/dockerfile";
 import { useI18n } from "../lib/i18n";
 import { isLogFile } from "../lib/logfile";
@@ -80,7 +80,7 @@ const parentOf = (p: string) => {
 };
 const join = (dir: string, name: string) => (dir.endsWith("/") ? dir + name : `${dir}/${name}`);
 /** 本地路径的最后一段，和后端 upload 里 Path::file_name 的结果一致。 */
-const localName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
+const localName = (p: string) => (isWindows ? p.replace(/\\/g, "/") : p).replace(/\/+$/, "").split("/").pop() || p;
 const isDir = (e: FileEntry) => e.kind === "dir" || !!e.linkDir;
 const validName = (s: string) => !!s && s !== "." && s !== ".." && !s.includes("/");
 const finished = (s: TaskState) => s === "done" || s === "failed" || s === "cancelled";
@@ -89,6 +89,8 @@ type TaskEvent = Exclude<SftpEvent, { type: "closed" }>;
 
 function apply(x: Task, e: TaskEvent, now: number, tm: (m: I18nMsg) => string): Task {
   switch (e.type) {
+    case "destination":
+      return { ...x, dst: e.dst, name: localName(e.dst) };
     case "started":
       return { ...x, state: "running", total: e.total, done: 0, mark: { at: now, done: 0 } };
     case "progress": {
@@ -172,6 +174,7 @@ function SftpPanel({
   const { t, tm, tx } = useI18n();
   const toast = useToast();
   const panel = useRef<string | null>(null);
+  const target = useRef("");
   const onPanelRef = useRef(onPanel);
   onPanelRef.current = onPanel;
   const setPanel = (id: string | null) => {
@@ -183,7 +186,7 @@ function SftpPanel({
   const loadSeq = useRef(0);
   /** 正在进入另一个目录；这时不刷新当前目录，否则会顶掉用户的跳转。 */
   const navigating = useRef(false);
-  /** 跳转期间跳过了刷新，跳转失败留在原目录时要补上。 */
+  /** 跳转期间跳过了刷新，跳转结束后补上。 */
   const stale = useRef(false);
   const [status, setStatus] = useState<{ s: TabStatus; message?: string; fix?: DirectFix }>({ s: "connecting" });
   const [home, setHome] = useState("");
@@ -208,18 +211,19 @@ function SftpPanel({
   const [naming, setNaming] = useState<{ entry?: FileEntry; dir: string; value: string } | null>(null);
   const [deleting, setDeleting] = useState<FileEntry[] | null>(null);
   /** 正在预览的文件；edit 是打开时“编辑文本文件”开关的状态，之后改开关不影响已经打开的窗口。 */
-  const [previewing, setPreviewing] = useState<{ entry: FileEntry; edit: boolean } | null>(null);
+  const [previewing, setPreviewing] = useState<{ entry: FileEntry; edit: boolean; target: string } | null>(null);
   const [building, setBuilding] = useState<FileEntry | null>(null);
   const [scripting, setScripting] = useState<FileEntry | null>(null);
   const [compressing, setCompressing] = useState<FileEntry[] | null>(null);
   const [extracting, setExtracting] = useState<FileEntry | null>(null);
-  const [overwriting, setOverwriting] = useState<{ paths: string[]; dir: string; names: string[] } | null>(null);
+  const [overwriting, setOverwriting] = useState<{ id: string; paths: string[]; dir: string; names: Set<string>; overwrite: number[] } | null>(null);
   const [dropping, setDropping] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [queueOpen, setQueueOpen] = useState(true);
-  /** 传输任务的信息；任务事件可能先于 upload / download 的返回值到达，先存起来。 */
+  /** 只索引活跃任务；仅在等待注册结果时暂存提前到达的事件。 */
   const known = useRef(new Map<string, Transfer>());
   const early = useRef(new Map<string, TaskEvent[]>());
+  const registering = useRef(0);
   const refreshTimer = useRef<number | undefined>(undefined);
   const box = useRef<HTMLDivElement>(null);
   const listEl = useRef<HTMLDivElement>(null);
@@ -246,6 +250,7 @@ function SftpPanel({
   const asRoot = sudo ?? defaultSudo;
 
   const connected = status.s === "connected";
+  const ready = connected && !!cwd;
   const selected = entries.filter((e) => sel.has(e.path));
   /** 选中项的总大小；有目录还没算出大小时为 null。 */
   const selectedSize = (() => {
@@ -334,6 +339,7 @@ function SftpPanel({
         return true;
       }
       navigating.current = false;
+      if (!keep && stale.current) scheduleRefresh();
       stale.current = false;
       if (l.path !== cwdRef.current) clearSizes(true);
       cwdRef.current = l.path;
@@ -348,12 +354,12 @@ function SftpPanel({
       }
       return true;
     } catch (e) {
-      if (my === loadSeq.current) {
-        navigating.current = false;
-        if (!quiet) toast.error(e);
-        setPathInput(cwdRef.current);
-        if (!keep && stale.current) refresh();
-      }
+      if (my !== loadSeq.current) return true;
+      navigating.current = false;
+      if (!quiet) toast.error(e);
+      setPathInput(cwdRef.current);
+      if (!keep && stale.current) scheduleRefresh();
+      stale.current = false;
       return false;
     } finally {
       if (my === loadSeq.current) setLoading(false);
@@ -362,6 +368,7 @@ function SftpPanel({
 
   /** 刷新当前目录；正在进入另一个目录时先不刷新。 */
   const refresh = () => {
+    if (!cwdRef.current) return Promise.resolve(false);
     if (!navigating.current) return load(cwdRef.current, true);
     stale.current = true;
     return Promise.resolve(true);
@@ -381,31 +388,56 @@ function SftpPanel({
   const onTaskEvent = (e: TaskEvent) => {
     const tr = known.current.get(e.id);
     if (!tr) {
-      early.current.set(e.id, [...(early.current.get(e.id) ?? []), e]);
+      if (registering.current) early.current.set(e.id, [...(early.current.get(e.id) ?? []), e]);
       return;
     }
     const now = Date.now();
     setTasks((list) => list.map((x) => (x.id === e.id ? apply(x, e, now, tm) : x)));
-    // 上传、压缩、解压结束后刷新目标所在的目录；失败、取消时没写完的文件已被删除，也要刷新。
-    if (e.type !== "started" && e.type !== "progress" && tr.direction !== "download" && isWithin(tr.dst, cwdRef.current)) scheduleRefresh();
+    if (e.type !== "done" && e.type !== "failed" && e.type !== "cancelled") return;
+    known.current.delete(e.id);
+    const dir = cwdRef.current;
+    if (tr.direction !== "download" && (navigating.current || isWithin(tr.dst, dir) || isWithin(dir, tr.dst))) scheduleRefresh();
   };
 
-  const addTasks = (list: Transfer[]) => {
-    const now = Date.now();
-    const added = list.map((tr) => {
-      known.current.set(tr.id, tr);
-      let task: Task = { ...tr, state: "queued", done: 0, total: 0, mark: { at: now, done: 0 } };
-      for (const e of early.current.get(tr.id) ?? []) task = apply(task, e, now, tm);
-      early.current.delete(tr.id);
-      return task;
-    });
-    setTasks((cur) => [...cur, ...added]);
-    setQueueOpen(true);
+  const addTasks = async (request: Promise<Transfer[] | Transfer>) => {
+    const id = panel.current;
+    registering.current++;
+    try {
+      const result = await request;
+      if (!id || id !== panel.current) return;
+      const list = Array.isArray(result) ? result : [result];
+      if (!list.length) return; // 在本地重名确认框中取消了下载。
+      const at = Date.now();
+      const added = list.map<Task>((tr) => ({ ...tr, state: "queued", done: 0, total: 0, mark: { at, done: 0 } }));
+      setTasks((cur) => [...cur, ...added]);
+      for (const tr of list) {
+        known.current.set(tr.id, tr);
+        for (const e of early.current.get(tr.id) ?? []) onTaskEvent(e);
+        early.current.delete(tr.id);
+      }
+      setQueueOpen(true);
+    } finally {
+      if (--registering.current === 0) early.current.clear();
+    }
   };
 
   /** 打开 SFTP；已打开时先关掉。opts.sudo 不传时沿用上次的身份。 */
   const connect = (path?: string, opts: SftpOpenOptions = { sudo: sudoRef.current }) => {
     const my = ++gen.current;
+    loadSeq.current++;
+    clearTimeout(refreshTimer.current);
+    navigating.current = stale.current = false;
+    cwdRef.current = "";
+    setCwd("");
+    setPathInput("");
+    setEntries([]);
+    setSel(new Set());
+    setLoading(false);
+    setOverwriting(null);
+    setMenu(null);
+    setNaming(null);
+    known.current.clear();
+    early.current.clear();
     clearSizes(false);
     setDuOk(undefined);
     if (panel.current) sftpApi.close(panel.current).catch(() => {});
@@ -413,14 +445,18 @@ function SftpPanel({
     let ended = false;
     setStatus({ s: "connecting" });
     const want: SftpOpenOptions = {
+      expectedTarget: previewing?.target,
       sudo: opts.sudo,
       sudoPassword: opts.sudo === false ? undefined : (opts.sudoPassword ?? sudoPassword.current),
     };
     sftpApi
       .open(connId, want, (e) => {
-        if (gen.current !== my) return;
+        if (gen.current !== my || ended) return;
         if (e.type !== "closed") return onTaskEvent(e);
         ended = true;
+        loadSeq.current++;
+        known.current.clear();
+        early.current.clear();
         setPanel(null);
         const message = tm(e.error);
         setStatus({ s: "closed", message, fix: directFix(e.error) });
@@ -432,11 +468,12 @@ function SftpPanel({
           return;
         }
         setPanel(o.id);
+        target.current = o.target;
         setSudo(o.sudo);
         if (o.sudo && want.sudoPassword) sudoPassword.current = want.sudoPassword;
         setHome(o.path);
         setStatus({ s: "connected" });
-        if (!(await load(path ?? o.path)) && path) await load(o.path);
+        if (!(await load(path ?? o.path)) && path && panel.current === o.id) await load(o.path);
       })
       .catch((err) => {
         if (gen.current !== my) return;
@@ -470,10 +507,10 @@ function SftpPanel({
     };
   }, [connId]);
 
-  // 跟随终端：终端换了目录就切过去；没有权限进入的目录（如 su 后的 /root）静默跳过。
+  // 先等初始目录加载成功；跟随失败时保留原目录，不能抢掉第一次列表请求。
   useEffect(() => {
-    if (follow && connected && termCwd && termCwd !== cwdRef.current) load(termCwd, false, true);
-  }, [follow, connected, termCwd]);
+    if (follow && ready && termCwd && termCwd !== cwdRef.current) load(termCwd, false, true);
+  }, [follow, ready, termCwd]);
 
   useEffect(() => {
     const id = panel.current;
@@ -541,7 +578,7 @@ function SftpPanel({
     };
   }, [autoSize, connected, duOk, cwd, autoKey]);
 
-  const preview = (e: FileEntry) => setPreviewing({ entry: e, edit: editFiles });
+  const preview = (e: FileEntry) => setPreviewing({ entry: e, edit: editFiles, target: target.current });
 
   const open = (e: FileEntry) => {
     if (isDir(e)) load(e.path);
@@ -550,16 +587,30 @@ function SftpPanel({
   };
   const up = () => cwd && cwd !== "/" && load(parentOf(cwd));
 
-  /** 目标目录里已有同名的文件或文件夹时先确认；按服务器上的最新内容判断，不用可能过时的列表。 */
+  /** 比较服务器目录、队列和本批次前面的目标，只授权出现冲突的来源。 */
   const upload = (paths?: string[]) =>
     run(async (id) => {
-      const list = paths ?? (await sftpApi.pickUploadFiles());
-      if (!list.length) return;
       const dir = cwdRef.current;
+      if (!dir) return;
+      const list = paths ?? (await sftpApi.pickUploadFiles());
+      if (!list.length || panel.current !== id) return;
       const existing = new Set((await sftpApi.list(id, dir)).entries.map((e) => e.name));
-      const names = list.map(localName).filter((n) => existing.has(n));
-      if (names.length) setOverwriting({ paths: list, dir, names });
-      else addTasks(await sftpApi.upload(id, list, dir));
+      if (panel.current !== id) return;
+      for (const tr of known.current.values()) {
+        if (tr.direction === "upload" && parentOf(tr.dst) === dir) existing.add(tr.name);
+      }
+      const overwrite: number[] = [];
+      const names = new Set<string>();
+      list.forEach((path, i) => {
+        const name = localName(path);
+        if (existing.has(name)) {
+          names.add(name);
+          overwrite.push(i);
+        }
+        existing.add(name);
+      });
+      if (names.size) setOverwriting({ id, paths: list, dir, names, overwrite });
+      else await addTasks(sftpApi.upload(id, list, dir));
     });
   const uploadRef = useRef(upload);
   uploadRef.current = upload;
@@ -567,9 +618,9 @@ function SftpPanel({
   const download = (list: FileEntry[]) =>
     run(async (id) => {
       const dir = await sftpApi.pickDownloadDir(localStorage.getItem(DOWNLOAD_DIR_KEY) ?? undefined);
-      if (!dir) return;
+      if (!dir || id !== panel.current) return;
       localStorage.setItem(DOWNLOAD_DIR_KEY, dir);
-      addTasks(await sftpApi.download(id, list.map((e) => e.path), dir));
+      await addTasks(sftpApi.download(id, list.map((e) => e.path), dir));
     });
 
   const copyPath = (list: FileEntry[]) =>
@@ -577,10 +628,12 @@ function SftpPanel({
 
   // 记下打开对话框时的目录：确认前当前目录可能已经变了（如跟随终端）。
   const startRename = (e: FileEntry) => setNaming({ entry: e, dir: parentOf(e.path), value: e.name });
-  const startMkdir = () => setNaming({ dir: cwdRef.current, value: "" });
+  const startMkdir = () => {
+    if (cwdRef.current) setNaming({ dir: cwdRef.current, value: "" });
+  };
 
   const submitName = () => {
-    if (!naming) return;
+    if (!naming?.dir) return;
     const value = naming.value.trim();
     if (!validName(value)) return;
     const { entry, dir } = naming;
@@ -629,10 +682,10 @@ function SftpPanel({
     getCurrentWebview()
       .onDragDropEvent(({ payload: p }) => {
         if (p.type === "leave") setDropping(false);
-        else if (p.type === "enter" || p.type === "over") setDropping(!!panel.current && inside(p.position));
+        else if (p.type === "enter" || p.type === "over") setDropping(!!panel.current && !!cwdRef.current && inside(p.position));
         else if (p.type === "drop") {
           setDropping(false);
-          if (panel.current && p.paths.length && inside(p.position)) uploadRef.current(p.paths);
+          if (panel.current && cwdRef.current && p.paths.length && inside(p.position)) uploadRef.current(p.paths);
         }
       })
       .then((u) => {
@@ -764,20 +817,20 @@ function SftpPanel({
     <div ref={box} className="@container relative flex min-h-0 flex-1 flex-col bg-canvas">
       <div className="shrink-0 border-b border-line px-2 pb-2">
         <div className="flex h-9 items-center gap-1">
-          <IconButton label={t("sftp.up")} size="sm" disabled={!connected || cwd === "/"} onClick={up}>
+          <IconButton label={t("sftp.up")} size="sm" disabled={!ready || cwd === "/"} onClick={up}>
             <ArrowUp size={16} />
           </IconButton>
           <IconButton label={t("sftp.home")} size="sm" disabled={!connected} onClick={() => load(home)}>
             <House size={15} />
           </IconButton>
-          <IconButton label={t("sftp.refresh")} size="sm" disabled={!connected} onClick={reload}>
+          <IconButton label={t("sftp.refresh")} size="sm" disabled={!ready} onClick={reload}>
             <RotateCw size={15} className={cx(loading && "animate-spin")} />
           </IconButton>
           <span className="flex-1" />
-          <IconButton label={t("sftp.newFolder")} size="sm" disabled={!connected} onClick={startMkdir}>
+          <IconButton label={t("sftp.newFolder")} size="sm" disabled={!ready} onClick={startMkdir}>
             <FolderPlus size={16} />
           </IconButton>
-          <IconButton label={t("sftp.upload")} size="sm" disabled={!connected} onClick={() => upload()}>
+          <IconButton label={t("sftp.upload")} size="sm" disabled={!ready} onClick={() => upload()}>
             <Upload size={15} />
           </IconButton>
           <IconButton label={t("sftp.download")} size="sm" disabled={!connected || !selected.length} onClick={() => download(selected)}>
@@ -852,7 +905,7 @@ function SftpPanel({
         }}
         onContextMenu={(e) => {
           e.preventDefault();
-          if (connected) setMenu({ at: { x: e.clientX, y: e.clientY }, items: dirMenu });
+          if (ready) setMenu({ at: { x: e.clientX, y: e.clientY }, items: dirMenu });
         }}
         onScroll={(e) => setView({ top: e.currentTarget.scrollTop, height: e.currentTarget.clientHeight })}
         className="min-h-0 flex-1 overflow-y-auto py-1 outline-none select-none"
@@ -936,8 +989,16 @@ function SftpPanel({
       <SftpPreview
         entry={previewing?.entry ?? null}
         editable={!!previewing?.edit}
+        connected={connected}
+        connecting={status.s === "connecting"}
+        connectionError={status.message}
+        onReconnect={() => connect(cwdRef.current || undefined)}
         read={(path) => sftpApi.preview(panel.current ?? "", path)}
-        save={(path, text, size, mtime, retry) => sftpApi.save(panel.current ?? "", path, text, size, mtime, retry)}
+        save={async (path, text, size, mtime, retry) => {
+          if (!panel.current) throw new Error(t("err.sftp.connectionLost"));
+          if (target.current !== previewing?.target) throw new Error(t("err.sftp.targetChanged"));
+          return sftpApi.save(panel.current, path, text, size, mtime, retry);
+        }}
         saveConfirm={saveConfirm(previewing?.entry.path ?? "")}
         onSaved={refresh}
         onDownload={(e) => download([e])}
@@ -955,7 +1016,7 @@ function SftpPanel({
         production={!!conn?.production}
         onRunCommand={onRunCommand}
         tools={() => sftpApi.archiveTools(panel.current ?? "", true)}
-        onSubmit={async (dest, file, format) => addTasks([await sftpApi.compress(panel.current ?? "", compressing!.map((e) => e.path), dest, file, format)])}
+        onSubmit={(dest, file, format) => addTasks(sftpApi.compress(panel.current ?? "", compressing!.map((e) => e.path), dest, file, format))}
         onClose={() => {
           setCompressing(null);
           listEl.current?.focus();
@@ -969,7 +1030,7 @@ function SftpPanel({
         production={!!conn?.production}
         onRunCommand={onRunCommand}
         tools={() => sftpApi.archiveTools(panel.current ?? "", true)}
-        onSubmit={async (dest) => addTasks([await sftpApi.extract(panel.current ?? "", extracting!.path, dest)])}
+        onSubmit={(dest) => addTasks(sftpApi.extract(panel.current ?? "", extracting!.path, dest))}
         onClose={() => {
           setExtracting(null);
           listEl.current?.focus();
@@ -1045,15 +1106,15 @@ function SftpPanel({
         message={
           <>
             <div>
-              {overwriting?.names.length === 1
-                ? tx("sftp.overwriteOne", { name: <span className="font-medium text-ink">{overwriting.names[0]}</span> })
-                : t("sftp.overwriteMany", { count: overwriting?.names.length ?? 0 })}
+              {overwriting?.names.size === 1
+                ? tx("sftp.overwriteOne", { name: <span className="font-medium text-ink">{[...overwriting.names][0]}</span> })
+                : t("sftp.overwriteMany", { count: overwriting?.names.size ?? 0 })}
             </div>
-            {(overwriting?.names.length ?? 0) > 1 && (
+            {overwriting && (
               <div className="mt-2 max-h-32 overflow-auto rounded-lg bg-subtle px-2.5 py-1.5 font-mono text-xs text-ink">
-                {overwriting?.names.map((n) => (
-                  <div key={n} className="truncate">
-                    {n}
+                {overwriting.paths.map((path, i) => overwriting.names.has(localName(path)) && (
+                  <div key={i} className="break-all">
+                    {path} → {join(overwriting.dir, localName(path))}
                   </div>
                 ))}
               </div>
@@ -1065,7 +1126,7 @@ function SftpPanel({
         danger
         onConfirm={() => {
           const o = overwriting;
-          if (o) run(async (id) => addTasks(await sftpApi.upload(id, o.paths, o.dir)));
+          if (o && panel.current === o.id) run((id) => addTasks(sftpApi.upload(id, o.paths, o.dir, o.overwrite)));
         }}
         onClose={() => setOverwriting(null)}
       />

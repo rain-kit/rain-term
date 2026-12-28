@@ -12,7 +12,11 @@ export default function UpdateDialog() {
   const toast = useToast();
   const { info, installing, progress, install, dialogOpen, setDialogOpen } = useUpdate();
   if (!info?.hasUpdate) return null;
-  const percent = installing && progress !== null && progress < 100 ? progress : null;
+  const percent = installing && typeof progress === "number" ? progress : null;
+  const action = !installing ? t("update.install")
+    : progress === "installing" ? t("update.installing")
+    : percent === null ? t("update.downloadingUnknown")
+    : t("update.downloading", { percent });
 
   return (
     <Dialog
@@ -39,7 +43,7 @@ export default function UpdateDialog() {
                   disabled={installing}
                   onClick={open}
                 >
-                  {installing ? (percent !== null ? t("update.downloading", { percent }) : t("update.installing")) : t("update.install")}
+                  {action}
                 </Button>
               )}
             </UpdateRouteMenu>

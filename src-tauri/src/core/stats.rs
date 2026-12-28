@@ -6,6 +6,9 @@ use chrono::{DateTime, Local};
 
 const RECENT_LIMIT: usize = 100;
 
+// 暂停刷新的活动连接页可能还持有重启前的 ID，不能随新 Collector 重新编号。
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
 type KillFn = Box<dyn Fn() + Send + Sync>;
 
 /// 汇总一个隧道的流量和连接信息，所有方法都可并发调用。
@@ -14,7 +17,6 @@ pub struct Collector {
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
     total_conns: AtomicU64,
-    next_id: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -92,7 +94,7 @@ impl Collector {
         kill: impl Fn() + Send + Sync + 'static,
     ) -> Conn {
         let state = Arc::new(ConnState {
-            id: self.next_id.fetch_add(1, Ordering::Relaxed) + 1,
+            id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
             proto: proto.to_string(),
             client: client.into(),
             target: target.into(),
@@ -234,10 +236,11 @@ mod tests {
         assert_eq!((t.up, t.down, t.active), (10, 20, 1));
         assert!(c.kill(conn.id()));
         assert!(killed.load(Ordering::SeqCst));
+        let id = conn.id();
         conn.close(Some("boom".into()));
         assert_eq!(c.totals().active, 0);
         assert_eq!(c.recent()[0].error, "boom");
-        assert!(!c.kill(1));
+        assert!(!c.kill(id));
     }
 
     #[test]

@@ -125,9 +125,9 @@ export function startPull(o: { tabKey: string; connId: string; sudo: boolean; im
   return begin(task, (onEvent) => dockerApi.pull(o.connId, o.image, o.sudo, onEvent), o.onEnd);
 }
 
-export function startPush(o: { tabKey: string; connId: string; sudo: boolean; source: string; target: string; onEnd: (t: TransferTask) => void }) {
+export function startPush(o: { tabKey: string; connId: string; sudo: boolean; source: string; sourceId: string; target: string; onEnd: (t: TransferTask) => void }) {
   const task: TransferTask = { tabKey: o.tabKey, kind: "push", image: o.target, source: o.source, id: "", upToDate: false };
-  return begin(task, (onEvent) => dockerApi.push(o.connId, o.source, o.target, o.sudo, onEvent), o.onEnd);
+  return begin(task, (onEvent) => dockerApi.push(o.connId, o.source, o.sourceId, o.target, o.sudo, onEvent), o.onEnd);
 }
 
 export function cancelTransfer(t: TransferTask) {

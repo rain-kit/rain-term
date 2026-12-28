@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::docker_transfer::{Direction, Layers, Update, stop_fn};
 use crate::i18n::Msg;
@@ -46,6 +47,8 @@ pub struct Plan {
     /// 创建容器时写的镜像，如 nginx:1.25。
     pub image: String,
     pub image_id: String,
+    /// 原始配置的摘要，不受用户编辑表单的影响。
+    pub revision: String,
     pub state: RunState,
     /// docker compose 的项目名；compose 管理的容器不支持更换。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,6 +76,13 @@ pub const COMPOSE_LABEL: &str = "com.docker.compose.project";
 const DEFAULT_SHM: i64 = 64 * 1024 * 1024;
 
 static NULL: Value = Value::Null;
+
+pub(crate) fn revision(data: impl AsRef<[u8]>) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 fn at<'a>(v: &'a Value, path: &[&str]) -> &'a Value {
     path.iter().fold(v, |v, k| v.get(k).unwrap_or(&NULL))
@@ -851,7 +861,22 @@ pub fn plan(c: &Value, image: Option<&Value>, daemon: &Daemon) -> Option<Plan> {
     } else {
         RunState::Stopped
     };
+    // 不能只比较还原的命令：部分配置无法映射为选项，且用户也可以主动编辑选项。
+    // 排除 PID、健康检查日志等运行时数据；保留完整网络配置以检测连接、别名等变化。
+    let raw = serde_json::to_vec(&(
+        &name,
+        cfg,
+        host,
+        c.get("Mounts"),
+        c.pointer("/NetworkSettings/Networks"),
+        c.pointer("/State/Status"),
+        image.and_then(|v| v.get("Config")),
+        &daemon.log_driver,
+        &daemon.cgroup,
+    ))
+    .ok()?;
     Some(Plan {
+        revision: revision(raw),
         compose: labels.get(COMPOSE_LABEL).filter(|p| !p.is_empty()).cloned(),
         auto_remove: flag(host, &["AutoRemove"]),
         image: text(cfg, &["Image"]).to_string(),
@@ -914,11 +939,26 @@ pub struct Input {
     /// 打开弹窗时读到的容器 ID、镜像 ID 和状态；和确认时重新读到的不同时不执行。
     pub id: String,
     pub image_id: String,
+    pub revision: String,
     pub state: RunState,
     pub image: String,
     pub options: Vec<Vec<String>>,
     pub command: Vec<String>,
     pub networks: Vec<Network>,
+}
+
+impl Input {
+    pub fn matches(&self, plan: &Plan) -> bool {
+        self.id == plan.id
+            && self.image_id == plan.image_id
+            && self.state == plan.state
+            && self.revision == plan.revision
+    }
+}
+
+pub fn valid_image_id(id: &str) -> bool {
+    id.strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
 const MAX_ROWS: usize = 1000;
@@ -1146,7 +1186,7 @@ pub struct Script<'a> {
 /// 拉取完成后输出 ready，等后端回复 go 才往下走，过了这一步就不能取消了。
 /// 之后 docker 的输出都由 shell 接住，连接断开、输出写不出去时继续执行到成功或回滚。
 /// 更换 compose 服务的镜像也用这一段，img 可以是空格分隔的多个镜像（镜像名里没有空格和通配符），逐个拉取。
-/// 前面要先用 [`stop_fn`] 定义 stop。
+/// 前面要先用 [`stop_fn`] 定义 stop，并定义 pulled，在每个镜像拉取后调用。
 pub const PRELUDE: &str = r#"trap '' HUP PIPE
 LC_ALL=C; export LC_ALL
 say() { printf '%s\n' "$*"; }
@@ -1159,7 +1199,7 @@ for i in $img; do
   ( while read -r x; do :; done; stop "$p" ) <&3 & w=$!
   wait "$p"; rc=$?
   kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
-  [ "$rc" -eq 0 ] || { say "$M fail pull"; exit 1; }
+  [ "$rc" -eq 0 ] && pulled "$i" || { say "$M fail pull"; exit 1; }
 done
 say "$M ready"
 read -r go <&3 && [ "$go" = go ] || exit 1
@@ -1195,7 +1235,7 @@ impl Script<'_> {
             quote(&i.image),
         );
         s.push_str(stop_fn(self.sudo));
-        s.push('\n');
+        s.push_str("\npulled() { :; }\n");
         s.push_str(PRELUDE);
 
         let (options, seccomp) = split_seccomp(&i.options);
@@ -1339,6 +1379,8 @@ pub enum Rollback {
     /// 失败在停止旧容器之前，原来的容器没有变化。
     None,
     Restored,
+    /// Compose 配置文件已经恢复，但未能恢复或验证原服务。
+    FilesRestored,
     /// 回滚也失败了，旧容器还叫备份名。
     Unrestored,
     /// 脚本中途结束，不知道现在的状态。
@@ -1368,6 +1410,8 @@ pub enum RunEvent {
         step: Step,
         /// 失败原因，取自 docker 报错的最后几行。
         reason: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        issues: Vec<Msg>,
         #[serde(skip_serializing_if = "Option::is_none")]
         state: Option<CheckState>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1408,7 +1452,10 @@ pub struct Parser {
     logs: VecDeque<String>,
     state: Option<CheckState>,
     failed: Option<Step>,
-    restored: Option<bool>,
+    rollback: Option<Rollback>,
+    backups: Vec<String>,
+    issues: Vec<Msg>,
+    before_rollback: Vec<String>,
     leftover: bool,
     done: bool,
 }
@@ -1443,7 +1490,10 @@ impl Parser {
             logs: VecDeque::new(),
             state: None,
             failed: None,
-            restored: None,
+            rollback: None,
+            backups: Vec::new(),
+            issues: Vec::new(),
+            before_rollback: Vec::new(),
             leftover: false,
             done: false,
         }
@@ -1454,7 +1504,11 @@ impl Parser {
     }
 
     pub fn reason(&self) -> Vec<String> {
-        self.reason.iter().cloned().collect()
+        self.before_rollback
+            .iter()
+            .chain(&self.reason)
+            .cloned()
+            .collect()
     }
 
     pub fn feed(&mut self, stderr: bool, data: &[u8]) -> Vec<Signal> {
@@ -1523,11 +1577,25 @@ impl Parser {
             }
             "err" => push_limited(&mut self.reason, clip(arg), MAX_REASON),
             "fail" => self.failed = Step::parse(arg),
-            "rollback" => out.push(Signal::Event(RunEvent::Step {
-                step: Step::Rollback,
-            })),
-            "restored" => self.restored = Some(true),
-            "unrestored" => self.restored = Some(false),
+            "rollback" => {
+                self.before_rollback.extend(self.reason.drain(..));
+                out.push(Signal::Event(RunEvent::Step {
+                    step: Step::Rollback,
+                }));
+            }
+            "restored" => self.rollback = Some(Rollback::Restored),
+            "filesRestored" => self.rollback = Some(Rollback::FilesRestored),
+            "unrestored" => self.rollback = Some(Rollback::Unrestored),
+            "backup" => self.backups.push(arg.to_string()),
+            "configMismatch" => self.issues.push(msg!(
+                "err.composeRecreate.configMismatch",
+                "无法确认合并后的 Compose 配置与预期一致，已停止自动部署"
+            )),
+            "serviceMismatch" => self.issues.push(msg!(
+                "err.composeRecreate.serviceMismatch",
+                "服务 {service} 的镜像标签、镜像 ID、容器数或状态与预期不符，或无法核实",
+                service = arg
+            )),
             "state" => {
                 let mut it = arg.split_whitespace();
                 self.state = Some(CheckState {
@@ -1554,25 +1622,30 @@ impl Parser {
                 self.line(stderr, &line, &mut Vec::new());
             }
         }
+        // 普通容器的备份名预先已知；Compose 仅采用脚本逐一确认仍存在的备份。
+        let backup = if backup.is_empty() {
+            self.backups.join("\n")
+        } else {
+            backup.to_string()
+        };
         if self.done {
             return Some(RunEvent::Done {
-                leftover: self.leftover.then(|| backup.to_string()),
+                leftover: (self.leftover || !self.backups.is_empty()).then_some(backup),
             });
         }
         let step = self.failed?;
-        let rollback = match (step, self.restored) {
-            (Step::Pull | Step::Stop, _) => Rollback::None,
-            (_, Some(true)) => Rollback::Restored,
-            (_, Some(false)) => Rollback::Unrestored,
-            (_, None) => return None,
+        let rollback = match step {
+            Step::Pull | Step::Stop => Rollback::None,
+            _ => self.rollback?,
         };
         Some(RunEvent::Failed {
             step,
             reason: self.reason(),
+            issues: self.issues.clone(),
             state: self.state.clone(),
             logs: (step == Step::Check).then(|| self.logs.iter().cloned().collect()),
             rollback,
-            backup: backup.to_string(),
+            backup,
         })
     }
 }
@@ -2017,6 +2090,7 @@ mod tests {
             container: "web".into(),
             id: "abc".into(),
             image_id: "sha256:aaaa".into(),
+            revision: String::new(),
             state: RunState::Running,
             image: "nginx:1.27".into(),
             options: vec![
@@ -2137,6 +2211,34 @@ mod tests {
         assert!(s.contains("say \"$M step check\""));
         assert!(s.contains("&& $D start -- \"$cid\" >/dev/null 2>&1; then say \"$M restored\""));
         assert!(s.contains("e=$($D stop -- \"$cid\""));
+    }
+
+    #[test]
+    fn reject_stale_config_without_comparing_user_edits() {
+        let original = container();
+        let read = |c: &Value| plan(c, Some(&image()), &daemon()).unwrap();
+        let p = read(&original);
+        let mut request = input();
+        request.id = p.id;
+        request.image_id = p.image_id;
+        request.revision = p.revision;
+        request.options = vec![vec!["--restart".into(), "always".into()]];
+        request.networks.clear();
+        request.command = vec!["custom".into()];
+        assert!(request.matches(&read(&original)));
+        for (field, value) in [
+            ("HostConfig", json!({"RestartPolicy":{"Name":"always"}})),
+            ("HostConfig", json!({"Memory": 1024})),
+            ("NetworkSettings", json!({"Networks":{"extra":{}}})),
+            ("Name", json!("/renamed")),
+        ] {
+            let mut changed = original.clone();
+            changed[field] = value;
+            assert!(!request.matches(&read(&changed)), "{field}");
+        }
+        let mut live = original;
+        live["State"]["Pid"] = json!(12345);
+        assert!(request.matches(&read(&live)));
     }
 
     #[test]
@@ -2262,6 +2364,45 @@ mod tests {
     }
 
     #[test]
+    fn reports_verified_compose_backups_and_both_failures() {
+        let mut p = Parser::new("#r", 0);
+        feed(
+            &mut p,
+            "#r step up\n#r err deploy failed\n#r fail up\n#r rollback\n#r err restart failed\n#r filesRestored\n",
+        );
+        let Some(RunEvent::Failed {
+            reason,
+            rollback,
+            backup,
+            ..
+        }) = p.finish("")
+        else {
+            panic!()
+        };
+        assert_eq!(rollback, Rollback::FilesRestored);
+        assert_eq!(reason, ["deploy failed", "restart failed"]);
+        assert!(backup.is_empty());
+
+        let mut p = Parser::new("#r", 0);
+        feed(
+            &mut p,
+            "#r step check\n#r serviceMismatch web\n#r fail check\n#r rollback\n#r err cp: permission denied\n#r backup /a.yml.bak\n#r backup /b c.yml.bak\n#r unrestored\n",
+        );
+        let Some(RunEvent::Failed {
+            issues,
+            rollback,
+            backup,
+            ..
+        }) = p.finish("")
+        else {
+            panic!()
+        };
+        assert_eq!(rollback, Rollback::Unrestored);
+        assert_eq!(issues[0].i18n, "err.composeRecreate.serviceMismatch");
+        assert_eq!(backup, "/a.yml.bak\n/b c.yml.bak");
+    }
+
+    #[test]
     fn parses_failures() {
         let mut p = Parser::new("#rt-1", 0);
         feed(&mut p, "#rt-1 step pull\n");
@@ -2274,6 +2415,7 @@ mod tests {
             p.finish("web_old"),
             Some(RunEvent::Failed {
                 step: Step::Pull,
+                issues: vec![],
                 reason: vec!["Error response from daemon: manifest for nginx:1.99 not found: manifest unknown".into()],
                 state: None,
                 logs: None,
@@ -2363,6 +2505,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(RunEvent::Failed {
+                issues: vec![],
                 step: Step::Check,
                 reason: vec![],
                 state: Some(CheckState {

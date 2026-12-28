@@ -188,14 +188,24 @@ pub fn pull_command(sudo: bool, image: &str) -> String {
     cancellable(sudo, "", &format!("{} pull -- {image}", docker(sudo)))
 }
 
-/// 推送镜像的命令：target 和 source 不同时先用 docker tag 打上新名称。镜像名的要求同 [`pull_command`]。
-pub fn push_command(sudo: bool, source: &str, target: &str) -> String {
+/// 仅脚本自己的校验使用此退出码。
+pub const TAG_CHANGED: u32 = 73;
+
+/// 标签在确认期间可能被重用。先核对来源，按完整 ID 打标签，推送前再核对目标（包括原名推送）。
+/// 镜像名的要求同 [`pull_command`]；source_id 必须是校验过的完整镜像 ID。
+pub fn push_command(sudo: bool, source: &str, source_id: &str, target: &str) -> String {
     let d = docker(sudo);
-    let before = if source == target {
-        String::new()
-    } else {
-        format!("{d} tag -- {source} {target} || exit $?; ")
+    let check = |name: &str| {
+        format!(
+            "id=$({d} image inspect --format \"{{{{.Id}}}}\" -- {name}) || exit $?; [ \"$id\" = {source_id} ] || exit {TAG_CHANGED}; "
+        )
     };
+    let mut before = String::new();
+    if source != target {
+        before.push_str(&check(source));
+        before.push_str(&format!("{d} tag -- {source_id} {target} || exit $?; "));
+    }
+    before.push_str(&check(target));
     cancellable(sudo, &before, &format!("{d} push -- {target}"))
 }
 
@@ -327,6 +337,39 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn moved_tag_stops_before_push() {
+        let selected = format!("sha256:{}", "a".repeat(64));
+        let moved = format!("sha256:{}", "b".repeat(64));
+        for target in ["app:latest", "app:release"] {
+            let cmd = push_command(false, "app:latest", &selected, target);
+            let body = cmd
+                .strip_prefix("sh -c '")
+                .unwrap()
+                .strip_suffix('\'')
+                .unwrap();
+            // 驱动真实的校验分支，但用 shell 函数拦截所有 Docker 命令。
+            let mock = format!(
+                "docker() {{ case \"$1\" in image) echo {moved} ;; *) echo unexpected: \"$*\"; exit 2 ;; esac; }}\n"
+            );
+            let result = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(mock + body)
+                .output();
+            if cfg!(windows)
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return;
+            }
+            let out = result.unwrap();
+            assert_eq!(out.status.code(), Some(TAG_CHANGED as i32));
+            assert!(out.stdout.is_empty(), "不能执行 tag 或 push");
+        }
+    }
+
+    #[test]
     fn commands() {
         let cmd = pull_command(true, "registry.example.com:5000/team/app:v1");
         assert!(cmd.starts_with("sh -c 'exec 3<&0; kids() {"));
@@ -339,13 +382,26 @@ mod tests {
         let cmd = pull_command(false, "nginx");
         assert!(cmd.contains("}; docker pull -- nginx &") && !cmd.contains("sudo"));
 
-        let cmd = push_command(false, "app:v1", "registry.example.com/team/app:v1");
-        assert!(cmd.contains(
-            "}; docker tag -- app:v1 registry.example.com/team/app:v1 || exit $?; docker push -- registry.example.com/team/app:v1 &"
-        ));
+        let id = format!("sha256:{}", "1".repeat(64));
+        assert!(super::super::docker_run::valid_image_id(&id));
+        assert!(!super::super::docker_run::valid_image_id("sha256:abc"));
+        let cmd = push_command(false, "app:v1", &id, "registry.example.com/team/app:v1");
+        let (before, after) = cmd
+            .split_once(&format!(
+                "docker tag -- {id} registry.example.com/team/app:v1"
+            ))
+            .unwrap();
+        assert!(before.contains("-- app:v1)"));
+        assert!(before.contains(&format!("[ \"$id\" = {id} ] || exit {TAG_CHANGED}")));
+        assert!(after.contains("-- registry.example.com/team/app:v1)"));
+        assert!(after.contains(&format!(
+            "exit {TAG_CHANGED}; docker push -- registry.example.com/team/app:v1 &"
+        )));
         assert_eq!(cmd.matches('\'').count(), 2);
-        let cmd = push_command(true, "team/app:v1", "team/app:v1");
+        let cmd = push_command(true, "team/app:v1", &id, "team/app:v1");
         assert!(!cmd.contains(" tag "), "名称相同时不打新名称");
-        assert!(cmd.contains("}; sudo -n docker push -- team/app:v1 &"));
+        assert!(cmd.contains(&format!(
+            "[ \"$id\" = {id} ] || exit {TAG_CHANGED}; sudo -n docker push -- team/app:v1 &"
+        )));
     }
 }

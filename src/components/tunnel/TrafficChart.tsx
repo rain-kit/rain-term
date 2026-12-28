@@ -85,11 +85,13 @@ export default function TrafficChart({ history }: { history: TrafficPoint[] }) {
     const padTop = 20;
     const padBottom = 6;
     const plotH = Math.max(0, h - padTop - padBottom);
-    const peak = history.reduce((m, p) => Math.max(m, p.up, p.down), 0);
+    // 按实际采样时间定位；休眠或事件中断时，间隔不能压缩成相邻两秒。
+    const span = HISTORY_SIZE * 1000;
+    const end = history.at(-1)?.t ?? Date.now();
+    const visible = history.filter((p) => p.t > end - span);
+    const peak = visible.reduce((m, p) => Math.max(m, p.up, p.down), 0);
     const max = niceMax(peak);
-    const step = w / (HISTORY_SIZE - 1);
-    const offset = HISTORY_SIZE - history.length;
-    const xOf = (i: number) => (i + offset) * step;
+    const xOf = (time: number) => w * (1 - (end - time) / span);
     const yOf = (v: number) => padTop + plotH - (Math.min(v, max) / max) * plotH;
 
     ctx.strokeStyle = dark ? "#2a2f39" : "#e5e7ec";
@@ -112,7 +114,7 @@ export default function TrafficChart({ history }: { history: TrafficPoint[] }) {
     ctx.textAlign = "left";
 
     for (const key of ["up", "down"] as const) {
-      const pts = history.map((p, i) => [xOf(i), yOf(p[key])] as const);
+      const pts = visible.map((p) => [xOf(p.t), yOf(p[key])] as const);
       drawSeries(ctx, pts, COLORS[key], padTop, padTop + plotH);
     }
   }, [history, size, dark, locale]);

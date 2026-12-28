@@ -202,9 +202,9 @@ export function plannedSteps(state: RecreateState, networks: number): RecreateSt
   ];
 }
 
-/** 更换 compose 服务的镜像：要换的服务都没在运行时只重建，不启动也不检查。 */
-export function plannedComposeSteps(anyRunning: boolean): RecreateStep[] {
-  return ["pull", "edit", "up", ...(anyRunning ? (["check"] as const) : []), "cleanup"];
+/** 只重建不启动时也要核对镜像和停止状态。 */
+export function plannedComposeSteps(): RecreateStep[] {
+  return ["pull", "edit", "up", "check", "cleanup"];
 }
 
 /** compose 项目的任务按项目区分：更换时容器会重建，ID 会变。 */
@@ -376,7 +376,7 @@ export function startComposeRecreate(o: {
     from: one?.from ?? "",
     to: one?.to ?? "",
     state: anyRunning ? "running" : "stopped",
-    steps: plannedComposeSteps(anyRunning).map((step) => ({ step, status: "wait" })),
+    steps: plannedComposeSteps().map((step) => ({ step, status: "wait" })),
     upToDate: false,
   };
   return begin(task, (onEvent) => dockerApi.composeRun(o.connId, o.sudo, input, onEvent), o.onEnd);

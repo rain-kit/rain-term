@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use chrono::Local;
+use tokio::net::TcpListener;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use super::conn::{ConnService, DialSpec};
+use super::traffic::TrafficService;
 use crate::core::ssh::jump::{self, Hop};
 use crate::core::ssh::{SshClient, SshError, speed};
 use crate::core::tunnel::{self, Runner, SshDialer};
@@ -62,6 +64,7 @@ pub struct TunnelService {
     conns: Arc<ConnService>,
     events: Arc<dyn EventSink>,
     tuning: Tuning,
+    traffic: Option<Arc<TrafficService>>,
     /// 已启动（含连接失败）的隧道；停止后移除。
     running: Mutex<HashMap<String, Arc<Runner>>>,
     /// 正在进行的测速，键为测速 ID。
@@ -96,11 +99,22 @@ impl TunnelService {
         events: Arc<dyn EventSink>,
         tuning: Tuning,
     ) -> Arc<Self> {
+        Self::with_traffic(store, conns, events, tuning, None)
+    }
+
+    pub fn with_traffic(
+        store: TunnelStore,
+        conns: Arc<ConnService>,
+        events: Arc<dyn EventSink>,
+        tuning: Tuning,
+        traffic: Option<Arc<TrafficService>>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|me| TunnelService {
             store,
             conns,
             events,
             tuning,
+            traffic,
             running: Mutex::new(HashMap::new()),
             speeds: Mutex::default(),
             on_change: Mutex::new(Vec::new()),
@@ -214,6 +228,7 @@ impl TunnelService {
 
     /// 新建（ID 为空）或修改隧道。运行中的隧道修改后会自动重启以应用新配置。
     pub async fn save(&self, req: SaveTunnelReq) -> ApiResult<TunnelView> {
+        let _op = self.op.lock().await;
         let mut t = req.tunnel;
         let now = Local::now();
         let is_new = t.id.is_empty();
@@ -243,6 +258,56 @@ impl TunnelService {
         }
         check.validate().map_err(|e| error::TUNNEL_INVALID.msg(e))?;
 
+        let old = self.get_running(&t.id);
+        // 换端口时先保留新监听，绑定失败不影响旧隧道。复用原端口才需要先停止。
+        let release_first = old.as_ref().is_some_and(|r| {
+            t.kind != TunnelType::Remote
+                && r.def().kind != TunnelType::Remote
+                && t.listen_port != 0
+                && r.listen_addr()
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|addr| i32::from(addr.port()) == t.listen_port)
+        });
+        if release_first {
+            self.stop_locked(&t.id).await;
+        }
+        let saved = async {
+            let listener = if old.is_some() && t.kind != TunnelType::Remote {
+                Some(
+                    Runner::bind_local(&check)
+                        .await
+                        .map_err(|e| error::TUNNEL_START_FAILED.msg(e))?,
+                )
+            } else {
+                None
+            };
+            self.persist(&t, is_new, clear)?;
+            Ok::<_, ApiError>(listener)
+        }
+        .await;
+        let listener = match saved {
+            Ok(ln) => ln,
+            Err(e) => {
+                if release_first {
+                    if let Err(restore) = self.start_locked(&t.id).await {
+                        warn!(tunnel = %t.name, err = %restore, "恢复原隧道失败");
+                    }
+                    self.changed();
+                }
+                return Err(e);
+            }
+        };
+        if old.is_some() {
+            if !release_first {
+                self.stop_locked(&t.id).await;
+            }
+            self.launch(check, conn.name, listener).await?;
+        }
+        self.changed();
+        Ok(self.view(t))
+    }
+
+    fn persist(&self, t: &Tunnel, is_new: bool, clear: bool) -> ApiResult<()> {
         let secret = if clear {
             Some("")
         } else if !t.proxy_pass.is_empty() {
@@ -250,7 +315,16 @@ impl TunnelService {
         } else {
             None
         };
-        if let Some(value) = secret.filter(|v| !(is_new && v.is_empty())) {
+        let secret = secret.filter(|v| !(is_new && v.is_empty()));
+        let mut previous = String::new();
+        if let Some(value) = secret {
+            if !is_new {
+                previous = self
+                    .conns
+                    .secrets()
+                    .get(&t.id, PROXY_PASS)
+                    .map_err(|e| error::SECRET_READ_FAILED.cause(e))?;
+            }
             self.conns
                 .secrets()
                 .set(&t.id, PROXY_PASS, value)
@@ -259,18 +333,16 @@ impl TunnelService {
                     error::SECRET_STORE_FAILED.cause(e)
                 })?;
         }
-        self.store.save_one(t.clone()).map_err(store_err)?;
-        info!(tunnel = %t.name, new = is_new, "隧道已保存");
-
-        if !is_new && self.get_running(&t.id).is_some() {
-            self.stop(&t.id).await;
-            if let Err(e) = self.start(&t.id).await {
-                self.changed();
-                return Err(e);
+        if let Err(e) = self.store.save_one(t.clone()) {
+            if secret.is_some() {
+                if let Err(restore) = self.conns.secrets().set(&t.id, PROXY_PASS, &previous) {
+                    warn!(tunnel = %t.name, err = %restore, "恢复代理密码失败");
+                }
             }
+            return Err(store_err(e));
         }
-        self.changed();
-        Ok(self.view(t))
+        info!(tunnel = %t.name, new = is_new, "隧道已保存");
+        Ok(())
     }
 
     /// 复制一条隧道（含代理密码），名称加“副本”，不自动启动。
@@ -288,7 +360,8 @@ impl TunnelService {
     }
 
     pub async fn delete(&self, id: &str) -> ApiResult<()> {
-        self.stop(id).await;
+        let _op = self.op.lock().await;
+        self.stop_locked(id).await;
         let t = self.store.get(id).map_err(store_err)?;
         self.store.delete(id).map_err(store_err)?;
         self.forget(&t);
@@ -298,6 +371,9 @@ impl TunnelService {
     }
 
     fn forget(&self, t: &Tunnel) {
+        if let Some(traffic) = &self.traffic {
+            traffic.remove(&t.id);
+        }
         if let Err(e) = self.conns.secrets().set(&t.id, PROXY_PASS, "") {
             warn!(tunnel = %t.name, err = %e, "删除代理密码失败");
         }
@@ -305,13 +381,14 @@ impl TunnelService {
 
     /// 停止并删除使用这个连接的隧道，返回删掉的隧道 ID。连接被删除后调用。
     pub async fn delete_by_conn(&self, conn_id: &str) -> Vec<String> {
+        let _op = self.op.lock().await;
         let list = self.store.list().unwrap_or_default();
         let gone: Vec<Tunnel> = list.into_iter().filter(|t| t.conn_id == conn_id).collect();
         if gone.is_empty() {
             return Vec::new();
         }
         for t in &gone {
-            self.stop(&t.id).await;
+            self.stop_locked(&t.id).await;
         }
         let ids: HashSet<&str> = gone.iter().map(|t| t.id.as_str()).collect();
         let r = self.store.modify(|list| {
@@ -332,6 +409,16 @@ impl TunnelService {
 
     /// 连接被修改后，重启正在运行并且经过它（直接使用或作为跳板机）的隧道。
     pub async fn restart_by_conn(&self, conn_id: &str) {
+        self.restart_by_conns(&HashSet::from([conn_id.to_owned()]))
+            .await;
+    }
+
+    /// 同一条跳板链可能有多个连接引用同一个登录用户，只重启一次。
+    pub async fn restart_by_conns(&self, ids: &HashSet<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let _op = self.op.lock().await;
         let Ok(conns) = self.conns.list() else { return };
         let jumps: HashMap<&str, &str> = conns
             .iter()
@@ -341,7 +428,7 @@ impl TunnelService {
             let mut cur = Some(start);
             for _ in 0..=jumps.len() {
                 match cur {
-                    Some(id) if id == conn_id => return true,
+                    Some(id) if ids.contains(id) => return true,
                     Some(id) => cur = jumps.get(id).copied(),
                     None => return false,
                 }
@@ -356,8 +443,8 @@ impl TunnelService {
             .collect();
         for (id, name) in affected {
             info!(tunnel = %name, "连接已修改，重启隧道");
-            self.stop(&id).await;
-            if let Err(e) = self.start(&id).await {
+            self.stop_locked(&id).await;
+            if let Err(e) = self.start_locked(&id).await {
                 warn!(tunnel = %name, err = %e.msg.text(), "连接修改后重启隧道失败");
             }
         }
@@ -370,27 +457,35 @@ impl TunnelService {
     }
 
     pub async fn start(&self, id: &str) -> ApiResult<()> {
+        let _op = self.op.lock().await;
+        self.start_locked(id).await
+    }
+
+    async fn start_locked(&self, id: &str) -> ApiResult<()> {
         let mut t = self.store.get(id).map_err(store_err)?;
         self.fill_secrets(&mut t)?;
         let conn = self
             .check_conn(&t.conn_id)
             .map_err(|e| error::TUNNEL_START_FAILED.msg(e))?;
 
-        let _op = self.op.lock().await;
-        let old = {
-            let mut running = self.running.lock().unwrap();
-            match running.get(id) {
-                // 失败的隧道允许直接再次启动。
-                Some(r) if r.status().state != TunnelState::Failed => return Ok(()),
-                _ => running.remove(id),
+        if let Some(r) = self.get_running(id) {
+            // 失败的隧道允许直接再次启动。
+            if r.status().state != TunnelState::Failed {
+                return Ok(());
             }
-        };
-        if let Some(old) = old {
-            old.stop().await;
+            self.stop_locked(id).await;
         }
+        self.launch(t, conn.name, None).await
+    }
 
+    async fn launch(
+        &self,
+        t: Tunnel,
+        server: String,
+        listener: Option<TcpListener>,
+    ) -> ApiResult<()> {
         let mut opts = tunnel::Options::new(self.dialer(&t));
-        opts.server = conn.name;
+        opts.server = server;
         let me = self.me.clone();
         opts.on_status = Some(Arc::new(move |st| {
             if let Some(svc) = me.upgrade() {
@@ -406,12 +501,16 @@ impl TunnelService {
         opts.max_backoff = self.tuning.max_backoff;
 
         let name = t.name.clone();
+        let id = t.id.clone();
         let runner = Runner::new(t, opts);
-        if let Err(e) = runner.start().await {
+        if let Err(e) = runner.start_with_listener(listener).await {
             warn!(tunnel = %name, err = e.text(), "隧道启动失败");
             return Err(error::TUNNEL_START_FAILED.msg(e));
         }
-        self.running.lock().unwrap().insert(id.to_string(), runner);
+        if let Some(traffic) = &self.traffic {
+            traffic.started(&id, runner.stats());
+        }
+        self.running.lock().unwrap().insert(id, runner);
         self.notify_change();
         Ok(())
     }
@@ -459,10 +558,21 @@ impl TunnelService {
 
     pub async fn stop(&self, id: &str) {
         let _op = self.op.lock().await;
+        self.stop_locked(id).await;
+    }
+
+    async fn stop_locked(&self, id: &str) {
         let runner = self.running.lock().unwrap().remove(id);
         if let Some(r) = runner {
-            r.stop().await;
+            Self::stop_runner(r, self.traffic.clone()).await;
             self.notify_change();
+        }
+    }
+
+    async fn stop_runner(r: Arc<Runner>, traffic: Option<Arc<TrafficService>>) {
+        r.stop().await;
+        if let Some(traffic) = traffic {
+            traffic.stopped(&r.def().id, r.stats());
         }
     }
 
@@ -504,7 +614,7 @@ impl TunnelService {
         }
         let tasks: Vec<_> = all
             .into_iter()
-            .map(|r| tokio::spawn(async move { r.stop().await }))
+            .map(|r| tokio::spawn(Self::stop_runner(r, self.traffic.clone())))
             .collect();
         for t in tasks {
             let _ = t.await;
@@ -819,6 +929,62 @@ mod tests {
         assert_eq!(left, [tb]);
         assert!(!f.conns.secrets().has(&ta, PROXY_PASS), "代理密码一起删除");
         assert!(f.svc.delete_by_conn(&a).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn account_dial_changes_restart_direct_and_jump_tunnels_only() {
+        use crate::commands::accounts::save_and_restart;
+        use crate::model::{Account, SaveAccountReq, tests::ssh_of_mut};
+
+        let f = fixture();
+        let mut req = SaveAccountReq {
+            account: Account {
+                user: "alice".into(),
+                password: "first".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        req.account = save_and_restart(&f.conns, &f.svc, req.clone())
+            .await
+            .unwrap()
+            .account;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut host = ssh("jump", "");
+        let params = ssh_of_mut(&mut host);
+        params.host = "127.0.0.1".into();
+        params.port = listener.local_addr().unwrap().port().into();
+        let other = add_conn(&f, host.clone());
+        *host.account_ref_mut() = req.account.id.clone();
+        let jump = add_conn(&f, host);
+        let target = add_conn(&f, ssh("target", &jump));
+        for id in [&jump, &target, &other] {
+            let mut t = tunnel(TunnelType::Dynamic, id);
+            t.listen_port = 0;
+            let id = add_tunnel(&f, t).await.tunnel.id;
+            f.svc.start(&id).await.unwrap();
+        }
+        let before = f.svc.snapshot_running();
+        req.account.name = "renamed".into();
+        save_and_restart(&f.conns, &f.svc, req.clone())
+            .await
+            .unwrap();
+        for (id, r) in &before {
+            assert!(
+                Arc::ptr_eq(r, &f.svc.get_running(id).unwrap()),
+                "只改名称不重启"
+            );
+        }
+        req.account.user = "bob".into();
+        save_and_restart(&f.conns, &f.svc, req).await.unwrap();
+        for (id, r) in &before {
+            assert_eq!(
+                Arc::ptr_eq(r, &f.svc.get_running(id).unwrap()),
+                r.def().conn_id == other
+            );
+        }
+        assert_eq!(f.conns.dial_params(&jump).unwrap().user, "bob");
+        f.svc.stop_all().await;
     }
 
     #[tokio::test]

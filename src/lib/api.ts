@@ -99,7 +99,7 @@ export function errorMessage(e: unknown): string {
 
 export const settingsApi = {
   get: () => invoke<Settings>("settings_get"),
-  save: (input: SettingsInput) => invoke<Settings>("settings_save", { input }),
+  save: (input: Partial<SettingsInput>) => invoke<Settings>("settings_save", { input }),
   setAutoLaunch: (enable: boolean) => invoke<Settings>("settings_set_autolaunch", { enable }),
   saveProxy: (input: ProxyInput) => invoke<Settings>("proxy_save", { input }),
   /** 经代理连接 github.com:443，返回耗时（毫秒）。密码留空时用已保存的。 */
@@ -128,8 +128,8 @@ export const connApi = {
   exportTo: (ids: string[], password: string) => invoke<ExportResult | null>("conn_export", { ids, password }),
   /** 弹出文件选择框，检查是本应用导出的文件后返回路径；取消时返回 null。 */
   pickImport: () => invoke<string | null>("conn_import_pick"),
-  /** 用导出密码导入选好的文件；文件里带有工具配置和系统设置时一并替换。 */
-  importFrom: (path: string, password: string) => invoke<ImportResult>("conn_import", { path, password }),
+  /** 部分导入后传回 resume，防止误把已替换的文件当成原备份继续导入。 */
+  importFrom: (path: string, password: string, resume?: string) => invoke<ImportResult>("conn_import", { path, password, resume }),
   /** 选择 FinalShell 数据目录并导入。取消时返回 null。 */
   importFinalShellDir: () => invoke<number | null>("conn_import_dir"),
   /** 选择 MobaXterm 会话文件并导入。取消时返回 null。 */
@@ -222,9 +222,9 @@ export const sftpApi = {
   remove: (id: string, paths: string[]) => invoke<void>("sftp_remove", { id, paths }),
   /** 读取文本文件的开头部分，二进制文件报错。 */
   preview: (id: string, path: string) => invoke<FilePreview>("sftp_preview", { id, path }),
-  /** 用 text 覆盖文件；size、mtime 是预览时给出的值，文件之后被改过、超过 1 MB 或不是 UTF-8 文本时报错；上次保存中断后再保存时带上 retry。 */
-  save: (id: string, path: string, text: string, size: number, mtime?: number, retry?: SaveRetry) =>
-    invoke<FileSaved>("sftp_save", { id, path, text, size, mtime: mtime ?? null, retry: retry ?? null }),
+  /** 每次保存都核对预览原文、大小和修改时间；中断后再带上尝试过的内容。 */
+  save: (id: string, path: string, text: string, size: number, mtime: number | undefined, retry: SaveRetry) =>
+    invoke<FileSaved>("sftp_save", { id, path, text, size, mtime: mtime ?? null, retry }),
   /** 递归计算目录大小；被 cancelDirSize 取消时返回 null。 */
   dirSize: (id: string, path: string) => invoke<DirSize | null>("sftp_dir_size", { id, path }),
   /** 取消这个面板上正在进行的目录大小计算，包括自动统计。 */
@@ -237,8 +237,10 @@ export const sftpApi = {
     ch.onmessage = onSize;
     return invoke<AutoSizeEnd>("sftp_auto_sizes", { id, path, onSize: ch });
   },
-  /** 加入传输队列，同名文件会被覆盖。 */
-  upload: (id: string, localPaths: string[], remoteDir: string) => invoke<Transfer[]>("sftp_upload", { id, localPaths, remoteDir }),
+  /** 只有 overwrite 列出的本批次来源下标已确认可以覆盖。 */
+  upload: (id: string, localPaths: string[], remoteDir: string, overwrite: number[] = []) =>
+    invoke<Transfer[]>("sftp_upload", { id, localPaths, remoteDir, overwrite }),
+  /** 单文件重名时原生对话框询问是否替换，取消返回空数组；其余下载自动避开同名项。 */
   download: (id: string, remotePaths: string[], localDir: string) =>
     invoke<Transfer[]>("sftp_download", { id, remotePaths, localDir }),
   /** 服务器上能用哪些格式压缩和解压；refresh 为 true 时重新检查，不用这个面板上次的结果。 */
@@ -285,10 +287,10 @@ export const dockerApi = {
     return invoke<string>("docker_pull", { connId, image, sudo, onEvent: ch });
   },
   /** 在后台把 source 推送为 target，两者不同时先打上新名称；返回任务 ID，进度和结果推到 onEvent。 */
-  push: (connId: string, source: string, target: string, sudo: boolean, onEvent: (e: TransferEvent) => void) => {
+  push: (connId: string, source: string, sourceId: string, target: string, sudo: boolean, onEvent: (e: TransferEvent) => void) => {
     const ch = new Channel<TransferEvent>();
     ch.onmessage = onEvent;
-    return invoke<string>("docker_push", { connId, source, target, sudo, onEvent: ch });
+    return invoke<string>("docker_push", { connId, source, sourceId, target, sudo, onEvent: ch });
   },
   /** 服务器上用 docker login 登录过的仓库地址，Docker Hub 写作 docker.io。 */
   registryLogins: (connId: string, sudo: boolean) => invoke<string[]>("docker_registry_logins", { connId, sudo }),
@@ -417,8 +419,14 @@ export const logApi = {
   openDir: () => invoke<void>("open_log_dir"),
 };
 
+export type CloseAction = "close" | "minimize" | "quit";
+
 export const workspaceApi = {
   get: () => invoke<Workspace>("workspace_get"),
+  takeOpens: () => invoke<string[]>("workspace_take_open_requests"),
+  closeReady: () => invoke<void>("workspace_close_ready"),
+  show: () => invoke<void>("workspace_show"),
+  finishClose: (action: CloseAction) => invoke<void>("workspace_finish_close", { action }),
   saveTabs: (tabs: WorkspaceTab[], active: number | null) => invoke<void>("workspace_save_tabs", { tabs, active }),
   /** 记一次打开连接，用于快速连接里的最近排序。 */
   touch: (connId: string) => invoke<void>("workspace_touch", { connId }),
@@ -444,10 +452,10 @@ export const events = {
   onHostKey: (fn: (p: HostKeyPrompt) => void) => sub<HostKeyPrompt>("hostkey:prompt", fn),
   /** 请求已结束（回答、超时或连接取消），载荷为 requestId。 */
   onHostKeyDone: (fn: (requestId: string) => void) => sub<string>("hostkey:done", fn),
-  /** 点击了托盘菜单里的最近连接，载荷为连接 ID。 */
-  onTrayOpen: (fn: (connId: string) => void) => sub<string>("tray:open", fn),
+  onTrayOpen: (take: () => void) => sub<null>("tray:open", take, take),
+  onWorkspaceClose: (fn: (action: CloseAction) => void, ready: () => void) => sub("workspace:close", fn, ready),
   onUpdate: (fn: (u: UpdateInfo) => void) => sub<UpdateInfo>("update:status", fn),
-  onUpdateProgress: (fn: (p: { downloaded: number; total?: number }) => void) => sub("update:progress", fn),
+  onUpdateProgress: (fn: (p: { downloaded: number; total: number | null; installing: boolean }) => void) => sub("update:progress", fn),
   /** 点击了托盘菜单里的“发现新版本”。 */
   onUpdateOpen: (fn: () => void) => sub<null>("update:open", () => fn()),
   onTunnelChanged: (fn: () => void) => sub<null>("tunnel:changed", () => fn()),
@@ -458,13 +466,16 @@ export const events = {
 };
 
 /** 订阅事件，返回同步的取消函数，方便在 useEffect 中直接使用。 */
-function sub<T>(name: string, fn: (payload: T) => void): () => void {
+function sub<T>(name: string, fn: (payload: T) => void, ready?: () => void): () => void {
   if (!isTauri()) return () => {};
   let un: UnlistenFn | undefined;
   let cancelled = false;
-  listen<T>(name, (e) => fn(e.payload)).then((u) => {
+  listen<T>(name, (e) => { if (!cancelled) fn(e.payload); }).then((u) => {
     if (cancelled) u();
-    else un = u;
+    else {
+      un = u;
+      ready?.();
+    }
   });
   return () => {
     cancelled = true;

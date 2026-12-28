@@ -88,6 +88,7 @@ fn recent_conns(s: &AppState) -> Vec<(String, String)> {
     };
     s.workspace
         .get()
+        .unwrap_or_default()
         .recent
         .into_iter()
         .filter_map(|id| {
@@ -242,8 +243,9 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, String)> {
 
 fn on_menu(app: &AppHandle, id: &str) {
     if let Some(conn_id) = id.strip_prefix(OPEN_PREFIX) {
+        app.state::<AppState>().workspace.request_open(conn_id);
         window::show_main(app);
-        let _ = app.emit(events::TRAY_OPEN, conn_id);
+        let _ = app.emit(events::TRAY_OPEN, ());
         return;
     }
     let Some(svc) = app.try_state::<AppState>().map(|s| s.tunnels.clone()) else {
@@ -252,7 +254,11 @@ fn on_menu(app: &AppHandle, id: &str) {
     match id {
         "show" => window::show_main(app),
         "update" => crate::update::request_open(app),
-        "quit" => app.exit(0),
+        "quit" => {
+            if !window::request_close(app, window::CloseAction::Quit) {
+                app.exit(0);
+            }
+        }
         "tunnel_start_all" => {
             tauri::async_runtime::spawn(async move {
                 for (name, err) in svc.start_all().await {

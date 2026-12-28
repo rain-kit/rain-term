@@ -1,10 +1,11 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Copy, Download, LoaderCircle, RotateCw, Save } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ErrorCode, errorCode, errorMessage } from "../lib/api";
 import { formatBytes } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "../lib/store";
+import { registerDraft } from "../lib/workspace";
 import type { FileEntry, FilePreview, FileSaved, SaveRetry } from "../lib/types";
 import { Button, Confirm, cx, Dialog, Switch } from "./ui";
 
@@ -54,6 +55,10 @@ function countLines(text: string) {
 export default function SftpPreview({
   entry,
   editable,
+  connected,
+  connecting,
+  connectionError,
+  onReconnect,
   read,
   save,
   saveConfirm,
@@ -64,8 +69,12 @@ export default function SftpPreview({
   entry: FileEntry | null;
   /** 打开时设置里的“编辑文本文件”是否开着；窗口打开后不再跟着设置变化。 */
   editable: boolean;
+  connected: boolean;
+  connecting: boolean;
+  connectionError?: string;
+  onReconnect: () => void;
   read: (path: string) => Promise<FilePreview>;
-  save: (path: string, text: string, size: number, mtime?: number, retry?: SaveRetry) => Promise<FileSaved>;
+  save: (path: string, text: string, size: number, mtime: number | undefined, retry: SaveRetry) => Promise<FileSaved>;
   /** 保存前要用户确认时的说明（生产环境、root 身份），不用确认时为空。 */
   saveConfirm?: string;
   onSaved: () => void;
@@ -80,9 +89,17 @@ export default function SftpPreview({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   /** 有未保存的修改时，关闭或刷新前先问要不要放弃。 */
   const [discarding, setDiscarding] = useState<"close" | "reload" | null>(null);
   const [confirmSave, setConfirmSave] = useState(false);
+  const [closingWindow, setClosingWindow] = useState(false);
+  const closeAnswer = useRef<((ok: boolean) => void) | null>(null);
+  const answer = (ok: boolean) => {
+    closeAnswer.current?.(ok);
+    closeAnswer.current = null;
+    setClosingWindow(false);
+  };
   const [wrap, setWrap] = useState(() => localStorage.getItem(WRAP_KEY) === "1");
   const seq = useRef(0);
   /** 打开或上次保存成功之后，保存中断过的内容。 */
@@ -124,6 +141,20 @@ export default function SftpPreview({
   const dirty = canEdit && draft !== base;
   const shown = canEdit ? draft : (data?.text ?? "");
 
+  useLayoutEffect(() => {
+    if (!entry || !dirty) return;
+    return registerDraft(async () => {
+      if (savingRef.current) return false;
+      setDiscarding(null);
+      setConfirmSave(false);
+      return new Promise<boolean>((resolve) => {
+        closeAnswer.current = resolve;
+        setClosingWindow(true);
+      });
+    });
+  }, [entry?.path, dirty, draft]);
+  useLayoutEffect(() => () => { closeAnswer.current?.(false); }, []);
+
   const lines = useMemo(() => countLines(shown), [shown]);
   const gutter = useMemo(() => Array.from({ length: lines }, (_, i) => i + 1).join("\n"), [lines]);
 
@@ -138,11 +169,12 @@ export default function SftpPreview({
   const requestReload = () => entry && (dirty ? setDiscarding("reload") : load(entry.path));
 
   const doSave = async () => {
-    if (!entry || !data || saving) return;
+    if (!entry || !data || savingRef.current || !connected) return false;
     const my = seq.current;
     const text = crlf ? draft.replace(/\n/g, "\r\n") : draft;
     const bom = data.bom ? "\uFEFF" : "";
-    const retry = tried.current.length ? { base: bom + data.text, tried: tried.current } : undefined;
+    const retry = { base: bom + data.text, tried: tried.current };
+    savingRef.current = true;
     setSaving(true);
     try {
       const r = await save(entry.path, bom + text, data.size, data.mtime, retry);
@@ -153,15 +185,18 @@ export default function SftpPreview({
       }
       toast.success(t("sftp.saved"));
       onSaved();
+      return my === seq.current;
     } catch (e) {
       if (my === seq.current && errorCode(e) === ErrorCode.sftpSaveInterrupted) tried.current = [...tried.current, bom + text];
       toast.error(e);
+      return false;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
   const requestSave = () => {
-    if (!dirty || saving) return;
+    if (!dirty || saving || !connected) return;
     if (saveConfirm) setConfirmSave(true);
     else doSave();
   };
@@ -202,20 +237,26 @@ export default function SftpPreview({
               </span>
             )}
           </div>
-          <Button icon={<RotateCw size={14} className={cx(loading && "animate-spin")} />} disabled={loading || saving} onClick={requestReload}>
-            {t("sftp.refresh")}
-          </Button>
+          {connected ? (
+            <Button icon={<RotateCw size={14} className={cx(loading && "animate-spin")} />} disabled={loading || saving} onClick={requestReload}>
+              {t("sftp.refresh")}
+            </Button>
+          ) : (
+            <Button variant="primary" icon={<RotateCw size={14} className={cx(connecting && "animate-spin")} />} disabled={connecting || saving} onClick={onReconnect}>
+              {t("terminal.reconnect")}
+            </Button>
+          )}
           <Button icon={<Copy size={14} />} disabled={!data} onClick={copy}>
             {t("sftp.copyContent")}
           </Button>
-          <Button icon={<Download size={14} />} onClick={() => entry && onDownload(entry)}>
+          <Button icon={<Download size={14} />} disabled={!connected} onClick={() => entry && onDownload(entry)}>
             {t("sftp.download")}
           </Button>
           {canEdit && (
             <Button
               variant="primary"
               icon={saving ? <LoaderCircle size={14} className="animate-spin" /> : <Save size={14} />}
-              disabled={!dirty || saving}
+              disabled={!connected || !dirty || saving}
               onClick={requestSave}
             >
               {t("sftp.save")}
@@ -224,6 +265,9 @@ export default function SftpPreview({
         </>
       }
     >
+      {!connected && connectionError && (
+        <div role="alert" className="mb-2 break-words text-xs text-red-600 dark:text-red-400">{connectionError}</div>
+      )}
       {canEdit ? (
         <div className="flex h-[65vh] overflow-hidden rounded-lg border border-line bg-subtle/40 font-mono text-xs leading-5">
           {!wrap && lines > 0 && (
@@ -233,6 +277,7 @@ export default function SftpPreview({
           )}
           <textarea
             autoFocus
+            readOnly={saving}
             spellCheck={false}
             autoCorrect="off"
             autoCapitalize="off"
@@ -311,6 +356,24 @@ export default function SftpPreview({
         onConfirm={doSave}
         onClose={() => setConfirmSave(false)}
       />
+      <Dialog
+        open={closingWindow}
+        title={t("sftp.closeWindowTitle")}
+        onClose={saving ? undefined : () => answer(false)}
+        footer={
+          <>
+            <Button autoFocus disabled={saving} onClick={() => answer(false)}>{t("common.cancel")}</Button>
+            <Button variant="danger" disabled={saving} onClick={() => answer(true)}>{t("sftp.discard")}</Button>
+            <Button variant="primary" disabled={saving || !connected} onClick={async () => answer(await doSave())}>
+              {t("sftp.save")}
+            </Button>
+          </>
+        }
+      >
+        <p className="break-all">{entry?.path}</p>
+        {saveConfirm && <p className="mt-2 text-amber-600 dark:text-amber-400">{saveConfirm}</p>}
+        {!connected && <p className="mt-2">{t("sftp.closeWindowOffline")}</p>}
+      </Dialog>
     </Dialog>
   );
 }

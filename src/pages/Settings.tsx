@@ -9,6 +9,7 @@ import { PROXY_KIND_LABEL, SHELL_LABEL, shellOptions } from "../lib/format";
 import { useI18n, type Language } from "../lib/i18n";
 import { normalizeSuffixes } from "../lib/logfile";
 import { isEnter } from "../lib/reconnectKey";
+import type { SettingsEdit } from "../lib/settingsQueue";
 import { useConns, useSettings, useToast, useUpdate } from "../lib/store";
 import type {
   ColorScheme,
@@ -39,12 +40,12 @@ type Section = "system" | "proxy" | "terminal" | "sftp" | "tunnel";
 /** 离开设置页再回来时停在上次看的分类。 */
 let lastSection: Section = "system";
 
-function Group({ title, children }: { title: string; children: ReactNode }) {
+function Group({ title, children, disabled }: { title: string; children: ReactNode; disabled?: boolean }) {
   return (
-    <section>
-      <h2 className="mb-2 px-1 text-xs font-semibold tracking-wide text-muted">{title}</h2>
+    <fieldset disabled={disabled} className="min-w-0">
+      <legend className="mb-2 px-1 text-xs font-semibold tracking-wide text-muted">{title}</legend>
       <Card className="divide-y divide-line [&>*]:px-4 [&>*]:py-3.5">{children}</Card>
-    </section>
+    </fieldset>
   );
 }
 
@@ -106,9 +107,15 @@ function ProxySection({ proxy }: { proxy: ProxySettings }) {
   const [busy, setBusy] = useState<"test" | "save" | null>(null);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmOff, setConfirmOff] = useState(false);
+  const revision = useRef(0);
+  const invalidate = () => {
+    revision.current++;
+    setResult(null);
+  };
 
   // 保存后或导入配置后，表单换成新的设置。
   const reset = (p: ProxySettings) => {
+    invalidate();
     setForm(proxyForm(p));
     setPassword("");
     setClearPassword(false);
@@ -118,7 +125,7 @@ function ProxySection({ proxy }: { proxy: ProxySettings }) {
 
   const set = (patch: Partial<typeof form>) => {
     setForm((f) => ({ ...f, ...patch }));
-    setResult(null);
+    invalidate();
   };
   const port = Number(form.port);
   const portOk = Number.isInteger(port) && port >= 1 && port <= 65535;
@@ -129,13 +136,14 @@ function ProxySection({ proxy }: { proxy: ProxySettings }) {
   const using = conns.filter((c) => c.proxy).length;
 
   const test = async () => {
+    const id = revision.current;
     setBusy("test");
     setResult(null);
     try {
       const ms = await settingsApi.testProxy(input());
-      setResult({ ok: true, text: t("settings.proxy.testOk", { ms }) });
+      if (id === revision.current) setResult({ ok: true, text: t("settings.proxy.testOk", { ms }) });
     } catch (e) {
-      setResult({ ok: false, text: errorMessage(e) });
+      if (id === revision.current) setResult({ ok: false, text: errorMessage(e) });
     } finally {
       setBusy(null);
     }
@@ -155,7 +163,7 @@ function ProxySection({ proxy }: { proxy: ProxySettings }) {
 
   return (
     <>
-      <Group title={t("settings.proxy")}>
+      <Group title={t("settings.proxy")} disabled={busy === "save"}>
         <Row title={t("settings.proxy.kind")}>
           <Segmented<ProxyKind>
             value={form.kind}
@@ -191,7 +199,7 @@ function ProxySection({ proxy }: { proxy: ProxySettings }) {
                       onClick={() => {
                         setClearPassword((v) => !v);
                         setPassword("");
-                        setResult(null);
+                        invalidate();
                       }}
                     >
                       {t(clearPassword ? "settings.proxy.keepPassword" : "settings.proxy.clearPassword")}
@@ -207,7 +215,7 @@ function ProxySection({ proxy }: { proxy: ProxySettings }) {
                   }
                   onChange={(e) => {
                     setPassword(e.target.value);
-                    setResult(null);
+                    invalidate();
                   }}
                 />
               </Field>
@@ -273,12 +281,12 @@ export default function Settings({ onBack }: { onBack: () => void }) {
   );
   if (!s) return header;
 
-  const update = (patch: Partial<SettingsInput>) => save(patch).catch(toast.error);
+  const update = (patch: Partial<SettingsInput> | SettingsEdit) => save(patch).catch(toast.error);
   const term = s.terminal;
-  const updateTerm = (patch: Partial<TerminalSettings>) => update({ terminal: { ...term, ...patch } });
+  const updateTerm = (patch: Partial<TerminalSettings>) => update(({ terminal }) => ({ terminal: { ...terminal, ...patch } }));
   const tools = s.tools;
   const updateTools = <K extends keyof ToolsSettings>(group: K, patch: Partial<ToolsSettings[K]>) =>
-    update({ tools: { ...tools, [group]: { ...tools[group], ...patch } } });
+    update(({ tools }) => ({ tools: { ...tools, [group]: { ...tools[group], ...patch } } }));
   // 配置文件里手动改成的值不在预设里时也显示出来。
   const scrollbacks = SCROLLBACKS.includes(term.scrollback) ? SCROLLBACKS : [...SCROLLBACKS, term.scrollback].sort((a, b) => a - b);
 
@@ -468,7 +476,7 @@ export default function Settings({ onBack }: { onBack: () => void }) {
         <Select<ShellType>
           className="w-36"
           value={s.tunnel.shell}
-          onChange={(shell) => update({ tunnel: { ...s.tunnel, shell } })}
+          onChange={(shell) => update(({ tunnel }) => ({ tunnel: { ...tunnel, shell } }))}
           options={shellOptions().map((v) => ({ value: v, label: SHELL_LABEL[v] }))}
         />
       </Row>

@@ -264,7 +264,7 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
 
   // 用指针事件拖动排序：Windows 上原生的文件拖放处理会让 WebView 里的 HTML5 拖放失效。
   // 拖到其他分组的连接上就插到那个位置，拖到分组标题上就放到该分组最后。
-  const pointer = useRef<{ id: string; x: number; y: number; from: string; group: string; order: string[] | null } | null>(null);
+  const pointer = useRef<{ id: string; x: number; y: number; from: string; group: string; order: string[] | null; over?: string } | null>(null);
   useEffect(() => {
     const groupOf = (id: string) => (id === pointer.current?.id ? pointer.current.group : (byId.get(id)?.group ?? ""));
     /** 按界面上分组的先后排好，保证分组顺序不因为拖动改变。 */
@@ -284,13 +284,16 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
       const el = document.elementFromPoint(e.clientX, e.clientY);
       const over = el?.closest<HTMLElement>("[data-conn]")?.dataset.conn;
       const header = el?.closest<HTMLElement>("[data-group]")?.dataset.group;
+      // 同一行只插入一次，避免连续移动或松手时反复交换前后位置。
+      if (over && over === p.over) return;
+      p.over = over;
       const { order } = p;
       let next = order.filter((id) => id !== p.id);
       let group = p.group;
       if (over && over !== p.id) {
         group = byId.get(over)?.group ?? "";
         next.splice(next.indexOf(over) + (order.indexOf(over) > order.indexOf(p.id) ? 1 : 0), 0, p.id);
-      } else if (header !== undefined && header !== p.group) {
+      } else if (header !== undefined) {
         group = header;
         let last = next.length - 1;
         while (last >= 0 && (byId.get(next[last])?.group ?? "") !== header) last--;
@@ -303,13 +306,15 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
       p.group = group;
       setDrag({ id: p.id, order: next, from: p.from, group });
     };
-    const end = (commit: boolean) => () => {
+    const end = (e?: PointerEvent) => {
       const p = pointer.current;
       if (!p?.order) {
         pointer.current = null;
         return;
       }
-      if (commit) {
+      if (e) {
+        // 快速拖动时最后一个移动事件可能还没到达实际落点。
+        onMove(e);
         const ids = byRows(p.order);
         if (p.group !== p.from) move(p.id, p.group, ids);
         else reorder(ids);
@@ -317,7 +322,8 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
       pointer.current = null;
       setDrag(null);
     };
-    const [up, cancel] = [end(true), end(false)];
+    const up = end;
+    const cancel = () => end();
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", up);
     window.addEventListener("pointercancel", cancel);
@@ -506,7 +512,7 @@ export default function ConnList({ title, emptyDesc, activeKey, activeConnId, on
             const target = !!drag && drag.group === g && drag.group !== drag.from;
             return (
               <div
-                key={g || "ungrouped"}
+                key={g}
                 data-group-box={g}
                 className={cx(
                   "group/g mb-1 rounded-lg",

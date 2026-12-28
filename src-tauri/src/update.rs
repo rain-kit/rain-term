@@ -54,6 +54,7 @@ struct Release {
 struct Progress {
     downloaded: u64,
     total: Option<u64>,
+    installing: bool,
 }
 
 pub struct Updater {
@@ -457,7 +458,14 @@ pub async fn install(app: &AppHandle, route: &Route) -> ApiResult<()> {
                 // 分块很碎，每 256KB 或下载完成时才通知一次。
                 if downloaded - reported >= 256 * 1024 || Some(downloaded) == total {
                     reported = downloaded;
-                    let _ = emitter.emit(events::UPDATE_PROGRESS, Progress { downloaded, total });
+                    let _ = emitter.emit(
+                        events::UPDATE_PROGRESS,
+                        Progress {
+                            downloaded,
+                            total,
+                            installing: false,
+                        },
+                    );
                 }
             },
             || {},
@@ -477,6 +485,14 @@ pub async fn install(app: &AppHandle, route: &Route) -> ApiResult<()> {
         })?;
 
     info!(version = %update.version, "安装更新");
+    let _ = app.emit(
+        events::UPDATE_PROGRESS,
+        Progress {
+            downloaded: bytes.len() as u64,
+            total: Some(bytes.len() as u64),
+            installing: true,
+        },
+    );
     update.install(&bytes).map_err(fail)?;
     app.restart();
 }

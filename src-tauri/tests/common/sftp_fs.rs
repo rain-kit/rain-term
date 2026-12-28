@@ -4,12 +4,14 @@ use std::collections::HashMap;
 use std::fs::{self, File as LocalFile, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use russh_sftp::extensions::{POSIX_RENAME, PosixRenameExtension};
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, Status,
+    StatusCode, Version,
 };
 
 pub const HOME: &str = "/home/tester";
@@ -27,6 +29,10 @@ pub enum SetSize {
 /// 模拟的故障，按测试服务器的根目录区分，见 [`faults`]。
 #[derive(Default)]
 pub struct Faults {
+    pub no_mtime: AtomicBool,
+    pub no_replace: AtomicBool,
+    /// 在打开临时文件的瞬间，模拟同一路径已经由其他程序创建。
+    pub collide_temp: AtomicBool,
     /// 每个打开文件的请求额外等待的毫秒数。
     pub open_delay_ms: AtomicU64,
     /// 打开这个文件名来写时回复没有权限。
@@ -143,6 +149,29 @@ impl russh_sftp::server::Handler for FakeFs {
         StatusCode::OpUnsupported
     }
 
+    async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, StatusCode> {
+        let mut v = Version::new();
+        if !self.faults.no_replace.load(Ordering::SeqCst) {
+            v.extensions.insert(POSIX_RENAME.into(), "1".into());
+        }
+        Ok(v)
+    }
+
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> Result<Packet, StatusCode> {
+        if request != POSIX_RENAME {
+            return Err(StatusCode::OpUnsupported);
+        }
+        let paths: PosixRenameExtension =
+            russh_sftp::de::from_bytes(&mut data.into()).map_err(|_| StatusCode::BadMessage)?;
+        fs::rename(self.local(&paths.oldpath), self.local(&paths.newpath)).map_err(code)?;
+        Ok(ok(id).into())
+    }
+
     async fn open(
         &mut self,
         id: u32,
@@ -159,6 +188,9 @@ impl russh_sftp::server::Handler for FakeFs {
             && denied.is_some_and(|n| filename.ends_with(&format!("/{n}")))
         {
             return Err(StatusCode::PermissionDenied);
+        }
+        if filename.ends_with(".part") && self.faults.collide_temp.swap(false, Ordering::SeqCst) {
+            fs::write(self.local(&filename), b"someone else").map_err(code)?;
         }
         let f = OpenOptions::from(pflags)
             .open(self.local(&filename))
@@ -227,10 +259,12 @@ impl russh_sftp::server::Handler for FakeFs {
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
         let m = fs::metadata(self.local(&path)).map_err(code)?;
-        Ok(Attrs {
-            id,
-            attrs: attrs(&m),
-        })
+        let mut attrs = attrs(&m);
+        if self.faults.no_mtime.load(Ordering::SeqCst) {
+            attrs.atime = None;
+            attrs.mtime = None;
+        }
+        Ok(Attrs { id, attrs })
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {

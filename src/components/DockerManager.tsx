@@ -205,7 +205,7 @@ function ImagesPage({ tabKey, connId, docker }: { tabKey: string; connId: string
   const { t } = useI18n();
   const [q, setQ] = useState("");
   const [pulling, setPulling] = useState(false);
-  const [pushing, setPushing] = useState<string | null>(null);
+  const [pushing, setPushing] = useState<{ name: string; id: string } | null>(null);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   // 拉取或推送结束后立即刷新列表，推送时打上的新名称也会显示出来。
   const { finished } = useTransfers();
@@ -261,7 +261,7 @@ function ImagesPage({ tabKey, connId, docker }: { tabKey: string; connId: string
                   const untagged = i.repository === "<none>";
                   // 没有名称或版本的镜像要先打上名称才能推送。
                   const name = untagged || i.tag === "<none>" ? null : `${i.repository}:${i.tag}`;
-                  const push = () => name && setPushing(name);
+                  const push = () => name && setPushing({ name, id: i.id });
                   const blocked = name ? undefined : t("push.untagged");
                   return (
                     <tr

@@ -57,8 +57,8 @@ pub struct ProxyInput {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsInput {
-    theme: String,
-    language: String,
+    theme: Option<String>,
+    language: Option<String>,
     /// 不传时保持不变。
     #[serde(default)]
     terminal: Option<TerminalConfig>,
@@ -68,9 +68,9 @@ pub struct SettingsInput {
     /// 不传时保持不变。
     #[serde(default)]
     tunnel: Option<TunnelConfig>,
-    close_to_tray: bool,
-    minimize_action: String,
-    silent_start: bool,
+    close_to_tray: Option<bool>,
+    minimize_action: Option<String>,
+    silent_start: Option<bool>,
 }
 
 fn settings_view(app: &AppHandle, s: &AppState) -> SettingsView {
@@ -94,14 +94,26 @@ fn settings_view(app: &AppHandle, s: &AppState) -> SettingsView {
     }
 }
 
-/// 写入 config.yaml，内存里的配置由调用方随后更新。
-fn save_config(s: &AppState, cfg: &AppConfig) -> ApiResult<()> {
+/// 所有写入口共用同一把写锁，覆盖读取快照、合并、写盘和发布新快照。
+/// 不持有 config 锁做 I/O 或调用原生窗口。
+fn change_config(
+    s: &AppState,
+    edit: impl FnOnce(&mut AppConfig) -> ApiResult<()>,
+) -> ApiResult<AppConfig> {
+    let mut file = s.config_file.lock().unwrap();
     let old = s.config.lock().unwrap().clone();
-    s.config_file
-        .lock()
-        .unwrap()
-        .save(&old, cfg)
-        .map_err(|e| error::SETTING_SAVE_FAILED.cause(e))
+    let mut cfg = old.clone();
+    edit(&mut cfg)?;
+    if cfg != old {
+        cfg.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
+        file.save(&old, &cfg)
+            .map_err(|e| error::SETTING_SAVE_FAILED.cause(e))?;
+        if cfg.proxy != old.proxy {
+            s.conns.proxy().set_config(cfg.proxy.clone());
+        }
+        *s.config.lock().unwrap() = cfg.clone();
+    }
+    Ok(cfg)
 }
 
 #[tauri::command]
@@ -115,23 +127,33 @@ pub async fn settings_save(
     s: S<'_>,
     input: SettingsInput,
 ) -> ApiResult<SettingsView> {
-    let mut cfg: AppConfig = s.config.lock().unwrap().clone();
-    cfg.ui.theme = input.theme;
-    cfg.ui.language = input.language;
-    if let Some(t) = input.terminal {
-        cfg.terminal = t;
-    }
-    if let Some(t) = input.tools {
-        cfg.tools = t;
-    }
-    if let Some(t) = input.tunnel {
-        cfg.tunnel = t;
-    }
-    cfg.app.close_to_tray = input.close_to_tray;
-    cfg.app.minimize_action = input.minimize_action;
-    cfg.app.silent_start = input.silent_start;
-    cfg.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
-    save_config(&s, &cfg)?;
+    let cfg = change_config(&s, |cfg| {
+        if let Some(v) = input.theme {
+            cfg.ui.theme = v;
+        }
+        if let Some(v) = input.language {
+            cfg.ui.language = v;
+        }
+        if let Some(v) = input.terminal {
+            cfg.terminal = v;
+        }
+        if let Some(v) = input.tools {
+            cfg.tools = v;
+        }
+        if let Some(v) = input.tunnel {
+            cfg.tunnel = v;
+        }
+        if let Some(v) = input.close_to_tray {
+            cfg.app.close_to_tray = v;
+        }
+        if let Some(v) = input.minimize_action {
+            cfg.app.minimize_action = v;
+        }
+        if let Some(v) = input.silent_start {
+            cfg.app.silent_start = v;
+        }
+        Ok(())
+    })?;
 
     window::apply_theme(&app, &cfg.ui.theme);
     i18n::set(&cfg.ui.language);
@@ -144,7 +166,6 @@ pub async fn settings_save(
         silent_start = cfg.app.silent_start,
         "设置已保存"
     );
-    *s.config.lock().unwrap() = cfg;
     Ok(settings_view(&app, &s))
 }
 
@@ -164,18 +185,18 @@ pub async fn settings_set_autolaunch(
 /// 保存设置里的代理。已经建立的连接不受影响，之后新建的连接使用新设置。
 #[tauri::command]
 pub async fn proxy_save(app: AppHandle, s: S<'_>, input: ProxyInput) -> ApiResult<SettingsView> {
-    let mut cfg: AppConfig = s.config.lock().unwrap().clone();
     let mut p = input.config;
     p.host = p.host.trim().to_string();
     p.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
     proxy::check_password(&input.password)?;
-    cfg.proxy = p;
-    let svc = s.conns.proxy();
-    svc.store_password(&input.password, input.clear_password)?;
-    save_config(&s, &cfg)?;
-    svc.set_config(cfg.proxy.clone());
+    let cfg = change_config(&s, |cfg| {
+        s.conns
+            .proxy()
+            .store_password(&input.password, input.clear_password)?;
+        cfg.proxy = p;
+        Ok(())
+    })?;
     info!(kind = %cfg.proxy.kind, host = %cfg.proxy.host, port = cfg.proxy.port, "代理设置已保存");
-    *s.config.lock().unwrap() = cfg;
     Ok(settings_view(&app, &s))
 }
 
@@ -214,37 +235,31 @@ pub(super) fn import_config(
     settings: Option<Settings>,
     proxy_pass: Option<String>,
 ) -> ApiResult<()> {
-    let old: AppConfig = s.config.lock().unwrap().clone();
-    let mut cfg = old.clone();
-    if let Some(tools) = tools {
-        cfg.tools = tools;
-    }
-    if let Some(settings) = settings {
-        cfg.ui = settings.ui;
-        cfg.terminal = settings.terminal;
-        if let Some(t) = settings.tunnel {
-            cfg.tunnel = t;
-        }
-        if let Some(p) = settings.proxy {
-            cfg.proxy = p;
-        }
-    }
-    if let Some(pass) = &proxy_pass {
-        s.conns.proxy().store_password(pass, true)?;
-    }
-    if cfg == old {
-        if proxy_pass.is_some() {
-            let _ = app.emit(events::SETTINGS_CHANGED, ());
-        }
+    if tools.is_none() && settings.is_none() && proxy_pass.is_none() {
         return Ok(());
     }
-    cfg.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
-    save_config(s, &cfg)?;
-    s.conns.proxy().set_config(cfg.proxy.clone());
+    let cfg = change_config(s, |cfg| {
+        if let Some(tools) = tools {
+            cfg.tools = tools;
+        }
+        if let Some(settings) = settings {
+            cfg.ui = settings.ui;
+            cfg.terminal = settings.terminal;
+            if let Some(t) = settings.tunnel {
+                cfg.tunnel = t;
+            }
+            if let Some(p) = settings.proxy {
+                cfg.proxy = p;
+            }
+        }
+        if let Some(pass) = &proxy_pass {
+            s.conns.proxy().store_password(pass, true)?;
+        }
+        Ok(())
+    })?;
     window::apply_theme(app, &cfg.ui.theme);
     i18n::set(&cfg.ui.language);
     tray::refresh(app);
-    *s.config.lock().unwrap() = cfg;
     info!("已导入工具配置和系统设置");
     let _ = app.emit(events::SETTINGS_CHANGED, ());
     Ok(())

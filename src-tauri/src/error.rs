@@ -134,6 +134,8 @@ pub const SFTP_SAVE_INTERRUPTED: Code = Code(
 // -------------------- 工作区 500000 -------------------- //
 pub const WORKSPACE_SAVE_FAILED: Code =
     Code(500001, "err.workspaceSaveFailed", "保存打开的标签失败");
+pub const WORKSPACE_LOAD_FAILED: Code =
+    Code(500002, "err.workspaceLoadFailed", "读取打开的标签失败");
 
 // -------------------- 密钥 700000 -------------------- //
 pub const KEY_NOT_FOUND: Code = Code(700001, "err.keyNotFound", "密钥不存在，可能已被删除");

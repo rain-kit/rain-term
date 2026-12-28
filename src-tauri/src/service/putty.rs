@@ -54,10 +54,14 @@ fn from_keys(keys: &[RegKey], import_key: &mut ImportKey) -> Vec<Connection> {
         let Some(name) = k.child_of("Sessions") else {
             continue;
         };
+        // WinSCP 也使用 Sessions，只检查该分支所属的软件，不检查会话名。
+        let product = k.path.rsplit('\\').nth(2).unwrap_or_default();
+        if !product.eq_ignore_ascii_case("PuTTY") && !product.eq_ignore_ascii_case("KiTTY") {
+            continue;
+        }
         let name = regfile::unmunge(name);
         let protocol = k.get("Protocol");
         if name == "Default Settings"
-            || k.path.to_ascii_lowercase().contains("winscp")
             || !(protocol.is_empty() || protocol.eq_ignore_ascii_case("ssh"))
         {
             continue;
@@ -169,6 +173,29 @@ mod tests {
 "UserName"="k"
 "Folder"="Prod\\Web"
 "#;
+
+    #[test]
+    fn session_names_do_not_determine_the_registry_product() {
+        let keys = regfile::parse(
+            r#"REGEDIT4
+[HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions\web]
+"HostName"="web"
+"Protocol"="ssh"
+[HKEY_CURRENT_USER\Software\SimonTatham\PUTTY\Sessions\WinSCP-DB]
+"HostName"="db"
+"Protocol"="SSH"
+[HKEY_CURRENT_USER\Software\9bis.com\KiTTY\Sessions\winscp]
+"HostName"="other"
+[HKEY_CURRENT_USER\Software\Martin Prikryl\WinSCP 2\Sessions\PuTTY]
+"HostName"="skip"
+"Protocol"="ssh"
+"#,
+        )
+        .unwrap();
+        let conns = from_keys(&keys, &mut |_| None);
+        let names: Vec<_> = conns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["web", "WinSCP-DB", "winscp"]);
+    }
 
     #[test]
     fn parses_sessions_proxies_and_kitty_folders() {

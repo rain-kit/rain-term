@@ -1,5 +1,5 @@
 import { Activity, Container, CopyPlus, FolderOpen, Monitor, PlugZap, SquareTerminal, X, type LucideIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ConnList from "../components/ConnList";
 import DockerLogs from "../components/DockerLogs";
 import DockerManager from "../components/DockerManager";
@@ -23,6 +23,7 @@ import { findTask, recreateTarget, removeTabTasks, removeTask, type RecreateTarg
 import { defaultTab, isIncognito } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { onOpenConnRequest, useConns, useSettings, useToast } from "../lib/store";
+import { layoutWriter, prepareClose, registerRestartGuard } from "../lib/workspace";
 import type { ConnView, ContainerInfo, DockerInfo, FileEntry, PanelMode, PanelPosition, TabKind } from "../lib/types";
 import type { MessageKey } from "../locales/zh-CN";
 
@@ -94,13 +95,16 @@ export default function Terminal({
   onShow: () => void;
 }) {
   const { t, tx } = useI18n();
-  const { settings } = useSettings();
+  const { settings, flushSettings } = useSettings();
   const { conns, loaded } = useConns();
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [active, setActive] = useState<string | null>(null);
   const [closing, setClosing] = useState<Tab[]>([]);
   const [recent, setRecent] = useState<string[]>([]);
   const [restored, setRestored] = useState(false);
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
+  const [writer] = useState(layoutWriter);
+  const [prompt, setPrompt] = useState<{ count: number; answer: (ok: boolean) => void } | null>(null);
   const [panel, setPanel] = useState(loadPanel);
   const seq = useRef(0);
   const toast = useToast();
@@ -157,9 +161,12 @@ export default function Terminal({
   // 恢复上次打开的标签，只显示不连接；连接已被删除的标签直接丢掉。
   useEffect(() => {
     if (!loaded || restored) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     workspaceApi
       .get()
       .then((ws) => {
+        if (cancelled) return;
         const byId = new Map(conns.map((c) => [c.id, c]));
         const list: Tab[] = [];
         let activeKey: string | undefined;
@@ -172,24 +179,34 @@ export default function Terminal({
           if (i === ws.active) activeKey = key;
         });
         setRecent(ws.recent);
-        if (!list.length) return;
-        setTabs((cur) => [...list, ...cur]);
-        setActive((cur) => cur ?? activeKey ?? list[0].key);
+        if (list.length) {
+          setTabs((cur) => [...list, ...cur]);
+          setActive((cur) => cur ?? activeKey ?? list[0].key);
+        }
+        setRestored(true);
       })
-      .catch(() => {})
-      .finally(() => setRestored(true));
-  }, [loaded]);
+      .catch((e) => {
+        if (cancelled) return;
+        const retry = () => setRestoreAttempt((i) => i + 1);
+        if (restoreAttempt < 2) timer = setTimeout(retry, 1000);
+        else toast.error(e, retry);
+      });
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [loaded, restored, conns, restoreAttempt, toast]);
 
   // 标签的组成、顺序或当前标签变化时保存，下次启动时恢复。
   const layout = useMemo(() => tabs.map((x) => `${x.key}:${x.kind}:${x.connId}`).join(","), [tabs]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!restored) return;
-    const timer = setTimeout(() => {
-      const i = tabs.findIndex((x) => x.key === active);
-      workspaceApi.saveTabs(tabs.map((x) => ({ connId: x.connId, kind: x.kind })), i >= 0 ? i : null).catch(() => {});
-    }, 300);
+    const i = tabs.findIndex((x) => x.key === active);
+    const snapshot = tabs.map(({ connId, kind }) => ({ connId, kind }));
+    writer.schedule(() => workspaceApi.saveTabs(snapshot, i >= 0 ? i : null));
+    const timer = setTimeout(() => writer.flush().catch(toast.error), 300);
     return () => clearTimeout(timer);
-  }, [restored, layout, active]);
+  }, [restored, layout, active, writer, toast]);
 
   const open = (c: { id: string; name: string }, kind: TabKind) => {
     const key = `t${++seq.current}`;
@@ -207,7 +224,16 @@ export default function Terminal({
     open(c, defaultTab(c));
     onShow();
   };
-  useEffect(() => events.onTrayOpen((id) => trayOpen.current(id)), []);
+  useEffect(() => {
+    if (!restored) return;
+    let queue = Promise.resolve();
+    return events.onTrayOpen(() => {
+      queue = queue.then(async () => {
+        const ids = await workspaceApi.takeOpens();
+        ids.forEach((id) => trayOpen.current(id));
+      }).catch(toast.error);
+    });
+  }, [restored, toast]);
   useEffect(() => onOpenConnRequest((id) => trayOpen.current(id)), []);
 
   const connect = (tab: Tab) => {
@@ -257,6 +283,31 @@ export default function Terminal({
 
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+
+  useEffect(() => {
+    const ask = (count: number) => new Promise<boolean>((answer) => setPrompt({ count, answer }));
+    const prepare = () => {
+      const count = tabsRef.current.reduce((sum, tab) => sum + tab.busy, 0);
+      return prepareClose(workspaceApi.show, count ? () => ask(count) : null, async () => {
+        await flushSettings();
+        try {
+          await writer.flush();
+        } catch (e) {
+          await workspaceApi.show();
+          if (!(await ask(0))) throw e;
+        }
+      });
+    };
+    const unregister = registerRestartGuard(prepare);
+    const off = events.onWorkspaceClose(async (action) => {
+      try {
+        if (await prepare()) await workspaceApi.finishClose(action);
+      } catch (e) {
+        toast.error(e);
+      }
+    }, () => workspaceApi.closeReady().catch(toast.error));
+    return () => { unregister(); off(); };
+  }, [writer, flushSettings, toast]);
 
   // 终端连上后检测服务器上能不能用 Docker，断开后清掉，重连后重新检测；过期的检测结果丢弃。
   const dockerGen = useRef(new Map<string, number>());
@@ -591,6 +642,15 @@ export default function Terminal({
           </>
         )}
       </ModeLayout>
+      <Confirm
+        open={!!prompt}
+        title={t("common.close")}
+        message={prompt?.count ? t("terminal.closeTransfers", { count: prompt.count }) : t("terminal.closeUnsavedLayout")}
+        danger
+        confirmText={t("common.close")}
+        onConfirm={() => prompt?.answer(true)}
+        onClose={() => { prompt?.answer(false); setPrompt(null); }}
+      />
       <QuickConnect
         open={quickConnect}
         recent={recent}

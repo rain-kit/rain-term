@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use tauri::{AppHandle, State, Wry};
+use tauri::{AppHandle, Manager, State, Wry};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder};
 
 use crate::app::AppState;
@@ -149,20 +149,23 @@ pub struct ImportResult {
 #[tauri::command]
 pub async fn conn_import(
     app: AppHandle,
-    s: S<'_>,
     path: String,
     password: String,
+    resume: Option<String>,
 ) -> ApiResult<ImportResult> {
-    let text = ConnService::read_import_file(Path::new(&path))?;
-    let conns = s.conns.clone();
-    let r = tokio::task::spawn_blocking(move || conns.import(&text, &password))
-        .await
-        .map_err(|e| error::SERVICE_ERROR.cause(e))??;
-    let mut counts = r.counts;
-    counts.tunnels = s.tunnels.import(r.tunnels)?;
-    let settings = r.tools.is_some() || r.settings.is_some();
-    super::settings::import_config(&app, &s, r.tools, r.settings, r.proxy_pass)?;
-    Ok(ImportResult { counts, settings })
+    blocking(move || {
+        let s = app.state::<AppState>();
+        let text = ConnService::read_import_file(Path::new(&path))?;
+        let (counts, settings) = s.conns.import_backup(
+            &text,
+            &password,
+            resume.as_deref(),
+            |tunnels| s.tunnels.import(tunnels),
+            |tools, settings, pass| super::settings::import_config(&app, &s, tools, settings, pass),
+        )?;
+        Ok(ImportResult { counts, settings })
+    })
+    .await
 }
 
 /// 选择 FinalShell 的数据目录（或其中的 conn 目录）并导入。取消时返回 None。
@@ -381,7 +384,7 @@ pub async fn conn_import_electerm(app: AppHandle, s: S<'_>) -> ApiResult<Option<
     s.conns.import_electerm(&path).map(Some)
 }
 
-/// 读注册表要启动 reg 命令，放到阻塞线程里。
+/// 文件导入、解密、读注册表等操作放到阻塞线程里。
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> ApiResult<T> + Send + 'static,
 ) -> ApiResult<T> {

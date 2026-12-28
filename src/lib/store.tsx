@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { accountApi, connApi, errorMessage, events, hostKeyApi, keyApi, settingsApi, tunnelApi, updateApi } from "./api";
 import { setLanguage, t } from "./i18n";
+import { settingsQueue, type SettingsEdit } from "./settingsQueue";
+import { prepareRestart } from "./workspace";
 import type {
   AccountView,
   ConnView,
@@ -69,7 +71,8 @@ function ToastProvider({ children }: { children: ReactNode }) {
 interface SettingsCtx {
   settings: Settings | null;
   dark: boolean;
-  save: (patch: Partial<SettingsInput>) => Promise<void>;
+  save: (patch: Partial<SettingsInput> | SettingsEdit) => Promise<void>;
+  flushSettings: () => Promise<void>;
   setAutoLaunch: (enable: boolean) => Promise<void>;
   /** 返回保存后的设置。 */
   saveProxy: (input: ProxyInput) => Promise<Settings>;
@@ -92,15 +95,16 @@ function useSystemDark() {
 function SettingsProvider({ children }: { children: ReactNode }) {
   const toast = useToast();
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [{ enqueue, flushSettings }] = useState(() => settingsQueue(setSettings));
   const systemDark = useSystemDark();
   const theme = settings?.theme ?? "system";
   const dark = theme === "dark" || (theme === "system" && systemDark);
 
   useEffect(() => {
-    const load = () => settingsApi.get().then(setSettings).catch(toast.error);
+    const load = () => enqueue(() => settingsApi.get()).catch(toast.error);
     load();
     return events.onSettingsChanged(load);
-  }, []);
+  }, [enqueue, toast]);
 
   useEffect(() => {
     if (settings) setLanguage(settings.language, settings.systemLanguage);
@@ -112,40 +116,22 @@ function SettingsProvider({ children }: { children: ReactNode }) {
   }, [dark]);
 
   const save = useCallback(
-    async (patch: Partial<SettingsInput>) => {
-      if (!settings) return;
-      const input: SettingsInput = {
-        theme: settings.theme,
-        language: settings.language,
-        closeToTray: settings.closeToTray,
-        minimizeAction: settings.minimizeAction,
-        silentStart: settings.silentStart,
-        ...patch,
-      };
-      setSettings({ ...settings, ...patch });
-      try {
-        setSettings(await settingsApi.save(input));
-      } catch (e) {
-        setSettings(settings);
-        throw e;
-      }
+    async (patch: Partial<SettingsInput> | SettingsEdit) => {
+      const edit = typeof patch === "function" ? patch : () => patch;
+      await enqueue(async (base) => settingsApi.save(edit(base ?? await settingsApi.get())), edit);
     },
-    [settings],
+    [enqueue],
   );
 
   const setAutoLaunch = useCallback(async (enable: boolean) => {
-    setSettings(await settingsApi.setAutoLaunch(enable));
-  }, []);
+    await enqueue(() => settingsApi.setAutoLaunch(enable));
+  }, [enqueue]);
 
-  const saveProxy = useCallback(async (input: ProxyInput) => {
-    const next = await settingsApi.saveProxy(input);
-    setSettings(next);
-    return next;
-  }, []);
+  const saveProxy = useCallback((input: ProxyInput) => enqueue(() => settingsApi.saveProxy(input)), [enqueue]);
 
   const value = useMemo(
-    () => ({ settings, dark, save, setAutoLaunch, saveProxy }),
-    [settings, dark, save, setAutoLaunch, saveProxy],
+    () => ({ settings, dark, save, flushSettings, setAutoLaunch, saveProxy }),
+    [settings, dark, save, flushSettings, setAutoLaunch, saveProxy],
   );
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
 }
@@ -169,20 +155,34 @@ function ConnsProvider({ children }: { children: ReactNode }) {
   const toast = useToast();
   const [conns, setConns] = useState<ConnView[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const request = useRef(0);
+  const retries = useRef(0);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const refresh = useCallback(async () => {
+    clearTimeout(retryTimer.current);
+    const id = ++request.current;
     try {
-      setConns(await connApi.list());
-    } catch (e) {
-      toast.error(e);
-    } finally {
+      const list = await connApi.list();
+      if (id !== request.current) return;
+      retries.current = 0;
+      setConns(list);
       setLoaded(true);
+    } catch (e) {
+      if (id !== request.current) return;
+      if (retries.current++ < 2) retryTimer.current = setTimeout(refresh, 1000);
+      else toast.error(e, () => void refresh());
     }
   }, []);
 
   useEffect(() => {
     refresh();
-    return events.onConnChanged(refresh);
+    const off = events.onConnChanged(refresh);
+    return () => {
+      request.current++;
+      clearTimeout(retryTimer.current);
+      off();
+    };
   }, [refresh]);
 
   const apply = useCallback(
@@ -376,12 +376,14 @@ export function TrafficProvider({ children }: { children: ReactNode }) {
         }),
       )
       .catch(() => {});
-    return events.onTunnelTraffic((tr) =>
+    return events.onTunnelTraffic((tr) => {
+      const sampled = tr.time ? Date.parse(tr.time) : NaN;
+      const t = Number.isFinite(sampled) ? sampled : Date.now();
       setState((s) => ({
         current: tr,
-        history: [...s.history.slice(-(HISTORY_SIZE - 1)), { t: Date.now(), up: tr.up, down: tr.down }],
-      })),
-    );
+        history: [...s.history.filter((p) => p.t > t - HISTORY_SIZE * 1000 && p.t < t), { t, up: tr.up, down: tr.down }].slice(-HISTORY_SIZE),
+      }));
+    });
   }, []);
   return <TrafficContext.Provider value={state}>{children}</TrafficContext.Provider>;
 }
@@ -436,8 +438,8 @@ interface UpdateCtx {
   /** 主动检查，结果用提示告知。route 为空时直接访问。 */
   check: (route?: UpdateRoute) => Promise<void>;
   installing: boolean;
-  /** 下载进度百分比，大小未知时为 null。 */
-  progress: number | null;
+  /** 下载进度百分比，大小未知时为 null，收到安装事件才进入安装阶段。 */
+  progress: number | null | "installing";
   install: (route?: UpdateRoute) => Promise<void>;
   /** 更新窗口（新版本的更新内容和更新按钮） */
   dialogOpen: boolean;
@@ -517,14 +519,17 @@ function UpdateProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const [installing, setInstalling] = useState(false);
-  const [progress, setProgress] = useState<number | null>(null);
-  useEffect(() => events.onUpdateProgress((p) => setProgress(p.total ? Math.floor((p.downloaded / p.total) * 100) : null)), []);
+  const [progress, setProgress] = useState<UpdateCtx["progress"]>(null);
+  useEffect(() => events.onUpdateProgress((p) => setProgress(
+    p.installing ? "installing" : p.total ? Math.min(100, Math.floor((p.downloaded / p.total) * 100)) : null,
+  )), []);
 
   const install = useCallback(async (route?: UpdateRoute) => {
-    remember(route?.via);
-    setInstalling(true);
-    setProgress(0);
     try {
+      if (!(await prepareRestart())) return;
+      remember(route?.via);
+      setInstalling(true);
+      setProgress(null);
       await updateApi.install(route);
     } catch (e) {
       toast.error(e);

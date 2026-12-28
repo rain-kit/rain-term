@@ -6,8 +6,10 @@ export interface ScriptParam {
   index: number;
   /** 参数赋给的变量名（如 ENV=$1），没有时取用法说明里的名字。 */
   name?: string;
-  /** ${1:-默认值} 里的默认值。 */
+  /** 只预填能确定的常量，不求值脚本里的表达式。 */
   value?: string;
+  /** 无法预填时，脚本是对空字符串也取默认值，还是仅在省略参数时取默认值。 */
+  dynamicDefault?: "empty" | "unset";
   /** case "$1" in start|stop) 这类分支列出的取值。 */
   choices: string[];
 }
@@ -48,11 +50,10 @@ function parseShebang(line: string) {
  * 去掉注释和引号对查找的干扰，保留换行：单引号里的 $ { } 换成空格，反斜杠转义的字符换成空格，
  * 引号作为分界的 here-document 内容整段去掉，不加引号的只去掉其中的引号和转义。
  */
-function clean(text: string) {
-  const src = text.replace(/\r\n?/g, "\n");
+function clean(src: string) {
   let out = "";
   let quote = "";
-  let heredocs: { tag: string; literal: boolean }[] = [];
+  let heredocs: { tag: string; literal: boolean; stripTabs: boolean }[] = [];
   for (let i = 0; i < src.length; i++) {
     const c = src[i];
     if (quote === "'") {
@@ -61,7 +62,8 @@ function clean(text: string) {
       continue;
     }
     if (c === "\\") {
-      out += i + 1 < src.length ? "  " : " ";
+      // 保留行列位置，以便从原文读取未被替换的默认值。
+      out += src[i + 1] === "\n" ? " \n" : i + 1 < src.length ? "  " : " ";
       i++;
       continue;
     }
@@ -80,10 +82,16 @@ function clean(text: string) {
         while (i + 1 < src.length && src[i + 1] !== "\n") i++;
         continue;
       }
-      if (c === "<" && src[i + 1] === "<" && src[i + 2] !== "<") {
-        const m = /^<<-?\s*(?:(\\)?([A-Za-z_][\w.-]*)|(['"])([^'"\n]+)\3)/.exec(src.slice(i, i + 200));
+      if (src.startsWith("<<<", i)) {
+        // here-string 的右侧仍是普通参数，不能从第二个 < 开始匹配 here-document。
+        out += "<<<";
+        i += 2;
+        continue;
+      }
+      if (src.startsWith("<<", i)) {
+        const m = /^<<-?[ \t]*(?:(\\)?([A-Za-z_][\w.-]*)|(['"])([^'"\n]+)\3)/.exec(src.slice(i, i + 200));
         if (m) {
-          heredocs.push({ tag: m[2] ?? m[4], literal: !!m[1] || !!m[3] });
+          heredocs.push({ tag: m[2] ?? m[4], literal: !!m[1] || !!m[3], stripTabs: m[0].startsWith("<<-") });
           out += " ".repeat(m[0].length);
           i += m[0].length - 1;
           continue;
@@ -98,7 +106,7 @@ function clean(text: string) {
             const end = nl < 0 ? src.length : nl;
             const line = src.slice(j, end);
             j = end + 1;
-            if (line.replace(/^\t+/, "").trimEnd() === h.tag) break;
+            if ((h.stripTabs ? line.replace(/^\t+/, "") : line) === h.tag) break;
             out += (h.literal ? "" : line.replace(/\\./g, "  ").replace(/["']/g, " ")) + "\n";
           }
           out += "\n";
@@ -118,10 +126,21 @@ const unquote = (s: string) => {
   return /^(["']).*\1$/.test(t) ? t.slice(1, -1) : t;
 };
 
+type ScriptDefault = Pick<ScriptParam, "value" | "dynamicDefault">;
+
+/** 仅接受完整的简单常量，转义、嵌套展开、命令替换等留给脚本自己处理。 */
+function scriptDefault(op: string, word: string | undefined): ScriptDefault {
+  if (word !== undefined) {
+    if (/^[\p{L}\p{N}_@%+=:,./-]*$/u.test(word)) return { value: word };
+    if (/^"[^"$`\\]*"$|^'[^'$`\\]*'$/.test(word)) return { value: word.slice(1, -1) };
+  }
+  return { dynamicDefault: op.startsWith(":") ? "empty" : "unset" };
+}
+
 interface Scope {
   refs: Set<number>;
   names: Map<number, string>;
-  defaults: Map<number, string>;
+  defaults: Map<number, ScriptDefault>;
   choices: Map<number, string[]>;
   variadic: boolean;
   getopts: boolean;
@@ -146,20 +165,29 @@ const newScope = (): Scope => ({
 const FUNC_DEF = /^\s*(?:function\s+([\w.:@-]+)\s*(?:\(\s*\))?|([\w.:@-]+)\s*\(\s*\))\s*(\{)?/;
 const OPEN = /(?:^|[\s;&|()])\{(?=\s|$)/g;
 const CLOSE = /(?:^|[\s;&])\}(?=[\s;&|)]|$)/g;
-const POSITIONAL = /\$(?:\{(\d+)([^}]*)\}|([1-9]))/g;
-const ASSIGN = /(?:^|[\s;&|(])([A-Za-z_]\w*)=("?)\$(?:\{(\d+)[^}]*\}|([1-9]))\2(?=[\s;&|)]|$)/g;
+const POSITIONAL = /(?:(?:^|[\s;&|(])([A-Za-z_]\w*)=("?))?\$(?:\{(\d+)(:?[-=])?|([1-9]))/g;
 const ALL_ARGS = /\$(?:[@*]|\{[@*][^}]*\})/;
 const FORWARD = /^\s*(?:exec\s+)?([\w.:@-]+)\s+"?\$(?:[@*]|\{[@*]\})"?\s*(?:[;&|]|$)/;
 const CASE = /\bcase\s+"?\$\{?([1-9])\}?"?\s+in\b/;
 
-/** 去掉 ${...}，免得其中的大括号被当成函数体的边界。 */
-function stripExpansions(s: string) {
-  let prev;
-  do {
-    prev = s;
-    s = s.replace(/\$\{[^{}]*\}/g, "");
-  } while (s !== prev);
-  return s;
+/** 配对嵌套的 ${...}，并从函数体边界检查中排除这些大括号。 */
+function scanExpansions(line: string) {
+  const stack: number[] = [];
+  const ends = new Map<number, number>();
+  let bare = "";
+  let from = 0;
+  for (const m of line.matchAll(/\$\{|\}/g)) {
+    if (m[0] === "${") stack.push(m.index);
+    else if (stack.length) {
+      const start = stack.pop()!;
+      ends.set(start, m.index + 1);
+      if (!stack.length) {
+        bare += line.slice(from, start);
+        from = m.index + 1;
+      }
+    }
+  }
+  return { ends, bare: bare + line.slice(from) };
 }
 
 const count = (re: RegExp, s: string) => s.match(re)?.length ?? 0;
@@ -201,7 +229,9 @@ function usageParams(usage: string) {
 /** 读出脚本的解释器和用到的参数；按常见写法估计，无法覆盖所有情况，结果供用户修改。 */
 export function parseScript(text: string, name: string): ScriptInfo {
   const shebang = parseShebang(text.split(/\r?\n/, 1)[0] ?? "");
-  const lines = clean(text).split("\n");
+  const src = text.replace(/\r\n?/g, "\n");
+  const raw = src.split("\n");
+  const lines = clean(src).split("\n");
   const funcs = new Set(
     lines.flatMap((l) => {
       const m = FUNC_DEF.exec(l);
@@ -221,7 +251,7 @@ export function parseScript(text: string, name: string): ScriptInfo {
   let depth = 0;
   let pending: string | null = null;
   let caseIndex = 0;
-  for (const line of lines) {
+  for (const [row, line] of lines.entries()) {
     if (!line.trim()) continue;
     let fn: string | null = cur;
     const def: RegExpExecArray | null = cur === null ? FUNC_DEF.exec(line) : null;
@@ -231,16 +261,22 @@ export function parseScript(text: string, name: string): ScriptInfo {
     } else if (cur === null && pending) fn = pending;
     const scope = scopeOf(fn);
 
+    const { ends, bare } = scanExpansions(line);
     for (const m of line.matchAll(POSITIONAL)) {
-      const index = Number(m[1] ?? m[3]);
+      const [, name, quote, braced, op, digit] = m;
+      const index = Number(braced ?? digit);
       if (!index) continue;
       scope.refs.add(index);
-      const d = m[2] ? /^:?[-=](.*)$/s.exec(m[2]) : null;
-      if (d && !scope.defaults.has(index)) scope.defaults.set(index, unquote(d[1]));
-    }
-    for (const m of line.matchAll(ASSIGN)) {
-      const index = Number(m[3] ?? m[4]);
-      if (index && !scope.names.has(index)) scope.names.set(index, m[1]);
+      const after = m.index + m[0].length;
+      const end = braced ? ends.get(m.index + m[0].indexOf("$")) : after;
+      if (op && !scope.defaults.has(index)) {
+        const word = end === undefined ? undefined : raw[row].slice(after, end - 1);
+        scope.defaults.set(index, scriptDefault(op, word));
+      }
+      if (name && end !== undefined && !scope.names.has(index) && line.startsWith(quote, end)) {
+        const next = line[end + quote.length];
+        if (!next || /[\s;&|)]/.test(next)) scope.names.set(index, name);
+      }
     }
     const fwd = FORWARD.exec(line);
     if (fwd && funcs.has(fwd[1])) scope.calls.add(fwd[1]);
@@ -263,7 +299,6 @@ export function parseScript(text: string, name: string): ScriptInfo {
       }
     }
 
-    const bare = stripExpansions(line);
     const opens = count(OPEN, bare);
     const closes = count(CLOSE, bare);
     if (cur === null && fn !== null) {
@@ -307,10 +342,17 @@ export function parseScript(text: string, name: string): ScriptInfo {
   const params = Array.from({ length: max }, (_, k) => ({
     index: k + 1,
     name: all.names.get(k + 1) ?? listed[k]?.name,
-    value: all.defaults.get(k + 1),
+    ...all.defaults.get(k + 1),
     choices: all.choices.get(k + 1) ?? listed[k]?.choices ?? [],
   }));
   return { shebang, params, options, variadic: all.variadic, usage };
+}
+
+/** 省略末尾未改动的参数。中间的空位必须保留，不能用脚本表达式填补。 */
+export function scriptArgs(params: ScriptParam[], values: string[]) {
+  let count = params.length;
+  while (count && (values[count - 1] ?? "") === (params[count - 1].value ?? "")) count--;
+  return params.slice(0, count).map((_, k) => values[k] ?? "");
 }
 
 const parentOf = (p: string) => {

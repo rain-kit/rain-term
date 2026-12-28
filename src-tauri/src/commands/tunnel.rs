@@ -36,9 +36,7 @@ pub async fn tunnel_duplicate(s: S<'_>, id: String) -> ApiResult<TunnelView> {
 
 #[tauri::command]
 pub async fn tunnel_delete(s: S<'_>, id: String) -> ApiResult<()> {
-    s.tunnels.delete(&id).await?;
-    s.traffic.remove(&id);
-    Ok(())
+    s.tunnels.delete(&id).await
 }
 
 #[tauri::command]

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Local;
@@ -66,6 +66,7 @@ pub struct ConnService {
     proxy: Arc<ProxyService>,
     host_keys: Arc<HostKeyService>,
     events: Arc<dyn EventSink>,
+    pending_imports: Mutex<HashMap<String, backup::Progress>>,
 }
 
 impl ConnService {
@@ -97,6 +98,7 @@ impl ConnService {
             proxy,
             host_keys,
             events,
+            pending_imports: Mutex::default(),
         }
     }
 
@@ -991,7 +993,7 @@ mod tests {
     }
 
     pub(super) struct Fixture {
-        pub(super) svc: ConnService,
+        pub(super) svc: Arc<ConnService>,
         events: Arc<Recorder>,
         pub(super) dir: PathBuf,
     }
@@ -1015,7 +1017,11 @@ mod tests {
             ),
             events.clone(),
         );
-        Fixture { svc, events, dir }
+        Fixture {
+            svc: Arc::new(svc),
+            events,
+            dir,
+        }
     }
 
     /// 以新建方式保存（清空 ID）。

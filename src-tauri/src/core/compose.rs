@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use serde::Serialize;
 use serde_yaml::Value;
 
-use super::docker_run::{PRELUDE, quote};
+use super::docker_run::{PRELUDE, quote, revision};
 use super::docker_transfer::stop_fn;
 
 pub const PROJECT_LABEL: &str = "com.docker.compose.project";
@@ -257,13 +257,64 @@ pub fn find_in_files(texts: &[&str], service: &str) -> (usize, Found) {
     let mut best = None;
     let mut build = false;
     for (i, t) in texts.iter().enumerate() {
-        match find_image(t, service) {
-            f @ (Found::Image(_) | Found::Variable(_) | Found::Unsupported) => best = Some((i, f)),
+        let found = find_image(t, service);
+        // 行扫描不能确定 YAML 继承、带标签的覆盖、转义键等写法的最终来源。
+        // 即使覆盖值碰巧等于基础值，也不能把它当作「这一层没写 image」。
+        let Ok(root) = serde_yaml::from_str::<Value>(t) else {
+            return (i, Found::Unsupported);
+        };
+        let services = root.get("services");
+        let svc = services.and_then(|v| v.get(service));
+        let indirect = [Some(&root), services, svc]
+            .into_iter()
+            .flatten()
+            .any(|v| matches!(v, Value::Tagged(_)) || v.get("<<").is_some());
+        let value = svc.and_then(|v| v.get("image"));
+        if indirect
+            || root.get("include").is_some()
+            || svc.is_some_and(|v| v.get("extends").is_some())
+            || match &found {
+                Found::Unsupported => true,
+                Found::Image(line) => value.and_then(Value::as_str) != Some(line.value.as_str()),
+                Found::Variable(_) => false,
+                _ => value.is_some(),
+            }
+        {
+            return (i, Found::Unsupported);
+        }
+        match found {
+            f @ (Found::Image(_) | Found::Variable(_)) => best = Some((i, f)),
             Found::Build => build = true,
             _ => {}
         }
     }
     best.unwrap_or((0, if build { Found::Build } else { Found::Absent }))
+}
+
+/// 以 Compose 自己渲染的完整配置为基准，仅允许指定服务的 image 发生变化。
+/// 比较摘要而不把配置里的环境变量等再写进远程命令。命令替换会去掉末尾的换行。
+pub fn config_revision(config: &str, changes: &[(&str, &str)]) -> Option<String> {
+    let mut lines: Vec<_> = config
+        .trim_end_matches('\n')
+        .split('\n')
+        .map(String::from)
+        .collect();
+    for &(service, image) in changes {
+        let Found::Image(line) = find_image(config, service) else {
+            return None;
+        };
+        lines[line.index] = line.with(image);
+    }
+    let expected = lines.join("\n");
+    let resolved = parse_config(&expected);
+    if resolved.is_empty()
+        || changes
+            .iter()
+            .any(|&(s, image)| resolved.get(s).and_then(|r| r.image.as_deref()) != Some(image))
+    {
+        return None;
+    }
+    Some(revision(expected))
 }
 
 /// `docker compose config` 合并全部配置文件、代入变量后的一个服务。
@@ -401,7 +452,9 @@ impl Project {
 /// scales 是要保持的容器数，见 [`keep_scale`]；里面不属于 services 的忽略。
 pub fn up_args(services: &[&str], scales: &[(&str, u32)], start: bool) -> Vec<String> {
     let mode = if start { "-d" } else { "--no-start" };
-    let mut a: Vec<String> = vec!["up".into(), mode.into(), "--no-deps".into()];
+    let mut a: Vec<String> = ["up", mode, "--no-deps", "--no-build", "--pull", "never"]
+        .map(String::from)
+        .into();
     for (s, n) in scales.iter().filter(|(s, _)| services.contains(s)) {
         a.extend(["--scale".into(), format!("{s}={n}")]);
     }
@@ -433,12 +486,88 @@ pub struct FileEdit<'a> {
     pub lines: Vec<(&'a ImageLine, &'a str)>,
 }
 
+pub struct Target<'a> {
+    pub service: &'a str,
+    pub old_ref: &'a str,
+    pub old_id: &'a str,
+    pub new_ref: &'a str,
+    pub count: usize,
+}
+
+// before：拉取后、写文件前；deploy/restore：两次 up 前；after/restored：两次 up 后。
+// 配置只在服务器上做摘要，不把可能含有敏感内容的配置输出到任务日志。
+const VERIFY: &str = r#"check_config() {
+  cfg=$(compose config) || return 1
+  hash=$(printf '%s' "$cfg" | sha256sum) || return 1
+  [ "${hash%% *}" = "$1" ]
+}
+check_service() {
+  svc=$1; ref=$2; expected=$3; count=$4; mode=$5
+  case "$phase" in
+    deploy|after) ref=$6; expected=$7 ;;
+  esac
+  current=$(image_id "$ref") && [ -n "$expected" ] && [ "$current" = "$expected" ] || return 1
+  case "$phase" in
+    deploy) current=$(image_id "$2") && [ "$current" = "$3" ]; return $? ;;
+    restore) return 0 ;;
+  esac
+  ids=$(replicas "$svc") || return 1
+  set -- $ids
+  [ "$#" = "$count" ] || return 1
+  for c in $ids; do
+    row=$($D inspect --type container --format '{{.Image}} {{.Config.Image}} {{.State.Status}} {{.RestartCount}} {{.State.Running}} {{.State.Restarting}} {{.State.ExitCode}}' -- "$c") || return 1
+    set -- $row
+    [ "$#" = 7 ] && [ "$1" = "$expected" ] && [ "$2" = "$ref" ] || return 1
+    case "$mode:$3" in
+      stopped:created|stopped:exited) continue ;;
+      running:running) [ "$phase" = before ] || [ "$4" = 0 ] && continue ;;
+    esac
+    if [ "$phase" = after ] && [ "$mode" = running ]; then
+      say "$M state $5 $6 $7 $4"
+      l=$($D logs --tail 20 -- "$c" 2>&1); say "$M logs"; [ -z "$l" ] || printf '%s\n' "$l"; say "$M endlogs"
+    fi
+    return 1
+  done
+}
+verify() {
+  phase=$1
+  case "$phase" in deploy|after) want=$after ;; *) want=$before ;; esac
+  check_config "$want" || { say "$M configMismatch"; return 1; }
+"#;
+
+const ROLLBACK: &str = r#"}
+rollback() {
+  say "$M rollback"
+  restore
+  if [ -z "$ok" ]; then
+    say "$M unrestored"
+  elif ! verify restore; then
+    say "$M filesRestored"
+  elif ! e=$(up 2>&1); then
+    errs "$e"; say "$M filesRestored"
+  else
+    wait_running
+    if verify restored; then say "$M restored"; else say "$M filesRestored"; fi
+  fi
+  exit 1
+}
+fail_edit() {
+  errs "$1"; say "$M fail edit"; say "$M rollback"
+  restore
+  if [ -n "$ok" ]; then say "$M restored"; else say "$M unrestored"; fi
+  exit 1
+}
+"#;
+
 /// 生成执行脚本需要的信息。
 pub struct Script<'a> {
     /// 每次随机生成的前缀，后端按它识别步骤。
     pub marker: &'a str,
     pub sudo: bool,
     pub project: &'a Project,
+    pub targets: &'a [Target<'a>],
+    pub config_before: &'a str,
+    pub config_after: &'a str,
     /// 要拉取的新镜像，不重复。
     pub images: &'a [&'a str],
     pub edits: &'a [FileEdit<'a>],
@@ -480,14 +609,53 @@ impl Script<'_> {
             ));
         }
         s.push_str(stop_fn(self.sudo));
-        s.push('\n');
+        s.push_str("\nimage_id() { $D image inspect --format '{{.Id}}' -- \"$1\"; }\npulled() {\n  case \"$1\" in\n");
+        for (i, image) in self.images.iter().enumerate() {
+            s.push_str(&format!(
+                "    {}) new_id{i}=$(image_id \"$1\") && [ -n \"$new_id{i}\" ] ;;\n",
+                quote(image)
+            ));
+        }
+        s.push_str("    *) return 1 ;;\n  esac\n}\n");
         s.push_str(PRELUDE);
+        s.push_str(&format!(
+            "before={}\nafter={}\nwait_running() {{ {}; }}\nreplicas() {{ $D ps -aq --no-trunc {} {} --filter \"label={SERVICE_LABEL}=$1\"; }}\n",
+            quote(self.config_before), quote(self.config_after),
+            if self.running.is_empty() { ":" } else { "sleep 5" },
+            filter(PROJECT_LABEL, &p.name), filter(ONEOFF_LABEL, "False")
+        ));
+        s.push_str(VERIFY);
+        for t in self.targets {
+            let i = self
+                .images
+                .iter()
+                .position(|&image| image == t.new_ref)
+                .unwrap();
+            let mode = if self.running.contains(&t.service) {
+                "running"
+            } else {
+                "stopped"
+            };
+            s.push_str(&format!(
+                "  check_service {} {} {} {} {mode} {} \"$new_id{i}\" || {{ say \"$M serviceMismatch $svc\"; return 1; }}\n",
+                quote(t.service), quote(t.old_ref), quote(t.old_id), t.count, quote(t.new_ref)
+            ));
+        }
 
         // 恢复已经备份过的配置文件，全部恢复成功时 ok 不为空。
-        s.push_str("restore() {\n  ok=1\n");
+        s.push_str(
+            "}\nremaining() { $S test -f \"$1\" && say \"$M backup $1\"; }\nrestore() {\n  ok=1\n",
+        );
         for i in 0..self.edits.len() {
             s.push_str(&format!(
-                "  [ -z \"$b{i}\" ] || {{ if $S cp -- \"$k{i}\" \"$f{i}\" >/dev/null 2>&1; then $S rm -f -- \"$k{i}\"; else ok=; fi; }}\n"
+                r#"  if [ -n "$b{i}" ]; then
+    if e=$($S cp -- "$k{i}" "$f{i}" 2>&1); then
+      $S rm -f -- "$k{i}" || remaining "$k{i}"
+    else
+      ok=; errs "$e"; remaining "$k{i}"
+    fi
+  fi
+"#
             ));
         }
         s.push_str("}\nup() {\n");
@@ -503,14 +671,10 @@ impl Script<'_> {
                 words(&up_args(self.stopped, self.scales, false))
             ));
         }
-        s.push_str(
-            "}\nrollback() {\n  say \"$M rollback\"\n  restore\n  \
-             if [ -n \"$ok\" ] && up >/dev/null 2>&1; then say \"$M restored\"; else say \"$M unrestored\"; fi\n  exit 1\n}\n\
-             fail_edit() { errs \"$1\"; restore; if [ -n \"$ok\" ]; then say \"$M restored\"; else say \"$M unrestored\"; fi; say \"$M fail edit\"; exit 1; }\n",
-        );
+        s.push_str(ROLLBACK);
 
         // 先备份；改写时用 tee 写回原文件，保留文件的属主和权限。不用临时文件，/tmp 不可写时也能改。
-        s.push_str("say \"$M step edit\"\n");
+        s.push_str("say \"$M step edit\"\nverify before || fail_edit ''\n");
         for (i, e) in self.edits.iter().enumerate() {
             let nums: Vec<String> = e
                 .lines
@@ -540,39 +704,19 @@ impl Script<'_> {
         }
 
         s.push_str(
-            "say \"$M step up\"\ne=$(up 2>&1) || { errs \"$e\"; say \"$M fail up\"; rollback; }\n",
-        );
-
-        if !self.running.is_empty() {
-            s.push_str(&format!(
-                r#"say "$M step check"
-sleep 5
-for s in {}; do
-ids=$($D ps -aq --no-trunc {} {} --filter "label={SERVICE_LABEL}=$s" 2>/dev/null)
-[ -n "$ids" ] || {{ say "$M err no container of service $s is running"; say "$M fail check"; rollback; }}
-for c in $ids; do
-  st=$($D inspect --type container --format '{{{{.State.Running}}}} {{{{.State.Restarting}}}} {{{{.State.ExitCode}}}} {{{{.RestartCount}}}}' -- "$c" 2>/dev/null)
-  case "$st" in
-    "true false "*" 0") ;;
-    *) say "$M state $st"; l=$($D logs --tail 20 -- "$c" 2>&1); say "$M logs"; [ -z "$l" ] || printf '%s\n' "$l"; say "$M endlogs"
-       say "$M fail check"; rollback ;;
-  esac
-done
-done
+            r#"verify deploy || fail_edit ''
+say "$M step up"
+e=$(up 2>&1) || { errs "$e"; say "$M fail up"; rollback; }
+say "$M step check"
+wait_running
+verify after || { say "$M fail check"; rollback; }
+say "$M step cleanup"
 "#,
-                words(&self.running.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
-                filter(PROJECT_LABEL, &p.name),
-                filter(ONEOFF_LABEL, "False"),
-            ));
-        }
-
-        s.push_str("say \"$M step cleanup\"\nleft=\n");
+        );
         for i in 0..self.edits.len() {
-            s.push_str(&format!(
-                "e=$($S rm -f -- \"$k{i}\" 2>&1 >/dev/null) || {{ errs \"$e\"; left=1; }}\n"
-            ));
+            s.push_str(&format!("$S rm -f -- \"$k{i}\" || remaining \"$k{i}\"\n"));
         }
-        s.push_str("[ -z \"$left\" ] || say \"$M leftover\"\nsay \"$M done\"\n");
+        s.push_str("say \"$M done\"\n");
         s
     }
 }
@@ -758,6 +902,17 @@ time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute 
     #[test]
     fn later_files_override() {
         let base = "services:\n  web:\n    image: nginx:1.25\n";
+        for inherited in [
+            "x-defaults: &defaults\n  image: nginx:1.25\nservices:\n  web:\n    <<: *defaults\n",
+            "x-defaults: &defaults {image: nginx:1.25}\nservices:\n  web: {<<: *defaults}\n",
+            "services:\n  web:\n    extends: base\n",
+            "services:\n  web:\n    \"im\\u0061ge\": nginx:1.25\n",
+        ] {
+            assert_eq!(
+                find_in_files(&[base, inherited], "web"),
+                (1, Found::Unsupported)
+            );
+        }
         let over = "services:\n  web:\n    ports: [\"80:80\"]\n";
         let pin = "services:\n  web:\n    image: nginx:1.26\n";
         assert_eq!(find_in_files(&[base, over], "web").0, 0);
@@ -768,6 +923,22 @@ time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute 
             Found::Build
         );
         assert_eq!(find_in_files(&[over], "web").1, Found::Absent);
+    }
+
+    #[test]
+    fn checks_whole_merged_config() {
+        let config = "services:\n  web:\n    image: nginx:1.25\n  api:\n    image: nginx:1.25\n";
+        let wanted = config_revision(config, &[("web", "nginx:1.27")]).unwrap();
+        assert_eq!(
+            wanted,
+            config_revision(&config.replacen("1.25", "1.27", 1), &[]).unwrap()
+        );
+        assert_ne!(wanted, config_revision(config, &[]).unwrap());
+        assert_ne!(
+            wanted,
+            config_revision(&config.replace("1.25", "1.27"), &[]).unwrap()
+        );
+        assert!(config_revision(config, &[("unknown", "nginx:1.27")]).is_none());
     }
 
     fn project(tool: Tool) -> Project {
@@ -797,11 +968,11 @@ time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute 
         );
         assert_eq!(
             up_args(&["web", "db"], &[], true).join(" "),
-            "up -d --no-deps web db"
+            "up -d --no-deps --no-build --pull never web db"
         );
         assert_eq!(
             up_args(&["web"], &[("db", 2), ("web", 3)], false).join(" "),
-            "up --no-start --no-deps --scale web=3 web"
+            "up --no-start --no-deps --no-build --pull never --scale web=3 web"
         );
         assert_eq!(
             absolute("docker-compose.yml", "/srv/site/"),
@@ -814,10 +985,139 @@ time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute 
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn verifies_deploy_and_rollback_with_mock_cli() {
+        use std::{fs, process::Command};
+        // Windows 开发机可以把 Git 的 sh 放进 PATH；Linux CI 始终执行。
+        if cfg!(windows)
+            && Command::new("sh")
+                .args(["-c", "command -v sha256sum"])
+                .output()
+                .is_err()
+        {
+            return;
+        }
+        let old = "services:\n  web:\n    image: nginx:1\n";
+        let line = image(find_image(old, "web"));
+        let s = Script {
+            marker: "#r",
+            sudo: false,
+            project: &project(Tool::V2),
+            targets: &[Target {
+                service: "web",
+                old_ref: "nginx:1",
+                old_id: "old",
+                new_ref: "nginx:2",
+                count: 1,
+            }],
+            config_before: &config_revision(old, &[]).unwrap(),
+            config_after: &config_revision(old, &[("web", "nginx:2")]).unwrap(),
+            images: &["nginx:2"],
+            edits: &[FileEdit {
+                file: "config",
+                backup: "backup",
+                lines: vec![(&line, "nginx:2")],
+            }],
+            running: &["web"],
+            stopped: &[],
+            scales: &[],
+        }
+        .render();
+        // 不执行拉取或真正的 Docker。只在临时目录里模拟 config、up 和 inspect。
+        let body = s
+            .replace("D='docker'", "D=mock_cli")
+            .replace("sleep 5", ":");
+        let (init, _) = body.split_once("exec 3<&0").unwrap();
+        let (_, run) = body.split_once("exec 3<&- </dev/null").unwrap();
+        assert!(init.contains("D=mock_cli"));
+        let mock = r#"
+mock_cli() {
+  case "$*" in
+    image*nginx:1) echo old ;;
+    image*nginx:2) echo new ;;
+    ps*) echo cid ;;
+    inspect*)
+      if [ -f deployed ] && [ "$scenario" != wrong ]; then echo "new nginx:2 running 0 true false 0"
+      else echo "old nginx:1 running 0 true false 0"; fi ;;
+    compose*config)
+      if [ "$scenario" = override ] && [ -f backup ]; then cat backup; else cat config; fi ;;
+    compose*" up "*)
+      if [ -f backup ]; then
+        touch deployed
+        case "$scenario" in rollback|failed|moved) echo deploy-failed >&2; return 1 ;; esac
+      else
+        case "$scenario" in
+          failed) echo rollback-failed >&2; return 1 ;;
+          moved) : ;;
+          *) rm -f deployed ;;
+        esac
+      fi ;;
+    *) return 1 ;;
+  esac
+}
+pulled nginx:2 || exit 2
+"#;
+        for (scenario, status) in [
+            ("success", "done"),
+            ("override", "fail edit"),
+            ("wrong", "fail check"),
+            ("rollback", "restored"),
+            ("failed", "filesRestored"),
+            ("moved", "filesRestored"),
+        ] {
+            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("config"), old).unwrap();
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(format!("{init}{mock}{run}"))
+                .current_dir(&dir)
+                .env("scenario", scenario)
+                .output()
+                .unwrap();
+            let config = fs::read_to_string(dir.join("config")).unwrap();
+            let backup = dir.join("backup").exists();
+            fs::remove_dir_all(&dir).unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                log.contains(&format!("#r {status}\n")),
+                "{scenario}: {log} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!backup);
+            if scenario != "success" {
+                assert_eq!(config, old);
+            }
+            if scenario == "override" {
+                assert!(!log.contains("step up"));
+            }
+            if scenario == "failed" {
+                assert!(log.contains("rollback-failed"));
+            }
+        }
+    }
+
+    #[test]
     fn script() {
         let p = project(Tool::V2);
         let web = image(find_image(FILE, "web"));
         let db = image(find_image(FILE, "db"));
+        let targets = [
+            Target {
+                service: "web",
+                old_ref: "nginx:1.25",
+                old_id: "old1",
+                new_ref: "nginx:1.27",
+                count: 3,
+            },
+            Target {
+                service: "db",
+                old_ref: "postgres:16",
+                old_id: "old2",
+                new_ref: "postgres:17",
+                count: 1,
+            },
+        ];
         let edits = [FileEdit {
             file: "/srv/site/compose.yaml",
             backup: "/srv/site/compose.yaml.20261212.bak",
@@ -827,6 +1127,9 @@ time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute 
             marker: "#rt-1",
             sudo: true,
             project: &p,
+            config_before: "before",
+            config_after: "after",
+            targets: &targets,
             images: &["nginx:1.27", "postgres:17"],
             edits: &edits,
             running: &["web"],
@@ -848,15 +1151,23 @@ time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute 
             s.contains("printf '%s' \"${new%.}\" | $S tee -- \"$f0\""),
             "不用临时文件，用 tee 写回保留属主和权限"
         );
-        assert!(s.contains("  compose 'up' '-d' '--no-deps' '--scale' 'web=3' 'web' || return 1\n  compose 'up' '--no-start' '--no-deps' 'db' || return 1\n"));
-        assert!(s.contains("for s in 'web'; do\n"), "只检查原来在运行的服务");
-        assert!(s.contains("--filter 'label=com.docker.compose.oneoff=False' --filter \"label=com.docker.compose.service=$s\""));
-        assert!(s.contains("e=$($S rm -f -- \"$k0\" 2>&1 >/dev/null)"));
+        assert!(s.contains("  compose 'up' '-d' '--no-deps' '--no-build' '--pull' 'never' '--scale' 'web=3' 'web' || return 1\n  compose 'up' '--no-start' '--no-deps' '--no-build' '--pull' 'never' 'db' || return 1\n"));
+        assert!(s.contains(
+            "check_service 'web' 'nginx:1.25' 'old1' 3 running 'nginx:1.27' \"$new_id0\""
+        ));
+        assert!(s.contains(
+            "check_service 'db' 'postgres:16' 'old2' 1 stopped 'postgres:17' \"$new_id1\""
+        ));
+        assert!(s.contains("--filter 'label=com.docker.compose.oneoff=False' --filter \"label=com.docker.compose.service=$1\""));
+        assert!(s.contains("$S rm -f -- \"$k0\" || remaining \"$k0\""));
 
         let s = Script {
             marker: "#rt-1",
             sudo: false,
             project: &project(Tool::V1),
+            config_before: "before",
+            config_after: "after",
+            targets: &targets[..1],
             images: &["nginx:1.27"],
             edits: &edits[..],
             running: &[],
@@ -866,6 +1177,9 @@ time="2026-12-25T10:08:10Z" level=warning msg="/srv/compose.yaml: the attribute 
         .render();
         assert!(s.contains("S=''\n"));
         assert!(s.contains("compose() { $S docker-compose '-p'"));
-        assert!(!s.contains("step check"), "原来没在运行时不检查");
+        assert!(
+            s.contains("step check") && !s.contains("sleep 5"),
+            "停止的容器也要核对镜像和状态"
+        );
     }
 }

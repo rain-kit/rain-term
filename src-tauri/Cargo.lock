@@ -4654,7 +4654,7 @@ checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
 
 [[package]]
 name = "rain-term"
-version = "1.5.11"
+version = "1.5.12"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -4703,6 +4703,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",

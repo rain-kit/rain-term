@@ -39,6 +39,7 @@ pub struct Workspace {
 pub struct WorkspaceService {
     path: PathBuf,
     lock: Mutex<()>,
+    pending_opens: Mutex<Vec<String>>,
 }
 
 impl WorkspaceService {
@@ -46,12 +47,13 @@ impl WorkspaceService {
         WorkspaceService {
             path,
             lock: Mutex::new(()),
+            pending_opens: Mutex::default(),
         }
     }
 
     /// 文件不存在或内容损坏时返回空的工作区，损坏的文件会在下次保存时被覆盖。
-    fn load(&self) -> Workspace {
-        match std::fs::read(&self.path) {
+    fn load(&self) -> ApiResult<Workspace> {
+        Ok(match std::fs::read(&self.path) {
             Ok(d) if d.iter().all(u8::is_ascii_whitespace) => Workspace::default(),
             Ok(d) => serde_json::from_slice(&d).unwrap_or_else(|e| {
                 warn!(err = %e, "workspace.json 格式错误，忽略其中的内容");
@@ -60,14 +62,14 @@ impl WorkspaceService {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Workspace::default(),
             Err(e) => {
                 warn!(err = %e, "读取 workspace.json 失败");
-                Workspace::default()
+                return Err(error::WORKSPACE_LOAD_FAILED.cause(e));
             }
-        }
+        })
     }
 
     fn modify(&self, f: impl FnOnce(&mut Workspace)) -> ApiResult<()> {
         let _g = self.lock.lock().unwrap();
-        let mut ws = self.load();
+        let mut ws = self.load()?;
         f(&mut ws);
         let data =
             serde_json::to_vec_pretty(&ws).map_err(|e| error::WORKSPACE_SAVE_FAILED.cause(e))?;
@@ -77,9 +79,18 @@ impl WorkspaceService {
         })
     }
 
-    pub fn get(&self) -> Workspace {
+    pub fn get(&self) -> ApiResult<Workspace> {
         let _g = self.lock.lock().unwrap();
         self.load()
+    }
+
+    /// 托盘事件只负责唤醒。冷启动时等前端加载完连接再取，保留重复点击的顺序。
+    pub fn request_open(&self, id: &str) {
+        self.pending_opens.lock().unwrap().push(id.to_owned());
+    }
+
+    pub fn take_opens(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pending_opens.lock().unwrap())
     }
 
     /// 保存打开的标签；active 超出范围时视为没有当前标签。
@@ -123,7 +134,7 @@ mod tests {
     #[test]
     fn save_and_load_tabs() {
         let (svc, dir) = temp();
-        assert_eq!(svc.get(), Workspace::default());
+        assert_eq!(svc.get().unwrap(), Workspace::default());
 
         svc.save_tabs(
             vec![tab("a", TabKind::Term), tab("a", TabKind::Sftp)],
@@ -132,13 +143,17 @@ mod tests {
         .unwrap();
         let raw = std::fs::read_to_string(dir.join("workspace.json")).unwrap();
         assert!(raw.contains("\"connId\": \"a\"") && raw.contains("\"kind\": \"sftp\""));
-        let ws = svc.get();
+        let ws = svc.get().unwrap();
         assert_eq!(ws.tabs, [tab("a", TabKind::Term), tab("a", TabKind::Sftp)]);
         assert_eq!(ws.active, Some(1));
 
         svc.save_tabs(vec![tab("b", TabKind::Term)], Some(5))
             .unwrap();
-        assert_eq!(svc.get().active, None, "超出范围的 active 视为没有当前标签");
+        assert_eq!(
+            svc.get().unwrap().active,
+            None,
+            "超出范围的 active 视为没有当前标签"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -149,7 +164,7 @@ mod tests {
             svc.touch(&format!("c{i}")).unwrap();
         }
         svc.touch("c10").unwrap();
-        let recent = svc.get().recent;
+        let recent = svc.get().unwrap().recent;
         assert_eq!(recent.len(), MAX_RECENT);
         assert_eq!(recent[0], "c10");
         assert_eq!(recent[1], format!("c{}", MAX_RECENT + 4));
@@ -158,7 +173,11 @@ mod tests {
 
         svc.save_tabs(vec![tab("x", TabKind::Term)], Some(0))
             .unwrap();
-        assert_eq!(svc.get().recent.len(), MAX_RECENT, "保存标签不影响最近列表");
+        assert_eq!(
+            svc.get().unwrap().recent.len(),
+            MAX_RECENT,
+            "保存标签不影响最近列表"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -167,9 +186,29 @@ mod tests {
         let (svc, dir) = temp();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("workspace.json"), "{ not json").unwrap();
-        assert_eq!(svc.get(), Workspace::default());
+        assert_eq!(svc.get().unwrap(), Workspace::default());
         svc.touch("a").unwrap();
-        assert_eq!(svc.get().recent, ["a"]);
+        assert_eq!(svc.get().unwrap().recent, ["a"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_opens_are_drained_once_in_order() {
+        let (svc, _) = temp();
+        for id in ["a", "b", "a"] {
+            svc.request_open(id);
+        }
+        assert_eq!(svc.take_opens(), ["a", "b", "a"]);
+        assert!(svc.take_opens().is_empty());
+    }
+
+    #[test]
+    fn io_failure_is_not_an_empty_workspace() {
+        let (svc, dir) = temp();
+        std::fs::create_dir_all(&svc.path).unwrap();
+        assert_eq!(svc.get().unwrap_err().code, error::WORKSPACE_LOAD_FAILED.0);
+        assert!(svc.touch("x").is_err());
+        assert!(svc.save_tabs(vec![], None).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

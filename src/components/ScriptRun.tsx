@@ -4,7 +4,7 @@ import { useEffect, useState, type KeyboardEvent } from "react";
 import { errorMessage } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { isEnter } from "../lib/reconnectKey";
-import { defaultInterpreter, parseScript, scriptCommand, type ScriptInfo } from "../lib/script";
+import { defaultInterpreter, parseScript, scriptArgs, scriptCommand, type ScriptInfo } from "../lib/script";
 import { useToast } from "../lib/store";
 import type { FileEntry, FilePreview } from "../lib/types";
 import { Button, Dialog, Field, IconButton, Input, SuggestInput, SwitchRow } from "./ui";
@@ -69,17 +69,13 @@ function RunForm({ entry, name, production, sudo: rootDefault, read, onRun, onCl
   }, []);
 
   const params = info?.params ?? [];
-  let last = -1;
-  params.forEach((p, k) => {
-    if ((values[k] ?? "") !== (p.value ?? "")) last = k;
-  });
   const ok = info !== null && !!interpreter.trim();
   const command = scriptCommand({
     path: entry.path,
     dir,
     interpreter,
     sudo,
-    args: params.slice(0, last + 1).map((_, k) => values[k] ?? ""),
+    args: scriptArgs(params, values),
     extra,
   });
 
@@ -146,7 +142,8 @@ function RunForm({ entry, name, production, sudo: rootDefault, read, onRun, onCl
           ) : params.length ? (
             <div className="grid grid-cols-[minmax(0,11rem)_minmax(0,1fr)] items-center gap-x-3 gap-y-2">
               {params.map((p, k) => {
-                const placeholder = p.value === undefined ? t("sftp.scriptArgEmpty") : undefined;
+                let placeholder = p.value === undefined ? t("sftp.scriptArgEmpty") : undefined;
+                if (p.dynamicDefault) placeholder = t(p.dynamicDefault === "empty" ? "sftp.scriptArgDefaultEmpty" : "sftp.scriptArgDefaultUnset");
                 return (
                   <div key={p.index} className="contents">
                     <span className="flex min-w-0 items-baseline gap-1.5 text-[13px]" title={p.name}>

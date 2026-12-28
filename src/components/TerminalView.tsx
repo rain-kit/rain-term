@@ -189,8 +189,8 @@ function TerminalView({
   const session = useRef<string | null>(null);
   /** 每次连接加一，旧连接迟到的消息据此丢弃。 */
   const gen = useRef(0);
-  /** 把隐藏期间暂存的输出写进终端，属于当前这次连接。 */
-  const drain = useRef<(() => void) | null>(null);
+  /** 重连时等当前连接的暂存输出和 xterm 写入队列都处理完再继续。 */
+  const drain = useRef<((after?: () => void) => void) | null>(null);
   const echoed = useRef<(() => void) | null>(null);
   const input = useRef<{ queue: (string | Uint8Array)[]; busy: boolean }>({ queue: [], busy: false });
   const clickMoves = useRef(false);
@@ -288,10 +288,17 @@ function TerminalView({
     const stash: { data: Uint8Array; acked: boolean }[] = [];
     let stashed = 0;
     let draining = false;
+    let afterDrain: (() => void) | undefined;
     const step = () => {
       if (gen.current !== my) return;
-      if (!activeRef.current || !stash.length) {
+      // 已请求重连时，即使又切走也要继续排空旧输出。
+      if ((!activeRef.current && !afterDrain) || !stash.length) {
         draining = false;
+        if (afterDrain) {
+          // 暂存为空时 xterm 仍可能在解析已提交的输出，等它更新屏幕模式和光标。
+          xt.write("", afterDrain);
+          afterDrain = undefined;
+        }
         return;
       }
       let size = 0;
@@ -309,8 +316,9 @@ function TerminalView({
         requestAnimationFrame(step);
       }));
     };
-    const startDrain = () => {
-      if (draining || !stash.length) return;
+    const startDrain = (after?: () => void) => {
+      if (after) afterDrain = after;
+      if (draining || (!stash.length && !afterDrain)) return;
       draining = true;
       step();
     };
@@ -378,13 +386,19 @@ function TerminalView({
 
   const reconnect = () => {
     const xt = term.current;
-    if (!xt) return;
-    // ?1049l 在普通屏幕下也会恢复保存的光标位置，只在备用屏幕（vim 等）中才发。
-    const alt = xt.buffer.active.type === "alternate" ? "\x1b[?1049l" : "";
-    const newline = xt.buffer.active.cursorX > 0 ? "\r\n" : "";
-    xt.write(alt + RESET_MODES + newline);
-    connect();
-    xt.focus();
+    if (!xt || !drain.current || statusRef.current !== "closed") return;
+    const my = gen.current;
+    statusRef.current = "connecting";
+    setStatus({ s: "connecting" });
+    if (activeRef.current) focusBehindDialogs(xt.textarea);
+    drain.current(() => {
+      if (gen.current !== my) return;
+      // ?1049l 在普通屏幕下也会恢复保存的光标位置，只在备用屏幕（vim 等）中才发。
+      const alt = xt.buffer.active.type === "alternate" ? "\x1b[?1049l" : "";
+      const newline = xt.buffer.active.cursorX > 0 ? "\r\n" : "";
+      xt.write(alt + RESET_MODES + newline);
+      connect();
+    });
   };
   const reconnectRef = useRef(reconnect);
   reconnectRef.current = reconnect;
@@ -529,6 +543,7 @@ function TerminalView({
     return () => {
       onRunnerRef.current?.(null);
       gen.current++;
+      drain.current = null;
       ro.disconnect();
       cancelAnimationFrame(frame);
       clearTimeout(timer);

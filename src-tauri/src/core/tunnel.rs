@@ -118,6 +118,21 @@ impl Runner {
 
     /// 本地、动态转发会先绑定本机端口（被占用时立即返回错误），然后在后台连接 SSH。
     pub async fn start(self: &Arc<Self>) -> Result<(), Msg> {
+        self.start_with_listener(None).await
+    }
+
+    /// 编辑运行中的隧道时，在写入新配置前先绑定并保留端口，避免检查和启动之间被占用。
+    pub(crate) async fn bind_local(def: &Tunnel) -> Result<TcpListener, Msg> {
+        let addr = def.listen_addr();
+        TcpListener::bind(addr.as_str())
+            .await
+            .map_err(|e| listen_error(&addr, &e))
+    }
+
+    pub(crate) async fn start_with_listener(
+        self: &Arc<Self>,
+        listener: Option<TcpListener>,
+    ) -> Result<(), Msg> {
         self.def.validate()?;
         let _op = self.op.lock().await;
         if self.running() {
@@ -127,9 +142,10 @@ impl Runner {
         let mut local = None;
         let mut listen_addr = self.def.listen_addr();
         if self.def.kind != TunnelType::Remote {
-            let ln = TcpListener::bind(listen_addr.as_str())
-                .await
-                .map_err(|e| listen_error(&listen_addr, &e))?;
+            let ln = match listener {
+                Some(ln) => ln,
+                None => Self::bind_local(&self.def).await?,
+            };
             if let Ok(a) = ln.local_addr() {
                 listen_addr = a.to_string();
             }

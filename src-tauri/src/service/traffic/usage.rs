@@ -54,6 +54,8 @@ struct Inner {
 pub struct UsageStore {
     path: PathBuf,
     inner: Mutex<Inner>,
+    // 定时写盘与退出结算不能乱序覆盖，写盘期间仍可继续统计。
+    writer: Mutex<()>,
 }
 
 impl UsageStore {
@@ -76,6 +78,7 @@ impl UsageStore {
         UsageStore {
             path,
             inner: Mutex::new(Inner { data, dirty: false }),
+            writer: Mutex::new(()),
         }
     }
 
@@ -126,6 +129,7 @@ impl UsageStore {
 
     /// 有改动时写盘，并清理超过保留期的每日记录。
     pub fn save(&self, today: NaiveDate) {
+        let _writer = self.writer.lock().unwrap();
         let data = {
             let mut inner = self.inner.lock().unwrap();
             if !inner.dirty {
@@ -141,6 +145,7 @@ impl UsageStore {
             match serde_json::to_vec(&inner.data) {
                 Ok(d) => d,
                 Err(e) => {
+                    inner.dirty = true;
                     warn!(err = %e, "序列化流量记录失败");
                     return;
                 }

@@ -26,7 +26,7 @@ const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 pub const TOP: usize = 30;
 
 /// 采集脚本，从标准输入交给 sh 执行，不受用户登录 shell（如 fish）语法的影响。
-/// 进程一行一个：pid ppid utime stime rss 名称；名称可能含空格和括号，放在最后。
+/// 进程一行一个：pid ppid utime stime starttime rss 名称；名称可能含空格和括号，放在最后。
 /// 先用 cat 读：进程在读取前退出时 cat 会跳过，部分 awk 遇到打不开的文件会直接退出。
 const SCRIPT: &str = r##"LC_ALL=C; export LC_ALL
 if [ ! -r /proc/stat ]; then echo '#unsupported'; exit 0; fi
@@ -40,7 +40,7 @@ echo '#net'; cat /proc/net/dev 2>/dev/null
 echo '#phys'; ls -d /sys/class/net/*/device 2>/dev/null
 echo '#disk'; df -kP / 2>/dev/null
 echo '#ps'
-cat /proc/[0-9]*/stat 2>/dev/null | awk '{ s = $0; sub(/^[0-9]+ \(/, "", s); n = s; sub(/\) [^)]*$/, "", n); sub(/.*\) /, "", s); split(s, f, " "); print $1, f[2], f[12], f[13], f[22], n }'
+cat /proc/[0-9]*/stat 2>/dev/null | awk '{ s = $0; sub(/^[0-9]+ \(/, "", s); n = s; sub(/\) [^)]*$/, "", n); sub(/.*\) /, "", s); split(s, f, " "); print $1, f[2], f[12], f[13], f[20], f[22], n }'
 "##;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -223,6 +223,8 @@ struct CpuTimes {
 struct RawProc {
     pid: u32,
     ppid: u32,
+    /// /proc/<pid>/stat 第 22 列，进程启动时距开机的时钟滴答数。
+    start_time: u64,
     /// 用户态加内核态累计的时钟滴答。
     ticks: u64,
     /// 常驻内存页数。
@@ -395,13 +397,15 @@ fn parse(text: &str) -> Result<Sample, Bad> {
 }
 
 fn parse_proc(line: &str) -> Option<RawProc> {
-    let mut f = line.splitn(6, ' ');
+    let mut f = line.splitn(7, ' ');
     let mut num = || f.next()?.parse::<u64>().ok();
-    let (pid, ppid, utime, stime, rss) = (num()?, num()?, num()?, num()?, num()?);
+    let (pid, ppid, utime, stime, start_time, rss) =
+        (num()?, num()?, num()?, num()?, num()?, num()?);
     let name = f.next().unwrap_or_default().to_string();
     Some(RawProc {
         pid: pid as u32,
         ppid: ppid as u32,
+        start_time,
         ticks: utime + stime,
         rss,
         name,
@@ -413,7 +417,8 @@ struct Prev {
     cpu: CpuTimes,
     uptime: f64,
     net: Option<(u64, u64)>,
-    ticks: HashMap<u32, u64>,
+    /// PID 可能复用，和启动时间一起标识同一个进程。
+    ticks: HashMap<(u32, u64), u64>,
 }
 
 #[derive(Default)]
@@ -447,7 +452,7 @@ impl Tracker {
                 // 上一次没有的进程是这段时间里新启动的，累计值就是这段时间的占用。
                 cpu: match (&prev, per_core) {
                     (Some(prev), Some(c)) => {
-                        let before = prev.ticks.get(&p.pid).copied().unwrap_or(0);
+                        let before = prev.ticks.get(&(p.pid, p.start_time)).copied().unwrap_or(0);
                         Some((p.ticks.saturating_sub(before) as f64 / c * 100.0) as f32)
                     }
                     _ => None,
@@ -472,7 +477,11 @@ impl Tracker {
             cpu: s.cpu,
             uptime: s.uptime,
             net: s.net,
-            ticks: s.procs.iter().map(|p| (p.pid, p.ticks)).collect(),
+            ticks: s
+                .procs
+                .iter()
+                .map(|p| ((p.pid, p.start_time), p.ticks))
+                .collect(),
         });
         Stats {
             cpu,
@@ -532,7 +541,7 @@ mod tests {
             "cpu  100 0 50 800 50 0 0 0 0 0",
             "3600.50",
             1000,
-            "1 0 10 5 3000 systemd\n42 1 300 100 50000 my app (worker)\n900 1 0 0 100 sh\n901 900 1 0 200 awk\n",
+            "1 0 10 5 1 3000 systemd\n42 1 300 100 1234 50000 my app (worker)\n900 1 0 0 5000 100 sh\n901 900 1 0 5001 200 awk\n",
         );
         let s = parse(&text).unwrap();
         assert_eq!(s.self_pid, 900);
@@ -560,6 +569,7 @@ mod tests {
         assert_eq!(s.procs.len(), 4);
         assert_eq!(s.procs[1].name, "my app (worker)");
         assert_eq!(s.procs[1].ticks, 400);
+        assert_eq!(s.procs[1].start_time, 1234);
     }
 
     #[test]
@@ -577,7 +587,7 @@ mod tests {
                 "cpu  100 0 50 800 50 0 0 0 0 0",
                 "100.00",
                 1000,
-                "1 0 10 5 3000 systemd\n42 1 300 100 50000 app\n900 1 0 0 100 sh\n",
+                "1 0 10 5 1 3000 systemd\n42 1 300 100 1234 50000 app\n900 1 0 0 5000 100 sh\n",
             ))
             .unwrap(),
         );
@@ -593,7 +603,7 @@ mod tests {
                 "cpu  220 0 80 840 60 0 0 0 0 0",
                 "102.00",
                 3000,
-                "1 0 10 5 3000 systemd\n42 1 350 150 50000 app\n77 1 20 0 10 new\n900 1 0 0 100 sh\n",
+                "1 0 10 5 1 3000 systemd\n42 1 350 150 1234 50000 app\n77 1 20 0 10100 10 new\n900 1 0 0 10200 100 sh\n",
             ))
             .unwrap(),
         );
@@ -616,6 +626,24 @@ mod tests {
         );
         assert_eq!(second.procs[0].pid, 42, "按内存从高到低");
         assert_eq!(second.procs[0].mem, 50000 * 4096);
+    }
+
+    #[test]
+    fn reused_pid_starts_a_new_cpu_counter() {
+        let mut tracker = Tracker::default();
+        let mut sample = |total, start, ticks| {
+            let text = output(
+                &format!("cpu  {total} 0 0 0"),
+                "102.00",
+                0,
+                &format!("42 1 {ticks} 0 {start} 123 app\n"),
+            );
+            tracker.update(parse(&text).unwrap()).procs[0].cpu
+        };
+        assert_eq!(sample(1000, 123, 500), None);
+        assert_eq!(sample(1200, 10001, 40), Some(40.0));
+        assert_eq!(sample(1400, 10001, 65), Some(25.0));
+        assert_eq!(sample(1600, 10150, 80), Some(80.0));
     }
 
     #[test]

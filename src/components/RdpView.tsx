@@ -3,7 +3,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { LoaderCircle, Maximize, Minimize, RotateCw, Unplug } from "lucide-react";
-import { memo, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { directFix, errorMessage, rdpApi, sftpApi, type DirectFix } from "../lib/api";
 import { devTimer } from "../lib/devTimer";
 import { formatResolution, isMac } from "../lib/format";
@@ -15,7 +15,7 @@ import { usePageVisible } from "../lib/visible";
 import type { RdpInput, RdpNotice, RdpRemoteFiles, RdpTransfer } from "../lib/types";
 import RdpFiles, { transferActive, type RdpShare } from "./RdpFiles";
 import { ConnStatus } from "./StatusBar";
-import { Button, cx, IconButton } from "./ui";
+import { Button, cx, focusBehindDialogs, IconButton } from "./ui";
 import UseDirectButton from "./UseDirectButton";
 
 export type RdpStatus = "connecting" | "connected" | "closed";
@@ -35,6 +35,12 @@ const DOWNLOAD_DIR_KEY = "sftp.downloadDir";
 /** 取帧耗时包含画面没有变化时的等待，画面持续变化时才能反映传输耗时。 */
 const fetchTimer = devTimer("RDP 取帧");
 const drawTimer = devTimer("RDP 绘制");
+
+// 所有标签共用一个原生窗口，旧标签退出全屏后，新标签才能进入。
+let fullscreenChange = Promise.resolve();
+function setWindowFullscreen(on: boolean, onError: (e: unknown) => void) {
+  fullscreenChange = fullscreenChange.then(() => getCurrentWindow().setFullscreen(on)).catch(onError);
+}
 
 /** Ctrl+V、Shift+Insert，macOS 上 ⌘ 当作 Ctrl。 */
 const isPaste = (e: ReactKeyboardEvent) =>
@@ -141,6 +147,9 @@ function RdpView({
   const shown = active && pageVisible;
   const shownRef = useRef(shown);
   shownRef.current = shown;
+  const focusView = () => {
+    if (shownRef.current) focusBehindDialogs(box.current);
+  };
   const waiters = useRef<(() => void)[]>([]);
   const wake = () => waiters.current.splice(0).forEach((f) => f());
   const untilShown = () => (shownRef.current ? Promise.resolve() : new Promise<void>((r) => waiters.current.push(r)));
@@ -156,21 +165,28 @@ function RdpView({
   const [linkedDir, setLinkedDir] = useState(shareDir);
   const [share, setShare] = useState<RdpShare | null>(null);
   const [remoteFiles, setRemoteFiles] = useState<RdpRemoteFiles | null>(null);
-  const [transfers, setTransfers] = useState<RdpTransfer[]>([]);
+  // 选目录、保存共享设置期间传输状态还会变，重连前要看最新状态和未返回的传输命令。
+  const transfersRef = useRef<RdpTransfer[]>([]);
+  const pendingTransfers = useRef(0);
+  const [transfers, renderTransfers] = useState(transfersRef.current);
+  const setTransfers = (next: RdpTransfer[]) => {
+    transfersRef.current = next;
+    renderTransfers(next);
+  };
   const [dropping, setDropping] = useState(false);
 
   useEffect(() => onStatusRef.current(status.s), [status.s]);
 
   /** 进度通知和命令返回值可能先后颠倒，命令返回的只在列表里还没有时加入。 */
-  const putTransfer = (x: RdpTransfer, replace = true) =>
-    setTransfers((l) => {
-      const i = l.findIndex((y) => y.id === x.id);
-      if (i < 0) return [x, ...l];
-      if (!replace) return l;
-      const next = l.slice();
-      next[i] = x;
-      return next;
-    });
+  const putTransfer = (x: RdpTransfer, replace = true) => {
+    const l = transfersRef.current;
+    const i = l.findIndex((y) => y.id === x.id);
+    if (i < 0) return setTransfers([x, ...l]);
+    if (!replace) return;
+    const next = l.slice();
+    next[i] = x;
+    setTransfers(next);
+  };
 
   /** 按远程分辨率等比缩小到标签里，不放大。 */
   const layout = () => {
@@ -235,6 +251,7 @@ function RdpView({
     setLinkedDir(shareDir);
     setShare(null);
     setRemoteFiles(null);
+    pendingTransfers.current = 0;
     setTransfers([]);
     // 取到一条先发起下一次取帧再画，传输和绘制同时进行，始终只有一个请求在等；会话结束或被关闭时取到 null。
     const pull = async (id: string) => {
@@ -303,7 +320,7 @@ function RdpView({
             session.current = null;
             setStatus({ s: "closed", message: n.error ? tm(n.error) : t("rdp.ended"), fix: directFix(n.error) });
             setRemoteFiles(null);
-            setTransfers((l) => l.map((x) => (transferActive(x) ? { ...x, state: "failed" } : x)));
+            setTransfers(transfersRef.current.map((x) => (transferActive(x) ? { ...x, state: "failed" } : x)));
           }
         },
       )
@@ -326,7 +343,7 @@ function RdpView({
 
   const reconnect = () => {
     connect();
-    box.current?.focus();
+    focusView();
   };
   const reconnectRef = useRef(reconnect);
   reconnectRef.current = reconnect;
@@ -343,12 +360,9 @@ function RdpView({
     return () => window.removeEventListener("keydown", fn);
   }, [active, status.s]);
 
-  const toggleFullscreen = (on = !fullscreen) => {
-    setFullscreen(on);
-    getCurrentWindow()
-      .setFullscreen(on)
-      .catch(() => {});
-    requestAnimationFrame(() => box.current?.focus());
+  const toggleFullscreen = () => {
+    setFullscreen((v) => !v);
+    requestAnimationFrame(focusView);
   };
 
   // 创建会话，标签关闭时释放。
@@ -373,15 +387,24 @@ function RdpView({
     };
   }, [connId]);
 
-  // 关闭标签时退出全屏。
-  useEffect(() => {
+  // 切走或关闭全屏标签时退出；已切走的标签再关闭不能影响当前标签。
+  useLayoutEffect(() => {
+    if (!active) {
+      setFullscreen(false);
+      return;
+    }
     if (!fullscreen) return;
+    let current = true;
+    setWindowFullscreen(true, (e) => {
+      if (!current) return;
+      setFullscreen(false);
+      toast.error(e);
+    });
     return () => {
-      getCurrentWindow()
-        .setFullscreen(false)
-        .catch(() => {});
+      current = false;
+      setWindowFullscreen(false, toast.error);
     };
-  }, [fullscreen]);
+  }, [active, fullscreen]);
 
   // 切换到这个标签时聚焦；切走时松开所有按键，避免远程卡键。
   useEffect(() => {
@@ -391,7 +414,7 @@ function RdpView({
     }
     const id = requestAnimationFrame(() => {
       layout();
-      box.current?.focus();
+      focusView();
     });
     return () => cancelAnimationFrame(id);
   }, [active]);
@@ -413,14 +436,14 @@ function RdpView({
 
   const onButton = (e: ReactMouseEvent, down: boolean) => {
     e.preventDefault();
-    if (down) box.current?.focus();
+    if (down) focusView();
     move(e);
     send({ t: "button", button: e.button, down });
   };
 
   const onKey = (e: ReactKeyboardEvent, down: boolean) => {
     // 断开提示里打开的对话框不在画面里，但按键会沿组件树冒泡到这里，留给对话框处理。
-    if (!box.current?.contains(e.target as Node)) return;
+    if (!active || !box.current?.contains(e.target as Node) || document.querySelector('[role="dialog"]')) return;
     const fullscreenKey = down && e.ctrlKey && e.altKey && e.code === "Enter";
     // 会话已经结束，回车不发给远程，改为重新连接；焦点在按钮上时由按钮响应。
     if (status.s === "closed" && !fullscreenKey) {
@@ -446,12 +469,12 @@ function RdpView({
 
   const tapWin = () => {
     send({ t: "key", code: "MetaLeft", down: true }, { t: "key", code: "MetaLeft", down: false });
-    box.current?.focus();
+    focusView();
   };
 
   const ctrlAltDel = () => {
     if (session.current) rdpApi.ctrlAltDel(session.current).catch(toast.error);
-    box.current?.focus();
+    focusView();
   };
 
   const connected = status.s === "connected";
@@ -459,16 +482,20 @@ function RdpView({
   const upload = async (paths: string[]) => {
     const id = session.current;
     if (!id || !paths.length) return;
+    pendingTransfers.current++;
     try {
       // 本机剪贴板里还没同步的文本先交给远程，否则获得焦点时的同步会顶掉刚放上去的文件。
       await settled(syncClipboard());
       if (session.current !== id) return;
       const r = await rdpApi.upload(id, paths);
+      if (session.current !== id) return;
       putTransfer(r.transfer, false);
       toast.info(t("rdp.files.uploadReady"));
       if (r.skipped) toast.info(t("rdp.files.skipped", { count: r.skipped }));
     } catch (e) {
       toast.error(e);
+    } finally {
+      if (session.current === id) pendingTransfers.current--;
     }
   };
   const uploadRef = useRef(upload);
@@ -530,7 +557,13 @@ function RdpView({
       const dir = await sftpApi.pickDownloadDir(localStorage.getItem(DOWNLOAD_DIR_KEY) ?? undefined);
       if (!dir || session.current !== id) return;
       localStorage.setItem(DOWNLOAD_DIR_KEY, dir);
-      putTransfer(await rdpApi.download(id, dir), false);
+      pendingTransfers.current++;
+      try {
+        const transfer = await rdpApi.download(id, dir);
+        if (session.current === id) putTransfer(transfer, false);
+      } finally {
+        if (session.current === id) pendingTransfers.current--;
+      }
     } catch (e) {
       toast.error(e);
     }
@@ -546,19 +579,20 @@ function RdpView({
 
   /** 共享文件夹在连接时挂上：连接中且没有进行中的传输时立即重新连接，否则下次连接生效。 */
   const applyShare = async (dir: string) => {
+    const id = session.current;
     try {
       await rdpApi.setShareDir(connId, dir);
     } catch (e) {
       toast.error(e);
       return;
     }
-    if (!connected) return;
-    if (transfers.some(transferActive)) {
+    if (!id || session.current !== id) return;
+    if (pendingTransfers.current || transfersRef.current.some(transferActive)) {
       toast.info(t("rdp.files.sharePending"));
       return;
     }
     toast.info(t(dir ? "rdp.files.reconnectShare" : "rdp.files.reconnectUnshare"));
-    if (session.current) rdpApi.close(session.current).catch(() => {});
+    rdpApi.close(id).catch(() => {});
     session.current = null;
     connect(dir);
   };
@@ -597,7 +631,7 @@ function RdpView({
           onUploadFolder={uploadFolder}
           onDownload={download}
           onCancel={cancelTransfer}
-          onClear={() => setTransfers((l) => l.filter(transferActive))}
+          onClear={() => setTransfers(transfersRef.current.filter(transferActive))}
         />
         <IconButton
           label={t(fullscreen ? "rdp.exitFullscreen" : "rdp.fullscreen")}
@@ -613,7 +647,19 @@ function RdpView({
         className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden outline-none"
         onKeyDown={(e) => onKey(e, true)}
         onKeyUp={(e) => onKey(e, false)}
-        onFocus={syncClipboard}
+        onFocus={(e) => {
+          if (e.target !== e.currentTarget) return;
+          // Tab 也可能绕回遮罩后的画面；把焦点交还给最上层对话框，不同步剪贴板。
+          const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"]');
+          const dialog = dialogs[dialogs.length - 1];
+          if (dialog) {
+            const back = e.relatedTarget;
+            if (back instanceof HTMLElement && dialog.contains(back)) back.focus();
+            else (dialog.querySelector<HTMLElement>("input:enabled, textarea:enabled") ?? dialog).focus();
+            return;
+          }
+          if (active) syncClipboard();
+        }}
         onBlur={releaseAll}
         onContextMenu={(e) => {
           e.preventDefault();

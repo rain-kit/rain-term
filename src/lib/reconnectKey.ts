@@ -9,6 +9,9 @@ export function isEnter(e: KeyboardEvent | { nativeEvent: KeyboardEvent }) {
   return k.key === "Enter" && !k.isComposing && k.keyCode !== 229;
 }
 
+/** 控件上的回车交给控件；不能在这里排除 textarea，xterm 自己也用它接收按键。 */
+const enterControls = 'button, a[href], summary, [role="button"], [role="link"], [role="menu"], [role^="menuitem"]';
+
 /** 单独按下的回车：没有修饰键，不是按住不放的重复，不在输入法组字中，页面上也没有打开的对话框。 */
 export function isReconnectEnter(e: KeyboardEvent) {
   return (
@@ -18,6 +21,7 @@ export function isReconnectEnter(e: KeyboardEvent) {
     !e.shiftKey &&
     !e.metaKey &&
     !e.repeat &&
+    !(e.target instanceof Element && e.target.closest(enterControls)) &&
     !document.querySelector('[role="dialog"]')
   );
 }
