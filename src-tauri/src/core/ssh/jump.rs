@@ -73,10 +73,10 @@ fn jump_failed(hop: &Hop, e: SshError) -> SshError {
         addr,
         reason
     );
-    if e.is_permanent() {
-        SshError::Permanent(m)
-    } else {
-        SshError::Other(m)
+    match e {
+        SshError::Denied(_) => SshError::Denied(m),
+        e if e.is_permanent() => SshError::Permanent(m),
+        _ => SshError::Other(m),
     }
 }
 

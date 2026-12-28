@@ -5,6 +5,7 @@ mod common;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use rain_term::core::rdp::cert::CertStore;
@@ -73,6 +74,7 @@ fn fixture(trusted: &[&TestServer]) -> Fixture {
             keepalive_interval: None,
             min_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_millis(300),
+            denied_backoff: Duration::from_millis(100),
             speed: Limits {
                 duration: Duration::from_millis(1500),
                 warm_up: Duration::from_millis(300),
@@ -520,6 +522,53 @@ async fn remote_forward() {
     f.wait_state(&id, TunnelState::Connected).await;
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     echo_roundtrip(&mut s, b"after reconnect").await;
+    f.svc.stop(&id).await;
+}
+
+/// 重连时认证途中又断网，继续重试直到连上。
+#[tokio::test]
+async fn reconnects_after_connection_lost_during_auth() {
+    let srv = TestServer::start().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let id = f.add(tunnel(TunnelType::Dynamic, &c)).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Connected).await;
+
+    srv.auth_drops.store(5, SeqCst);
+    srv.kick_all().await;
+    f.wait_state(&id, TunnelState::Reconnecting).await;
+    f.wait_state(&id, TunnelState::Connected).await;
+    assert_eq!(srv.auth_drops.load(SeqCst), 0);
+    f.svc.stop(&id).await;
+}
+
+/// 连上过的隧道重连时被拒绝登录：暂时的拒绝重试后能连上，一直拒绝则试几次后停止。
+#[tokio::test]
+async fn reconnect_retries_denied_login_a_few_times() {
+    let srv = TestServer::start().await;
+    let f = fixture(&[&srv]);
+    let c = f.add_conn("srv", srv.addr.port(), PASSWORD, "");
+    let id = f.add(tunnel(TunnelType::Dynamic, &c)).await;
+    f.svc.start(&id).await.unwrap();
+    f.wait_state(&id, TunnelState::Connected).await;
+
+    // 每次连上后重新计数，所以两轮都能恢复。
+    for _ in 0..2 {
+        srv.auth_rejects.store(3, SeqCst);
+        srv.kick_all().await;
+        f.wait_state(&id, TunnelState::Reconnecting).await;
+        f.wait_state(&id, TunnelState::Connected).await;
+        assert_eq!(srv.auth_rejects.load(SeqCst), 0);
+    }
+
+    srv.auth_rejects.store(100, SeqCst);
+    let before = srv.accepted.load(SeqCst);
+    srv.kick_all().await;
+    f.wait_state(&id, TunnelState::Failed).await;
+    let st = f.svc.get(&id).unwrap().status;
+    assert_eq!(st.error.map(|e| e.i18n), Some("err.ssh.authDenied"));
+    assert_eq!(srv.accepted.load(SeqCst) - before, 4, "首次重连加 3 次重试");
     f.svc.stop(&id).await;
 }
 

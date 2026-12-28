@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use russh::MethodKind;
 use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg};
+use russh::{MethodKind, MethodSet};
 
 use super::{ClientHandler, SshError, SshTarget, keyfile};
 use crate::i18n::Msg;
@@ -85,16 +85,40 @@ async fn connect_agent() -> Result<Agent, SshError> {
     }
 }
 
+/// 连接断开后等会话任务结束、拿到断开原因的最长时间。
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
 fn denied(what: Msg) -> SshError {
-    SshError::Permanent(msg!(
+    SshError::Denied(msg!(
         "err.ssh.authDenied",
         "SSH 认证失败：服务器拒绝了{what}",
         what
     ))
 }
 
-fn denied_password() -> SshError {
-    denied(msg!("err.ssh.denied.password", "密码（用户名或密码错误）"))
+fn password_msg() -> Msg {
+    msg!("err.ssh.denied.password", "密码（用户名或密码错误）")
+}
+
+/// 等认证结果时连接断开，russh 也返回“失败”，只是剩余认证方式为空。这时调用本函数取得真正的原因，
+/// 连接没断（确实是服务器拒绝）时返回 None。
+/// 服务器发来断开消息（如失败次数达到上限）算拒绝登录；网络断开返回对应的错误，可以重试。
+async fn closed(handle: &mut Handle<ClientHandler>, what: &Msg) -> Option<SshError> {
+    match tokio::time::timeout(CLOSE_GRACE, handle).await {
+        Ok(Ok(())) => Some(denied(what.clone())),
+        Ok(Err(e)) => Some(e),
+        Err(_) => None,
+    }
+}
+
+/// 认证失败的原因，见 [`closed`]。
+async fn failure(handle: &mut Handle<ClientHandler>, remaining: &MethodSet, what: Msg) -> SshError {
+    if remaining.is_empty()
+        && let Some(e) = closed(handle, &what).await
+    {
+        return e;
+    }
+    denied(what)
 }
 
 pub async fn authenticate(
@@ -111,10 +135,15 @@ pub async fn authenticate(
                 .await?
             {
                 AuthResult::Success => Ok(()),
-                AuthResult::Failure { .. } => Err(denied(msg!(
-                    "err.ssh.denied.key",
-                    "该私钥（用户名错误，或公钥未加入服务器的 authorized_keys）"
-                ))),
+                AuthResult::Failure {
+                    remaining_methods, ..
+                } => {
+                    let what = msg!(
+                        "err.ssh.denied.key",
+                        "该私钥（用户名错误，或公钥未加入服务器的 authorized_keys）"
+                    );
+                    Err(failure(handle, &remaining_methods, what).await)
+                }
             }
         }
         AuthMethod::Agent(mut agent) => {
@@ -136,6 +165,7 @@ pub async fn authenticate(
                     "ssh-agent 中没有可用的密钥，请先用 ssh-add 加载"
                 )));
             }
+            let what = msg!("err.ssh.denied.agent", "ssh-agent 中的全部密钥");
             for key in keys {
                 let hash = if key.algorithm().is_rsa() {
                     handle.best_supported_rsa_hash().await?.flatten()
@@ -147,7 +177,15 @@ pub async fn authenticate(
                     .await
                 {
                     Ok(AuthResult::Success) => return Ok(()),
-                    Ok(AuthResult::Failure { .. }) => continue,
+                    Ok(AuthResult::Failure {
+                        remaining_methods, ..
+                    }) => {
+                        if remaining_methods.is_empty()
+                            && let Some(e) = closed(handle, &what).await
+                        {
+                            return Err(e);
+                        }
+                    }
                     Err(e) => {
                         return Err(SshError::Other(
                             msg!("err.ssh.agentSignFailed", "ssh-agent 签名失败").with_cause(e),
@@ -155,10 +193,7 @@ pub async fn authenticate(
                     }
                 }
             }
-            Err(denied(msg!(
-                "err.ssh.denied.agent",
-                "ssh-agent 中的全部密钥"
-            )))
+            Err(denied(what))
         }
     }
 }
@@ -187,22 +222,27 @@ async fn password(
         } => remaining_methods,
     };
     if !remaining.contains(&MethodKind::KeyboardInteractive) {
-        return Err(denied_password());
+        return Err(failure(handle, &remaining, password_msg()).await);
     }
     let mut resp = handle
         .authenticate_keyboard_interactive_start(user, None)
-        .await?;
+        .await;
     for _ in 0..8 {
         match resp {
-            KeyboardInteractiveAuthResponse::Success => return Ok(()),
-            KeyboardInteractiveAuthResponse::Failure { .. } => break,
-            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+            Ok(KeyboardInteractiveAuthResponse::Success) => return Ok(()),
+            Ok(KeyboardInteractiveAuthResponse::Failure { .. }) => break,
+            Ok(KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. }) => {
                 let answers = vec![pw.clone(); prompts.len()];
                 resp = handle
                     .authenticate_keyboard_interactive_respond(answers)
-                    .await?;
+                    .await;
+            }
+            Err(e) => {
+                return Err(closed(handle, &password_msg())
+                    .await
+                    .unwrap_or_else(|| e.into()));
             }
         }
     }
-    Err(denied_password())
+    Err(denied(password_msg()))
 }

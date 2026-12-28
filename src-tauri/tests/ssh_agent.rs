@@ -45,6 +45,14 @@ async fn agent_auth() {
     };
     assert_eq!(e.msg().i18n, "err.ssh.authDenied");
 
+    // 密钥太多，失败次数达到服务器上限（默认 10 次）后被断开，仍算拒绝登录，不当成断网。
+    let keys: Vec<_> = (0..12).map(|_| random_key()).collect();
+    unsafe { std::env::set_var("SSH_AUTH_SOCK", start_agent(&keys).await) };
+    let Err(e) = dial().await else {
+        panic!("失败次数过多时应失败")
+    };
+    assert_eq!(e.msg().i18n, "err.ssh.authDenied");
+
     unsafe { std::env::set_var("SSH_AUTH_SOCK", start_agent(&[]).await) };
     let Err(e) = dial().await else {
         panic!("agent 为空时应失败")

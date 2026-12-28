@@ -30,6 +30,10 @@ pub struct TestServer {
     pub pty: Arc<Mutex<Option<(String, Vec<(Pty, u32)>)>>>,
     /// 接受过的 TCP 连接数。
     pub accepted: Arc<AtomicUsize>,
+    /// 接下来这么多次认证不回复，直接断开 TCP 连接，模拟认证途中断网。
+    pub auth_drops: Arc<AtomicUsize>,
+    /// 接下来这么多次认证一律拒绝，模拟认证服务还没就绪。
+    pub auth_rejects: Arc<AtomicUsize>,
     handles: Arc<Mutex<Vec<server::Handle>>>,
     /// SFTP 的 / 对应的本地目录。
     pub sftp_root: PathBuf,
@@ -63,6 +67,9 @@ impl TestServer {
         let authorized = Arc::new(Mutex::new(Vec::new()));
         let pty = Arc::new(Mutex::new(None));
         let accepted = Arc::new(AtomicUsize::new(0));
+        let auth_drops = Arc::new(AtomicUsize::new(0));
+        let auth_rejects = Arc::new(AtomicUsize::new(0));
+        let (drops, rejects) = (auth_drops.clone(), auth_rejects.clone());
         let handles = Arc::new(Mutex::new(Vec::new()));
         let sftp_root = temp_dir();
         std::fs::create_dir_all(sftp_root.join(sftp_fs::HOME.trim_start_matches('/'))).unwrap();
@@ -83,6 +90,8 @@ impl TestServer {
                 n.fetch_add(1, Ordering::SeqCst);
                 let h = ServerHandler {
                     authorized: auth.clone(),
+                    auth_drops: drops.clone(),
+                    auth_rejects: rejects.clone(),
                     pty: p.clone(),
                     shells: HashMap::new(),
                     channels: HashMap::new(),
@@ -108,6 +117,8 @@ impl TestServer {
             authorized,
             pty,
             accepted,
+            auth_drops,
+            auth_rejects,
             handles,
             sftp_root,
             sftp_off,
@@ -157,6 +168,8 @@ struct FakeShell {
 
 struct ServerHandler {
     authorized: Arc<Mutex<Vec<PublicKey>>>,
+    auth_drops: Arc<AtomicUsize>,
+    auth_rejects: Arc<AtomicUsize>,
     pty: Arc<Mutex<Option<(String, Vec<(Pty, u32)>)>>>,
     shells: HashMap<ChannelId, FakeShell>,
     /// 还没决定用途（shell 或 sftp）的 session channel。
@@ -176,7 +189,25 @@ impl Drop for ServerHandler {
     }
 }
 
+/// 计数大于 0 时减一并返回 true。
+fn take_one(n: &AtomicUsize) -> bool {
+    n.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+        .is_ok()
+}
+
 impl ServerHandler {
+    /// 按测试的设置断开或拒绝这次认证；ok 是正常情况下的结果。
+    fn auth(&self, ok: bool) -> Result<Auth, russh::Error> {
+        if take_one(&self.auth_drops) {
+            return Err(russh::Error::Disconnect);
+        }
+        Ok(if ok && !take_one(&self.auth_rejects) {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
     /// 执行一行命令；返回 false 表示 shell 已退出。
     /// 认识：echo、stty size、cd（参数可带单引号）、pwd、flood N（输出 N 个 x 后输出 done）、
     /// lines N（输出约 N 字节带编号的文本行后输出 done）、exit N、disconnect（服务器断开整条连接）。
@@ -260,11 +291,7 @@ impl server::Handler for ServerHandler {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        Ok(if user == USER && password == PASSWORD {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
+        self.auth(user == USER && password == PASSWORD)
     }
 
     async fn auth_publickey(
@@ -279,7 +306,7 @@ impl server::Handler for ServerHandler {
                 .unwrap()
                 .iter()
                 .any(|k| k.key_data() == key.public_key.key_data());
-        Ok(if ok { Auth::Accept } else { Auth::reject() })
+        self.auth(ok)
     }
 
     async fn channel_open_session(

@@ -41,9 +41,12 @@ const KEEPALIVE_MAX: usize = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
-    /// 重试也不会成功（认证失败、私钥错误等），不应自动重连。
+    /// 重试也不会成功（私钥无法读取、连接配置无效等），不应自动重连。
     #[error("{}", .0.text())]
     Permanent(Msg),
+    /// 服务器拒绝登录。一般重试也没用，但服务器刚启动、认证服务还没就绪时也会这样。
+    #[error("{}", .0.text())]
+    Denied(Msg),
     #[error("用户拒绝信任该主机指纹")]
     HostKeyRejected,
     #[error("{}", mismatch(.host, .got, .expected).text())]
@@ -64,14 +67,17 @@ impl SshError {
     pub fn is_permanent(&self) -> bool {
         matches!(
             self,
-            SshError::Permanent(_) | SshError::HostKeyRejected | SshError::HostKeyMismatch { .. }
+            SshError::Permanent(_)
+                | SshError::Denied(_)
+                | SshError::HostKeyRejected
+                | SshError::HostKeyMismatch { .. }
         )
     }
 
     /// 返回给前端的消息。
     pub fn msg(&self) -> Msg {
         match self {
-            SshError::Permanent(m) | SshError::Other(m) => m.clone(),
+            SshError::Permanent(m) | SshError::Denied(m) | SshError::Other(m) => m.clone(),
             SshError::HostKeyRejected => msg!("err.ssh.hostKeyRejected", "用户拒绝信任该主机指纹"),
             SshError::HostKeyMismatch {
                 host,

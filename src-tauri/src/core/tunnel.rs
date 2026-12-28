@@ -35,6 +35,22 @@ pub struct Options {
     pub wait_connected: Duration,
     pub min_backoff: Duration,
     pub max_backoff: Duration,
+    /// 连上过的隧道重连时被拒绝登录，第一次重试前等这么久，之后逐次翻倍。
+    pub denied_backoff: Duration,
+}
+
+/// 连上过的隧道重连时被拒绝登录，最多再试这么多次。服务器刚启动时可能暂时拒绝登录；
+/// 次数要少，避免密码真的改了以后触发服务器的封禁。
+const MAX_DENIED_RETRIES: u32 = 3;
+
+/// 重试进度，每次连上后重新计数。
+#[derive(Default)]
+struct Retry {
+    attempt: u32,
+    /// 启动后连上过。
+    connected: bool,
+    /// 被拒绝登录后重试的次数。
+    denied: u32,
 }
 
 impl Options {
@@ -46,6 +62,7 @@ impl Options {
             wait_connected: Duration::from_secs(10),
             min_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
+            denied_backoff: Duration::from_secs(15),
         }
     }
 }
@@ -232,32 +249,41 @@ impl Runner {
     }
 
     async fn run(self: Arc<Self>, cancel: CancellationToken) {
-        let mut attempt = 0u32;
+        let mut retry = Retry::default();
         loop {
-            let state = if attempt > 0 {
+            let state = if retry.attempt > 0 {
                 TunnelState::Reconnecting
             } else {
                 TunnelState::Connecting
             };
-            self.set_state(state, None, attempt);
+            self.set_state(state, None, retry.attempt);
 
-            let err = self.session(&cancel, &mut attempt).await;
+            let err = self.session(&cancel, &mut retry).await;
             self.client.send_replace(None);
             if cancel.is_cancelled() {
                 return;
             }
-            if err.is_permanent() {
+            let denied = matches!(err, SshError::Denied(_))
+                && retry.connected
+                && retry.denied < MAX_DENIED_RETRIES;
+            if err.is_permanent() && !denied {
                 error!(tunnel = %self.def.name, err = %err, "连接失败，停止重试");
-                self.fail(&err, attempt).await;
+                self.fail(&err, retry.attempt).await;
                 return;
             }
             if !self.def.auto_reconnect {
                 warn!(tunnel = %self.def.name, err = %err, "连接断开，未开启自动重连");
-                self.fail(&err, attempt).await;
+                self.fail(&err, retry.attempt).await;
                 return;
             }
-            attempt += 1;
-            let wait = self.backoff(attempt);
+            retry.attempt += 1;
+            let attempt = retry.attempt;
+            let wait = if denied {
+                retry.denied += 1;
+                jittered(self.opts.denied_backoff * 2u32.pow(retry.denied - 1))
+            } else {
+                self.backoff(attempt)
+            };
             warn!(tunnel = %self.def.name, err = %err, attempt, wait_ms = wait.as_millis() as u64, "连接断开或失败，稍后重试");
             self.set_state(TunnelState::Reconnecting, Some(err.msg()), attempt);
             tokio::select! {
@@ -267,8 +293,8 @@ impl Runner {
         }
     }
 
-    /// 一次“连接 → 开始转发 → 等待断开”，返回断开原因。连接成功会把 attempt 清零。
-    async fn session(&self, cancel: &CancellationToken, attempt: &mut u32) -> SshError {
+    /// 一次“连接 → 开始转发 → 等待断开”，返回断开原因。连接成功后 retry 重新计数。
+    async fn session(&self, cancel: &CancellationToken, retry: &mut Retry) -> SshError {
         let Connected {
             client,
             mut disconnected,
@@ -307,7 +333,10 @@ impl Runner {
             info!(tunnel = %self.def.name, addr = %self.def.listen_addr(), target = %self.def.target_addr(), "服务器端口已监听");
         }
 
-        *attempt = 0;
+        *retry = Retry {
+            connected: true,
+            ..Default::default()
+        };
         self.client.send_replace(Some(client.clone()));
         self.set_state(TunnelState::Connected, None, 0);
         info!(tunnel = %self.def.name, server = %self.opts.server, "SSH 已连接");
@@ -352,9 +381,7 @@ impl Runner {
             }
             d *= 2;
         }
-        let d = d.min(self.opts.max_backoff);
-        // 加 ±20% 抖动，避免多条隧道同时重连。
-        d.mul_f64(0.8 + 0.4 * jitter())
+        jittered(d.min(self.opts.max_backoff))
     }
 
     fn set_state(&self, state: TunnelState, err: Option<Msg>, attempt: u32) {
@@ -375,6 +402,11 @@ impl Runner {
 /// 按秒设置的时长，0 和负数表示不启用。
 pub fn seconds(seconds: i32) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds as u64))
+}
+
+/// 加 ±20% 抖动，避免多条隧道同时重连。
+fn jittered(d: Duration) -> Duration {
+    d.mul_f64(0.8 + 0.4 * jitter())
 }
 
 /// [0, 1) 之间的伪随机数，只用于重连抖动。

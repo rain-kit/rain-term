@@ -233,6 +233,24 @@ async fn password_denied() {
     assert_eq!(e.msg().i18n, "err.ssh.authDenied");
 }
 
+/// 等认证结果时连接断开是网络问题，不能当成密码或密钥错误。
+#[tokio::test]
+async fn connection_lost_during_auth_is_not_denied() {
+    let srv = TestServer::start().await;
+    let env = Env::new();
+    let opts = env.trusting(&Arc::new(AtomicUsize::new(0)));
+    let key = random_key();
+    srv.authorize(key.public_key());
+    let key = key.to_openssh(LineEnding::LF).unwrap().to_string();
+    for t in [password_target(&srv, PASSWORD), key_target(&srv, &key, "")] {
+        srv.auth_drops.store(1, Ordering::SeqCst);
+        let e = expect_err(dial(&t, &opts).await);
+        assert!(!e.is_permanent(), "{e:?}");
+        assert_ne!(e.msg().i18n, "err.ssh.authDenied");
+        dial(&t, &opts).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn key_auth() {
     let srv = TestServer::start().await;

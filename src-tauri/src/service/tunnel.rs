@@ -36,6 +36,7 @@ pub struct Tuning {
     pub keepalive_interval: Option<Duration>,
     pub min_backoff: Duration,
     pub max_backoff: Duration,
+    pub denied_backoff: Duration,
     pub speed: speed::Limits,
 }
 
@@ -46,6 +47,7 @@ impl Default for Tuning {
             keepalive_interval: None,
             min_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
+            denied_backoff: Duration::from_secs(15),
             speed: speed::Limits::default(),
         }
     }
@@ -499,6 +501,7 @@ impl TunnelService {
         opts.wait_connected = self.tuning.wait_connected;
         opts.min_backoff = self.tuning.min_backoff;
         opts.max_backoff = self.tuning.max_backoff;
+        opts.denied_backoff = self.tuning.denied_backoff;
 
         let name = t.name.clone();
         let id = t.id.clone();
