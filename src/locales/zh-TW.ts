@@ -1162,7 +1162,7 @@ const zhTW: Messages = {
   "err.composeRecreate.overridden": "服務 {service} 實際使用的映像檔是 {effective}，不是 {file} 裡寫的 {image}，可能被其他設定覆蓋，請手動編輯",
   "err.registry.unreachable": "無法從伺服器存取映像檔倉庫 {registry}: {reason}",
   "err.registry.timeout": "存取映像檔倉庫 {registry} 逾時",
-  "err.registry.needLogin": "映像檔倉庫 {registry} 拒絕存取：映像檔不存在，或者需要先在伺服器上執行 docker login 登入",
+  "err.registry.needLogin": "映像檔倉庫 {registry} 拒絕存取：映像檔不存在，或者需要先在伺服器上用 docker login 或憑證助手登入",
   "err.registry.denied": "伺服器上儲存的登入憑證無效，或者沒有權限查看 {registry} 上的版本",
   "err.registry.notFound": "映像檔倉庫 {registry} 裡沒有這個映像檔",
   "err.registry.badResponse": "映像檔倉庫 {registry} 傳回的資料無法辨識: {reason}",

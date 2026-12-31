@@ -1161,7 +1161,7 @@ const zhCN = {
   "err.composeRecreate.overridden": "服务 {service} 实际使用的镜像是 {effective}，不是 {file} 里写的 {image}，可能被其他配置覆盖，请手动编辑",
   "err.registry.unreachable": "无法从服务器访问镜像仓库 {registry}: {reason}",
   "err.registry.timeout": "访问镜像仓库 {registry} 超时",
-  "err.registry.needLogin": "镜像仓库 {registry} 拒绝访问：镜像不存在，或者需要先在服务器上执行 docker login 登录",
+  "err.registry.needLogin": "镜像仓库 {registry} 拒绝访问：镜像不存在，或者需要先在服务器上用 docker login 或凭据助手登录",
   "err.registry.denied": "服务器上保存的登录凭据无效，或者没有权限查看 {registry} 上的版本",
   "err.registry.notFound": "镜像仓库 {registry} 里没有这个镜像",
   "err.registry.badResponse": "镜像仓库 {registry} 返回的数据无法识别: {reason}",

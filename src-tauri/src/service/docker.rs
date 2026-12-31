@@ -24,12 +24,14 @@ use crate::core::docker_run::{
 };
 use crate::core::docker_transfer::{self, Direction, TransferParser, Update};
 use crate::core::registry::{
-    self, Credential, DaemonRegistry, FetchError, ImageName, Lookup, Query,
+    self, Credential, DaemonRegistry, FetchError, HttpReply, ImageName, Lookup, Query, RegistryHttp,
 };
 use crate::core::ssh::{Output, SshError};
 use crate::error::{self, ApiResult};
 use crate::i18n::Msg;
 use crate::util::new_id;
+use reqwest::header::HeaderMap;
+use reqwest::{Method, Url};
 
 const DETECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 带上 docker stats 时要采样一段时间，比只列容器慢。
@@ -46,7 +48,7 @@ const MAX_TAIL: u32 = 10000;
 /// 访问镜像仓库时单个请求的超时，以及包括翻页、改用 http 和镜像加速在内的总超时。
 const REGISTRY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(30);
-const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+const HELPER_TIMEOUT: Duration = Duration::from_secs(20);
 const COMPOSE_SERVICE_LABEL: &str = "com.docker.compose.service";
 const COMPOSE_DIR_LABEL: &str = "com.docker.compose.project.working_dir";
 const COMPOSE_FILES_LABEL: &str = "com.docker.compose.project.config_files";
@@ -907,7 +909,7 @@ impl DockerService {
     }
 
     /// 列出镜像的可用版本：服务器上已有的，以及经这个连接从服务器访问镜像仓库查到的全部版本。
-    /// 仓库需要登录时使用服务器上 docker login 保存的凭据，凭据只在这次查询中使用。
+    /// 仓库需要登录时使用服务器上 docker login 或凭据助手保存的凭据，凭据只在这次查询中使用。
     pub async fn image_tags(&self, conn_id: &str, image: &str, sudo: bool) -> ApiResult<ImageTags> {
         let name = ImageName::parse(image).ok_or_else(|| {
             error::DOCKER_RECREATE_INVALID.msg(msg!(
@@ -989,7 +991,10 @@ impl DockerService {
             &name,
             &daemon,
             cred.as_ref(),
-            move |q| Box::pin(async move { registry::manifest_digest(q, &tag).await }),
+            move |q| {
+                let tag = tag.clone();
+                Box::pin(async move { registry::manifest_digest(q, &tag).await })
+            },
         )
         .await;
         debug!(
@@ -1785,10 +1790,26 @@ fn parse_tags_output(text: &str) -> TagsOutput<'_> {
 }
 
 fn helper_script(sudo: bool, helper: &str, key: &str) -> String {
-    let s = if sudo { "sudo -n " } else { "" };
     let key = docker_run::quote(key);
+    let bin = format!("docker-credential-{helper}");
+    let run = if sudo {
+        format!("sudo -n env PATH=\"$PATH:/usr/local/bin:/usr/bin:/bin\" {bin}")
+    } else {
+        bin
+    };
     format!(
-        "LC_ALL=C; export LC_ALL\nout=$(printf '%s' {key} | {s}docker-credential-{helper} get 2>&1); echo \"#exit $?\"; printf '%s\\n' \"$out\"\n"
+        "LC_ALL=C; export LC_ALL\n\
+         PATH=\"$PATH:/usr/local/bin:/usr/bin:/bin\"\n\
+         d=$(command -v docker 2>/dev/null || true)\n\
+         [ -n \"$d\" ] && PATH=\"$(dirname \"$d\"):$PATH\"\n\
+         export PATH\n\
+         err=$(mktemp 2>/dev/null || echo /tmp/rain-term-helper-$$)\n\
+         out=$(printf '%s' {key} | {run} get 2>\"$err\")\n\
+         code=$?\n\
+         echo \"#exit $code\"\n\
+         printf '%s\\n' \"$out\"\n\
+         if [ \"$code\" -ne 0 ]; then cat \"$err\"; fi\n\
+         rm -f \"$err\"\n"
     )
 }
 
@@ -1875,14 +1896,58 @@ fn repo_digests(lines: &[String], name: &ImageName) -> Vec<String> {
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
-/// 经这个连接从服务器访问镜像仓库，请求和域名解析都在服务器上进行；call 是要做的查询。
-async fn remote_call<T>(
+const REGISTRY_UA: &str = concat!("rain-term/", env!("CARGO_PKG_VERSION"));
+
+/// 在 SSH 服务器上用 curl 访问镜像仓库，和 docker pull 走同一条网络。
+struct SshHttp<'a> {
+    client: &'a Client,
+    insecure: bool,
+}
+
+impl RegistryHttp for SshHttp<'_> {
+    fn send<'a>(
+        &'a self,
+        method: Method,
+        url: &'a Url,
+        headers: HeaderMap,
+        body: Option<Vec<u8>>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<HttpReply, FetchError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let pairs: Vec<(String, String)> = headers
+                .iter()
+                .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+                .collect();
+            let body = match body {
+                Some(b) => Some(String::from_utf8(b).map_err(|e| FetchError::Bad(e.to_string()))?),
+                None => None,
+            };
+            let script = registry::curl_script(
+                method.as_str(),
+                url.as_str(),
+                &pairs,
+                body.as_deref(),
+                self.insecure,
+                REGISTRY_REQUEST_TIMEOUT.as_secs(),
+                REGISTRY_UA,
+            );
+            let timeout = REGISTRY_REQUEST_TIMEOUT + Duration::from_secs(5);
+            let out = exec(self.client, &script, timeout)
+                .await
+                .map_err(|e| FetchError::Network(e.msg.text().to_string()))?;
+            registry::parse_curl_output(&out)
+        })
+    }
+}
+
+async fn query_registry<T>(
     client: &Client,
-    conn_name: &str,
+    http: &dyn RegistryHttp,
     name: &ImageName,
     daemon: &DaemonRegistry,
     cred: Option<&Credential>,
-    call: impl for<'q> FnOnce(&'q Query<'q>) -> BoxFuture<'q, Result<T, FetchError>>,
+    call: &(dyn for<'q> Fn(&'q Query<'q>) -> BoxFuture<'q, Result<T, FetchError>> + Sync),
 ) -> Result<T, (FetchError, Msg)> {
     let registry = name.registry.as_str();
     let unreachable = |reason: String| {
@@ -1892,26 +1957,14 @@ async fn remote_call<T>(
     let endpoint = name
         .endpoint()
         .ok_or_else(|| unreachable(registry.to_string()))?;
-    let proxy = client
-        .ssh
-        .socks5_proxy(conn_name)
-        .await
-        .map_err(|e| unreachable(e.to_string()))?;
     let insecure = daemon.insecure(registry);
-    let http = reqwest::Client::builder()
-        .user_agent(concat!("rain-term/", env!("CARGO_PKG_VERSION")))
-        .timeout(REGISTRY_REQUEST_TIMEOUT)
-        .tls_danger_accept_invalid_certs(insecure)
-        .proxy(reqwest::Proxy::all(proxy.url()).map_err(|e| unreachable(e.to_string()))?)
-        .build()
-        .map_err(|e| unreachable(e.to_string()))?;
     let mirrors = if name.is_hub() {
         daemon.mirrors.clone()
     } else {
         Vec::new()
     };
     let q = Query {
-        http: &http,
+        http,
         path: &name.path,
         endpoint,
         plain_fallback: insecure,
@@ -1935,22 +1988,77 @@ async fn remote_call<T>(
             Err((FetchError::Network(String::new()), m))
         }
         Ok(Ok(v)) => Ok(v),
-        // 服务器连不上目标地址时，代理记下的原因比 reqwest 的报错具体。
-        Ok(Err(FetchError::Network(reason))) => match proxy.last_error() {
-            Some(m) => {
-                let m = msg!(
-                    "err.registry.unreachable",
-                    "无法从服务器访问镜像仓库 {registry}: {reason}",
-                    registry,
-                    reason = m
-                );
-                Err((FetchError::Network(reason), m))
-            }
-            None => Err(unreachable(reason)),
-        },
         Ok(Err(e)) => {
             let m = e.msg(registry);
             Err((e, m))
+        }
+    }
+}
+
+/// 经这个连接从服务器访问镜像仓库，请求和域名解析都在服务器上进行；call 是要做的查询。
+/// 先经 SSH 端口转发访问；转发不可用或连不上时，改在服务器上用 curl 发出同样的请求。
+async fn remote_call<T>(
+    client: &Client,
+    conn_name: &str,
+    name: &ImageName,
+    daemon: &DaemonRegistry,
+    cred: Option<&Credential>,
+    call: impl for<'q> Fn(&'q Query<'q>) -> BoxFuture<'q, Result<T, FetchError>> + Sync,
+) -> Result<T, (FetchError, Msg)> {
+    let registry = name.registry.as_str();
+    let unreachable = |reason: String| {
+        let m = FetchError::Network(reason.clone()).msg(registry);
+        (FetchError::Network(reason), m)
+    };
+    let insecure = daemon.insecure(registry);
+    let socks = async {
+        let proxy = client
+            .ssh
+            .socks5_proxy(conn_name)
+            .await
+            .map_err(|e| unreachable(e.to_string()))?;
+        let http = reqwest::Client::builder()
+            .user_agent(REGISTRY_UA)
+            .timeout(REGISTRY_REQUEST_TIMEOUT)
+            .tls_danger_accept_invalid_certs(insecure)
+            .proxy(reqwest::Proxy::all(proxy.url()).map_err(|e| unreachable(e.to_string()))?)
+            .build()
+            .map_err(|e| unreachable(e.to_string()))?;
+        match query_registry(client, &http, name, daemon, cred, &call).await {
+            Ok(v) => Ok(v),
+            Err((e, m))
+                if m.i18n == "err.registry.timeout" || m.i18n == "err.ssh.connectionLost" =>
+            {
+                Err((e, m))
+            }
+            // 服务器连不上目标地址时，代理记下的原因比 reqwest 的报错具体。
+            Err((FetchError::Network(reason), _)) => match proxy.last_error() {
+                Some(m) => {
+                    let m = msg!(
+                        "err.registry.unreachable",
+                        "无法从服务器访问镜像仓库 {registry}: {reason}",
+                        registry,
+                        reason = m
+                    );
+                    Err((FetchError::Network(reason), m))
+                }
+                None => Err(unreachable(reason)),
+            },
+            Err(e) => Err(e),
+        }
+    };
+    match socks.await {
+        Ok(v) => Ok(v),
+        Err((e, m)) if !matches!(e, FetchError::Network(_)) => Err((e, m)),
+        Err(socks_err) => {
+            let http = SshHttp { client, insecure };
+            match query_registry(client, &http, name, daemon, cred, &call).await {
+                Ok(v) => Ok(v),
+                Err((FetchError::Network(reason), _)) if reason.contains("curl not found") => {
+                    Err(socks_err)
+                }
+                Err(e) => Err(e),
+            }
         }
     }
 }
@@ -2795,9 +2903,12 @@ mod tests {
         assert!(tags_script(false, "redis").contains("\ncat \"${DOCKER_CONFIG"));
 
         let h = helper_script(true, "pass", "https://index.docker.io/v1/");
+        assert!(h.contains("/usr/local/bin"));
         assert!(h.contains(
-            "printf '%s' 'https://index.docker.io/v1/' | sudo -n docker-credential-pass get 2>&1"
+            "printf '%s' 'https://index.docker.io/v1/' | sudo -n env PATH=\"$PATH:/usr/local/bin:/usr/bin:/bin\" docker-credential-pass get"
         ));
+        assert!(h.contains("2>\"$err\""));
+        assert!(!h.contains("2>&1"));
 
         let out = parse_tags_output(concat!(
             "#local\n7.4\n<none>\n7.2\n7.4\n",

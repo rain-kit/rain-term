@@ -1181,7 +1181,7 @@ const en: Messages = {
   "err.composeRecreate.overridden": "Service {service} actually uses the image {effective}, not {image} as written in {file}. It may be overridden by other configuration. Please edit it manually.",
   "err.registry.unreachable": "The server can't reach the registry {registry}: {reason}",
   "err.registry.timeout": "Timed out accessing the registry {registry}",
-  "err.registry.needLogin": "The registry {registry} denied access: the image doesn't exist, or you need to run docker login on the server first",
+  "err.registry.needLogin": "The registry {registry} denied access: the image doesn't exist, or you need to log in on the server with docker login or a credential helper first",
   "err.registry.denied": "The login saved on the server is invalid or isn't allowed to list tags on {registry}",
   "err.registry.notFound": "The image doesn't exist on the registry {registry}",
   "err.registry.badResponse": "Unrecognized response from the registry {registry}: {reason}",

@@ -1,15 +1,20 @@
 //! 镜像仓库：按 Registry HTTP API V2 列出镜像的全部版本（tag），处理匿名和带登录凭据的认证、翻页、
-//! 不安全仓库改用 http，以及 Docker Hub 的镜像加速。登录凭据取自服务器上 docker login 保存的 config.json。
-//! 不依赖 Tauri，请求用调用方给的 reqwest::Client。
+//! 不安全仓库改用 http，以及 Docker Hub 的镜像加速。登录凭据取自服务器上 docker login 保存的 config.json，
+//! 以及 docker-credential-* 凭据助手。不依赖 Tauri。请求可由 reqwest 发出，也可由调用方在 SSH 服务器上执行。
 
 use std::error::Error as _;
 use std::fmt;
+use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin;
 
 use base64::Engine;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, LINK, WWW_AUTHENTICATE};
-use reqwest::{Client, Method, Response, StatusCode, Url};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LINK, WWW_AUTHENTICATE,
+};
+use reqwest::{Client, Method, StatusCode, Url};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -209,6 +214,7 @@ pub fn helper_key(registry: &str) -> String {
 }
 
 /// 解析 docker-credential-<helper> get 的输出；没有凭据时返回 None。
+/// 助手有时会在 JSON 前后打日志，只取第一个 `{` 到最后一个 `}`。
 pub fn parse_helper_output(out: &str) -> Option<Credential> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
@@ -218,7 +224,8 @@ pub fn parse_helper_output(out: &str) -> Option<Credential> {
         #[serde(default)]
         secret: String,
     }
-    let o: Out = serde_json::from_str(out.trim()).ok()?;
+    let json = json_object(out)?;
+    let o: Out = serde_json::from_str(json).ok()?;
     if o.secret.is_empty() {
         None
     } else if o.username == "<token>" {
@@ -229,6 +236,12 @@ pub fn parse_helper_output(out: &str) -> Option<Credential> {
             pass: o.secret,
         })
     }
+}
+
+fn json_object(s: &str) -> Option<&str> {
+    let start = s.find('{')?;
+    let end = s.rfind('}')?;
+    (end > start).then_some(&s[start..=end])
 }
 
 /// config.json 里的地址写法不统一，去掉协议和路径后比较；Docker Hub 的几种写法都算同一个。
@@ -468,7 +481,7 @@ impl FetchError {
             ),
             FetchError::NeedLogin => msg!(
                 "err.registry.needLogin",
-                "镜像仓库 {registry} 拒绝访问：镜像不存在，或者需要先在服务器上执行 docker login 登录",
+                "镜像仓库 {registry} 拒绝访问：镜像不存在，或者需要先在服务器上用 docker login 或凭据助手登录",
                 registry
             ),
             FetchError::Denied => msg!(
@@ -491,9 +504,175 @@ impl FetchError {
     }
 }
 
+/// 一次仓库 HTTP 响应。
+#[derive(Debug, PartialEq, Eq)]
+pub struct HttpReply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl HttpReply {
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T, FetchError> {
+        serde_json::from_slice(&self.body).map_err(|e| FetchError::Bad(e.to_string()))
+    }
+}
+
+/// 向镜像仓库发 HTTP 请求。
+pub trait RegistryHttp: Send + Sync {
+    fn send<'a>(
+        &'a self,
+        method: Method,
+        url: &'a Url,
+        headers: HeaderMap,
+        body: Option<Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpReply, FetchError>> + Send + 'a>>;
+}
+
+impl RegistryHttp for Client {
+    fn send<'a>(
+        &'a self,
+        method: Method,
+        url: &'a Url,
+        headers: HeaderMap,
+        body: Option<Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpReply, FetchError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut req = self.request(method, url.clone()).headers(headers);
+            if let Some(b) = body {
+                req = req.body(b);
+            }
+            let resp = req.send().await.map_err(network)?;
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| FetchError::Bad(describe(&e.without_url())))?
+                .to_vec();
+            Ok(HttpReply {
+                status,
+                headers,
+                body,
+            })
+        })
+    }
+}
+
+const CURL_HEADERS: &str = "#rain-headers";
+const CURL_BODY: &str = "#rain-body";
+
+/// 在 SSH 服务器上执行 curl 的脚本。没有 curl 时输出 `#nocurl`。
+/// 请求参数写进脚本，经 SSH 送到服务器，由服务器访问仓库。
+/// 响应头和正文写进临时文件再输出，避免命令替换丢掉末尾换行。
+pub fn curl_script(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    insecure: bool,
+    timeout_secs: u64,
+    user_agent: &str,
+) -> String {
+    let mut args = format!(
+        "curl -sS --http1.1 --max-time {timeout_secs} -A {} -D \"$hdr\" -o \"$body\" -X {}",
+        docker_run::quote(user_agent),
+        docker_run::quote(method)
+    );
+    if insecure {
+        args.push_str(" -k");
+    }
+    for (k, v) in headers {
+        args.push_str(" -H ");
+        args.push_str(&docker_run::quote(&format!("{k}: {v}")));
+    }
+    if let Some(b) = body {
+        args.push_str(" --data-binary ");
+        args.push_str(&docker_run::quote(b));
+    }
+    args.push_str(" --url ");
+    args.push_str(&docker_run::quote(url));
+    format!(
+        "LC_ALL=C; export LC_ALL\n\
+         if ! command -v curl >/dev/null 2>&1; then echo '#nocurl'; exit 0; fi\n\
+         hdr=$(mktemp 2>/dev/null || echo /tmp/rain-term-hdr-$$)\n\
+         body=$(mktemp 2>/dev/null || echo /tmp/rain-term-body-$$)\n\
+         err=$(mktemp 2>/dev/null || echo /tmp/rain-term-err-$$)\n\
+         if ! {args} 2>\"$err\"; then echo '#error'; cat \"$err\"; rm -f \"$hdr\" \"$body\" \"$err\"; exit 0; fi\n\
+         rm -f \"$err\"\n\
+         echo '{CURL_HEADERS}'\n\
+         cat \"$hdr\"\n\
+         echo '{CURL_BODY}'\n\
+         cat \"$body\"\n\
+         rm -f \"$hdr\" \"$body\"\n"
+    )
+}
+
+/// 解析 curl 脚本的输出：`#rain-headers`、响应头、`#rain-body`、正文。
+pub fn parse_curl_output(out: &str) -> Result<HttpReply, FetchError> {
+    let text = out.trim_start_matches('\u{feff}');
+    if text.trim() == "#nocurl" {
+        return Err(FetchError::Network("curl not found".into()));
+    }
+    if let Some(rest) = text
+        .strip_prefix("#error\n")
+        .or_else(|| text.strip_prefix("#error"))
+    {
+        let reason = rest
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("curl failed");
+        return Err(FetchError::Network(reason.chars().take(200).collect()));
+    }
+    let rest = text
+        .split_once(CURL_HEADERS)
+        .map(|(_, r)| r.trim_start_matches(['\r', '\n']))
+        .ok_or_else(|| FetchError::Bad("curl headers".into()))?;
+    let (head, body) = rest
+        .split_once(CURL_BODY)
+        .ok_or_else(|| FetchError::Bad("curl body".into()))?;
+    let body = body
+        .strip_prefix('\n')
+        .or_else(|| body.strip_prefix("\r\n"))
+        .unwrap_or(body)
+        .as_bytes()
+        .to_vec();
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or_default();
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .and_then(|n| StatusCode::from_u16(n).ok())
+        .ok_or_else(|| FetchError::Bad("curl status".into()))?;
+    let mut headers = HeaderMap::new();
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let Ok(name) = HeaderName::from_bytes(k.trim().as_bytes()) else {
+            continue;
+        };
+        let Ok(value) = HeaderValue::from_str(v.trim()) else {
+            continue;
+        };
+        headers.append(name, value);
+    }
+    Ok(HttpReply {
+        status: code,
+        headers,
+        body,
+    })
+}
+
 /// 列出版本需要的信息。
 pub struct Query<'a> {
-    pub http: &'a Client,
+    pub http: &'a dyn RegistryHttp,
     /// 仓库内的名称，如 library/redis。
     pub path: &'a str,
     pub endpoint: Url,
@@ -562,7 +741,7 @@ struct TokenReply {
 
 /// 对同一个镜像的一组请求：第一次被要求认证时按仓库要求的方式取得 Authorization，之后的请求都带上。
 struct Session<'a> {
-    http: &'a Client,
+    http: &'a dyn RegistryHttp,
     base: &'a Url,
     path: &'a str,
     cred: Option<&'a Credential>,
@@ -571,7 +750,12 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(http: &'a Client, base: &'a Url, path: &'a str, cred: Option<&'a Credential>) -> Self {
+    fn new(
+        http: &'a dyn RegistryHttp,
+        base: &'a Url,
+        path: &'a str,
+        cred: Option<&'a Credential>,
+    ) -> Self {
         let auth = match cred {
             Some(Credential::Token(t)) => Some(format!("Bearer {t}")),
             _ => None,
@@ -599,17 +783,23 @@ impl<'a> Session<'a> {
         method: Method,
         url: &Url,
         accept: Option<&str>,
-    ) -> Result<Response, FetchError> {
+    ) -> Result<HttpReply, FetchError> {
         loop {
-            let mut req = self.http.request(method.clone(), url.clone());
+            let mut headers = HeaderMap::new();
             if let Some(a) = &self.auth {
-                req = req.header(AUTHORIZATION, a);
+                headers.insert(
+                    AUTHORIZATION,
+                    HeaderValue::from_str(a).map_err(|e| FetchError::Bad(e.to_string()))?,
+                );
             }
             if let Some(a) = accept {
-                req = req.header(ACCEPT, a);
+                headers.insert(
+                    ACCEPT,
+                    HeaderValue::from_str(a).map_err(|e| FetchError::Bad(e.to_string()))?,
+                );
             }
-            let resp = req.send().await.map_err(network)?;
-            match resp.status() {
+            let resp = self.http.send(method.clone(), url, headers, None).await?;
+            match resp.status {
                 s if s.is_success() => return Ok(resp),
                 StatusCode::UNAUTHORIZED if !self.challenged => {
                     self.challenged = true;
@@ -631,7 +821,7 @@ impl<'a> Session<'a> {
 }
 
 async fn fetch_tags(
-    http: &Client,
+    http: &dyn RegistryHttp,
     base: Url,
     path: &str,
     cred: Option<&Credential>,
@@ -650,10 +840,7 @@ async fn fetch_tags(
             .and_then(|v| v.to_str().ok())
             .and_then(next_link)
             .and_then(|l| url.join(l).ok());
-        let page: TagList = resp
-            .json()
-            .await
-            .map_err(|e| FetchError::Bad(describe(&e.without_url())))?;
+        let page: TagList = resp.json()?;
         tags.extend(page.tags.unwrap_or_default());
         match next {
             Some(n) if same_origin(&n, &url) && tags.len() < MAX_TAGS => url = n,
@@ -665,7 +852,7 @@ async fn fetch_tags(
 }
 
 async fn fetch_digest(
-    http: &Client,
+    http: &dyn RegistryHttp,
     base: Url,
     path: &str,
     tag: &str,
@@ -684,11 +871,7 @@ async fn fetch_digest(
     if let Some(d) = content_digest(resp.headers()) {
         return Ok(d);
     }
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| FetchError::Bad(describe(&e.without_url())))?;
-    Ok(sha256_digest(&body))
+    Ok(sha256_digest(&resp.body))
 }
 
 fn content_digest(h: &HeaderMap) -> Option<String> {
@@ -712,7 +895,7 @@ fn sha256_digest(data: &[u8]) -> String {
 
 /// 按仓库要求的方式取得 Authorization 头的值。认证地址不是 https、也不和仓库同一个地址时不发送凭据。
 async fn authorize(
-    http: &Client,
+    http: &dyn RegistryHttp,
     base: &Url,
     path: &str,
     ch: &Challenge,
@@ -747,31 +930,41 @@ async fn authorize(
         }
         q.append_pair("scope", &scope);
     }
-    let req = match cred.filter(|_| trusted) {
-        None => http.get(get),
-        Some(Credential::Basic { user, pass }) => http.get(get).basic_auth(user, Some(pass)),
-        Some(Credential::Identity(token)) => http
-            .post(realm)
-            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(form(&[
+    let mut headers = HeaderMap::new();
+    let (method, url, body) = match cred.filter(|_| trusted) {
+        None => (Method::GET, get, None),
+        Some(Credential::Basic { user, pass }) => {
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&basic(user, pass))
+                    .map_err(|e| FetchError::Bad(e.to_string()))?,
+            );
+            (Method::GET, get, None)
+        }
+        Some(Credential::Identity(token)) => {
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/x-www-form-urlencoded"),
+            );
+            let body = form(&[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", token),
                 ("service", service),
                 ("scope", &scope),
                 ("client_id", "rain-term"),
-            ])),
+            ])
+            .into_bytes();
+            (Method::POST, realm, Some(body))
+        }
         Some(Credential::Token(_)) => return Err(rejected()),
     };
-    let resp = req.send().await.map_err(network)?;
-    match resp.status() {
+    let resp = http.send(method, &url, headers, body).await?;
+    match resp.status {
         s if s.is_success() => {}
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(rejected()),
         s => return Err(FetchError::Bad(format!("HTTP {s}"))),
     }
-    let reply: TokenReply = resp
-        .json()
-        .await
-        .map_err(|e| FetchError::Bad(describe(&e.without_url())))?;
+    let reply: TokenReply = resp.json()?;
     reply
         .token
         .or(reply.access_token)
@@ -977,6 +1170,11 @@ mod tests {
             None
         );
         assert_eq!(
+            parse_helper_output("time=now level=info\n{\"Username\":\"AWS\",\"Secret\":\"tok\"}\n"),
+            Some(basic("AWS", "tok")),
+            "JSON 前后的日志不影响解析"
+        );
+        assert_eq!(
             format!("{:?}", basic("me", "secret")),
             "Basic(me)",
             "日志里不出现密码"
@@ -1039,6 +1237,52 @@ mod tests {
             Some("https://a/next")
         );
         assert_eq!(next_link(r#"<https://a/x>; rel="prev""#), None);
+    }
+
+    #[test]
+    fn parses_curl_output() {
+        let ok = concat!(
+            "#rain-headers\n",
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Link: </v2/a/tags/list?last=b>; rel=\"next\"\r\n",
+            "\r\n",
+            "#rain-body\n",
+            "{\"tags\":[\"a\"]}\n",
+        );
+        let r = parse_curl_output(ok).unwrap();
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(
+            r.headers.get(LINK).and_then(|v| v.to_str().ok()),
+            Some("</v2/a/tags/list?last=b>; rel=\"next\"")
+        );
+        assert_eq!(r.body, b"{\"tags\":[\"a\"]}\n");
+
+        assert_eq!(
+            parse_curl_output("#nocurl\n"),
+            Err(FetchError::Network("curl not found".into()))
+        );
+        assert_eq!(
+            parse_curl_output("#error\ncurl: (6) Could not resolve host\n"),
+            Err(FetchError::Network(
+                "curl: (6) Could not resolve host".into()
+            ))
+        );
+
+        let script = curl_script(
+            "GET",
+            "https://example.com/v2/",
+            &[("Authorization".into(), "Basic abc".into())],
+            None,
+            true,
+            10,
+            "rain-term/test",
+        );
+        assert!(script.contains("curl -sS"));
+        assert!(script.contains(" -k"));
+        assert!(script.contains("'Authorization: Basic abc'"));
+        assert!(script.contains("'https://example.com/v2/'"));
+        assert!(script.contains("#nocurl"));
     }
 
     #[derive(Debug, Clone)]
