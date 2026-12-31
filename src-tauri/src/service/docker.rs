@@ -1,4 +1,4 @@
-//! Docker 容器：在终端已建立的 SSH 连接上执行 docker 命令，检测能不能用、列出容器、跟随容器日志、拉取和更换镜像，
+//! Docker 容器：在终端已建立的 SSH 连接上执行 docker 命令，检测能不能用、列出容器、启动停止重启、跟随容器日志、拉取和更换镜像，
 //! 以及经这个连接访问镜像仓库列出可用版本。
 //! 只支持 Linux 服务器；当前用户没有权限但可以免密 sudo 时，命令都加 sudo -n。
 
@@ -34,6 +34,8 @@ use crate::util::new_id;
 const DETECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 带上 docker stats 时要采样一段时间，比只列容器慢。
 const LIST_TIMEOUT: Duration = Duration::from_secs(20);
+/// docker stop / restart 默认最多等 10 秒再强制结束，加上启动时间。
+const ACTION_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 /// 日志攒这么久推送一次，日志很多时不会频繁刷新界面。
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
@@ -114,6 +116,25 @@ pub struct Container {
     /// 用 --rm 创建，停止时会被自动删除，不能更换镜像。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_remove: bool,
+}
+
+/// 对容器执行的操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl ContainerAction {
+    fn cmd(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        }
+    }
 }
 
 /// 服务器上的镜像；同一个镜像有多个名称时每个名称一项。
@@ -377,6 +398,39 @@ impl DockerService {
             Bad::Docker(cause) if !cause.is_empty() => error::DOCKER_FAILED.cause(cause),
             _ => error::DOCKER_FAILED.err(),
         })
+    }
+
+    /// 启动、停止或重启容器。正在更换这个容器的镜像时拒绝操作。
+    pub async fn action(
+        &self,
+        conn_id: &str,
+        container: &str,
+        sudo: bool,
+        action: ContainerAction,
+    ) -> ApiResult<()> {
+        if !valid_name(container) {
+            return Err(error::DOCKER_BAD_NAME.err());
+        }
+        {
+            let tasks = self.recreates.lock().unwrap();
+            let key = format!("{conn_id}/{container}");
+            if tasks.values().any(|t| t.key == key) {
+                return Err(error::DOCKER_RECREATE_BUSY.err());
+            }
+        }
+        let (lease, name) = self.lease(conn_id)?;
+        let out = exec(
+            &lease.client,
+            &action_script(sudo, action, container),
+            ACTION_TIMEOUT,
+        )
+        .await?;
+        parse_action(&out).map_err(|e| match e {
+            Bad::Docker(cause) if !cause.is_empty() => error::DOCKER_ACTION_FAILED.cause(cause),
+            _ => error::DOCKER_ACTION_FAILED.err(),
+        })?;
+        info!(conn = %name, container, action = action.cmd(), "操作容器");
+        Ok(())
     }
 
     /// 列出服务器上的全部镜像，以及各自被哪些容器使用。
@@ -2162,6 +2216,35 @@ fn parse_size(s: &str) -> Option<u64> {
     Some((n * unit) as u64)
 }
 
+/// 启动、停止或重启容器的脚本；失败时输出 #error 和报错原文。
+fn action_script(sudo: bool, action: ContainerAction, container: &str) -> String {
+    let d = docker(sudo);
+    let c = docker_run::quote(container);
+    let op = action.cmd();
+    format!(
+        r##"LC_ALL=C; export LC_ALL
+if ! out=$({d} {op} -- {c} 2>&1); then echo '#error'; printf '%s\n' "$out" | head -n 5; exit 0; fi
+"##
+    )
+}
+
+/// 成功时 docker 把容器名写到标准输出；失败时脚本输出 #error。
+fn parse_action(text: &str) -> Result<(), Bad> {
+    let text = text.trim();
+    if text == "#error" {
+        return Err(Bad::Invalid);
+    }
+    if let Some(rest) = text.strip_prefix("#error") {
+        let cause = rest.trim();
+        return Err(if cause.is_empty() {
+            Bad::Invalid
+        } else {
+            Bad::Docker(cause.to_string())
+        });
+    }
+    Ok(())
+}
+
 /// 容器 ID 或名称会拼进 shell 命令，只允许 docker 自己允许的字符。
 fn valid_name(s: &str) -> bool {
     s.len() <= 128
@@ -2604,6 +2687,20 @@ mod tests {
         assert!(!valid_name("a;rm -rf /"));
         assert!(!valid_name("a'b"));
         assert!(!valid_name("a$(id)"));
+        let start = action_script(false, ContainerAction::Start, "web");
+        assert!(start.contains("docker start -- 'web'"));
+        let stop = action_script(true, ContainerAction::Stop, "web");
+        assert!(stop.contains("sudo -n docker stop -- 'web'"));
+        assert!(
+            action_script(false, ContainerAction::Restart, "web")
+                .contains("docker restart -- 'web'")
+        );
+        assert_eq!(parse_action("web\n"), Ok(()));
+        assert_eq!(
+            parse_action("#error\nError: No such container: web\n").unwrap_err(),
+            Bad::Docker("Error: No such container: web".into())
+        );
+        assert_eq!(parse_action("#error\n").unwrap_err(), Bad::Invalid);
         let cmd = logs_command(true, "web", 500);
         assert!(cmd.contains("sudo -n docker logs --tail 500 -t -f -- web &"));
         assert!(cmd.contains("stop() { sudo -n kill $(kids $1) $1") && cmd.contains("stop $p; }"));

@@ -5,8 +5,8 @@ use crate::app::AppState;
 use crate::core::docker_run::{Input, Plan, RunEvent};
 use crate::error::ApiResult;
 use crate::service::docker::{
-    ComposeInput, ComposePlan, Container, DockerStatus, Image, ImageTags, LogEvent, LogSink,
-    RecreateSink, TransferEvent, TransferSink,
+    ComposeInput, ComposePlan, Container, ContainerAction, DockerStatus, Image, ImageTags,
+    LogEvent, LogSink, RecreateSink, TransferEvent, TransferSink,
 };
 
 type S<'a> = State<'a, AppState>;
@@ -32,6 +32,18 @@ pub async fn docker_list(
 #[tauri::command]
 pub async fn docker_images(s: S<'_>, conn_id: String, sudo: bool) -> ApiResult<Vec<Image>> {
     s.docker.images(&conn_id, sudo).await
+}
+
+/// 启动、停止或重启容器。
+#[tauri::command]
+pub async fn docker_action(
+    s: S<'_>,
+    conn_id: String,
+    container: String,
+    sudo: bool,
+    action: ContainerAction,
+) -> ApiResult<()> {
+    s.docker.action(&conn_id, &container, sudo, action).await
 }
 
 fn transfer_sink(on_event: Channel<TransferEvent>) -> TransferSink {

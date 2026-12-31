@@ -499,6 +499,9 @@ export interface DockerInfo {
   sudo: boolean;
 }
 
+/** 容器管理窗口里对容器执行的操作。 */
+export type ContainerAction = "start" | "stop" | "restart";
+
 export interface ContainerInfo {
   id: string;
   name: string;

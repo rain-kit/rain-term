@@ -626,6 +626,7 @@ export default function Terminal({
               tabKey={manageTab?.key ?? ""}
               connId={manageTab?.connId ?? ""}
               connName={manageTab ? title(manageTab) : ""}
+              production={!!manageTab && production.has(manageTab.connId)}
               docker={manageTab?.docker}
               onRecreate={(c, view, compose) => manageTab && openRecreate(manageTab.key, c, view, compose)}
               onClose={() => setManage(null)}

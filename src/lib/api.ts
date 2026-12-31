@@ -8,6 +8,7 @@ import type {
   ArchiveTools,
   AutoSizeEnd,
   ConnView,
+  ContainerAction,
   ContainerInfo,
   DirSize,
   DockerLogEvent,
@@ -280,6 +281,9 @@ export const dockerApi = {
   detect: (connId: string) => invoke<DockerStatus>("docker_detect", { connId }),
   list: (connId: string, sudo: boolean, stats: boolean) => invoke<ContainerInfo[]>("docker_list", { connId, sudo, stats }),
   images: (connId: string, sudo: boolean) => invoke<ImageInfo[]>("docker_images", { connId, sudo }),
+  /** 启动、停止或重启容器。 */
+  action: (connId: string, container: string, sudo: boolean, action: ContainerAction) =>
+    invoke<void>("docker_action", { connId, container, sudo, action }),
   /** 在后台拉取镜像，返回任务 ID；进度和结果推到 onEvent。 */
   pull: (connId: string, image: string, sudo: boolean, onEvent: (e: TransferEvent) => void) => {
     const ch = new Channel<TransferEvent>();

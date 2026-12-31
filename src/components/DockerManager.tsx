@@ -1,14 +1,15 @@
-import { Boxes, ChevronRight, Container, Download, Layers, ListChecks, ListFilter, LoaderCircle, Replace, Search, Upload } from "lucide-react";
+import { Boxes, ChevronRight, Container, Download, Layers, ListChecks, ListFilter, LoaderCircle, Play, Replace, RotateCw, Search, Square, Upload } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { dockerApi, errorMessage } from "../lib/api";
 import { formatBytes, formatDockerTime, formatPercent } from "../lib/format";
 import { useTransfers } from "../lib/dockerTransfer";
 import type { RecreateTask } from "../lib/dockerRecreate";
 import { useI18n } from "../lib/i18n";
-import type { ContainerInfo, DockerInfo } from "../lib/types";
+import { useToast } from "../lib/store";
+import type { ContainerAction, ContainerInfo, DockerInfo } from "../lib/types";
 import { DOT, loadFlag, Note, recreateBlocked, recreateMenu, RUNNING_KEY, runningFirst, saveFlag, usePolling, useTabRecreates } from "./DockerPanel";
 import { PullDialog, PushDialog, TransferList } from "./DockerTransfer";
-import { Button, ContextMenu, cx, Dialog, IconButton, Input, Tag, type MenuItem } from "./ui";
+import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, Input, Tag, type MenuItem } from "./ui";
 
 type Page = "containers" | "compose" | "images";
 
@@ -63,6 +64,111 @@ function StaleError({ error }: { error: unknown }) {
 
 const dash = <span className="text-muted">—</span>;
 
+const ACTION_ICON: Record<ContainerAction, ReactNode> = {
+  start: <Play size={14} />,
+  stop: <Square size={14} />,
+  restart: <RotateCw size={14} />,
+};
+
+/** 运行中、暂停或正在重启时可以停止和重启；已在运行时不能再启动。 */
+const containerUp = (c: ContainerInfo) => c.state === "running" || c.state === "paused" || c.state === "restarting";
+const containerStarted = (c: ContainerInfo) => c.state === "running" || c.state === "restarting";
+
+function actingLabel(t: ReturnType<typeof useI18n>["t"], action: ContainerAction) {
+  return t(action === "start" ? "docker.starting" : action === "stop" ? "docker.stopping" : "docker.restarting");
+}
+
+/** 启动、停止、重启；更换镜像进行中或正在操作这个容器时不能用。 */
+function actionMenu(
+  t: ReturnType<typeof useI18n>["t"],
+  c: ContainerInfo,
+  blocked: string | undefined,
+  onAction: (c: ContainerInfo, action: ContainerAction) => void,
+): MenuItem[] {
+  const started = containerStarted(c);
+  const up = containerUp(c);
+  return [
+    {
+      label: t("docker.start"),
+      icon: ACTION_ICON.start,
+      disabled: started || !!blocked,
+      title: blocked ?? (started ? t("docker.alreadyRunning") : undefined),
+      onClick: () => onAction(c, "start"),
+    },
+    {
+      label: t("docker.stop"),
+      icon: ACTION_ICON.stop,
+      danger: true,
+      disabled: !up || !!blocked,
+      title: blocked ?? (!up ? t("docker.notRunning") : undefined),
+      onClick: () => onAction(c, "stop"),
+    },
+    {
+      label: t("docker.restart"),
+      icon: ACTION_ICON.restart,
+      disabled: !up || !!blocked,
+      title: blocked ?? (!up ? t("docker.notRunning") : undefined),
+      onClick: () => onAction(c, "restart"),
+    },
+  ];
+}
+
+/** 在窗口里执行启动、停止、重启；停止和重启先确认。 */
+function useContainerActions(connId: string, sudo: boolean, connName: string, production: boolean) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [busy, setBusy] = useState<{ id: string; action: ContainerAction } | null>(null);
+  const [ask, setAsk] = useState<{ c: ContainerInfo; action: Exclude<ContainerAction, "start"> } | null>(null);
+  const [tick, setTick] = useState(0);
+
+  const run = async (c: ContainerInfo, action: ContainerAction) => {
+    setBusy({ id: c.id, action });
+    try {
+      await dockerApi.action(connId, c.id, sudo, action);
+      setTick((n) => n + 1);
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const request = (c: ContainerInfo, action: ContainerAction) => {
+    if (action === "start") void run(c, "start");
+    else setAsk({ c, action });
+  };
+
+  const blockedOf = (c: ContainerInfo, recreating: boolean) => {
+    if (recreating) return t("docker.recreating");
+    if (busy?.id === c.id) return actingLabel(t, busy.action);
+    if (busy) return t("docker.acting");
+    return undefined;
+  };
+
+  const confirm = ask && (
+    <Confirm
+      open
+      title={t(ask.action === "stop" ? "docker.stopTitle" : "docker.restartTitle")}
+      message={
+        <>
+          <div>
+            {ask.action === "stop"
+              ? t(ask.c.autoRemove ? "docker.stopAutoRemove" : "docker.stopMessage", { name: ask.c.name })
+              : t("docker.restartMessage", { name: ask.c.name })}
+          </div>
+          {production && <div className="mt-2 text-red-600 dark:text-red-400">{t("docker.actionProd", { name: connName })}</div>}
+        </>
+      }
+      confirmText={t(ask.action === "stop" ? "docker.stop" : "docker.restart")}
+      danger
+      onConfirm={() => void run(ask.c, ask.action)}
+      onClose={() => setAsk(null)}
+    />
+  );
+
+  return { busy, tick, request, blockedOf, confirm };
+}
+
 function CpuCell({ c }: { c: ContainerInfo }) {
   return <td className={cx(td, "text-right tabular-nums")}>{c.cpu !== undefined ? formatPercent(c.cpu) : dash}</td>;
 }
@@ -94,11 +200,15 @@ function usage(list: ContainerInfo[]) {
 function ContainersPage({
   tabKey,
   connId,
+  connName,
+  production,
   docker,
   onRecreate,
 }: {
   tabKey: string;
   connId: string;
+  connName: string;
+  production: boolean;
   docker: DockerInfo;
   onRecreate: (c: ContainerInfo, view: boolean) => void;
 }) {
@@ -107,7 +217,8 @@ function ContainersPage({
   const [runningOnly, setRunningOnly] = useState(() => loadFlag(RUNNING_KEY));
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   const { taskOf, reload } = useTabRecreates(tabKey);
-  const { data: list, error } = usePolling(() => dockerApi.list(connId, docker.sudo, true), [connId, docker.sudo, reload]);
+  const actions = useContainerActions(connId, docker.sudo, connName, production);
+  const { data: list, error } = usePolling(() => dockerApi.list(connId, docker.sudo, true), [connId, docker.sudo, reload, actions.tick]);
 
   const toggleRunning = () => {
     setRunningOnly(!runningOnly);
@@ -156,13 +267,20 @@ function ContainersPage({
               <tbody>
                 {shown.map((c) => {
                   const task = taskOf(c);
+                  const recreating = !!task && !task.end;
+                  const acting = actions.busy?.id === c.id ? actions.busy.action : undefined;
+                  const blocked = actions.blockedOf(c, recreating);
                   return (
                     <tr
                       key={c.id}
                       className="border-b border-line/60 hover:bg-subtle/60"
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        setMenu({ at: { x: e.clientX, y: e.clientY }, items: recreateMenu(c, task, onRecreate) });
+                        const items = [
+                          ...actionMenu(t, c, blocked, actions.request),
+                          ...recreateMenu(c, task, onRecreate).map((it, i) => (i === 0 ? { ...it, divider: true } : it)),
+                        ];
+                        setMenu({ at: { x: e.clientX, y: e.clientY }, items });
                       }}
                     >
                       <td className={td}>
@@ -180,7 +298,7 @@ function ContainersPage({
                       <td className={cx(td, "truncate")} title={c.image}>
                         {c.image}
                       </td>
-                      <StatusCell c={c} busy={!!task && !task.end} />
+                      <StatusCell c={c} busy={recreating} acting={acting} />
                       <CpuCell c={c} />
                       <MemCell c={c} />
                       <td className={cx(td, "truncate text-muted")} title={c.ports}>
@@ -197,6 +315,7 @@ function ContainersPage({
           ))}
       </div>
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
+      {actions.confirm}
     </>
   );
 }
@@ -237,8 +356,8 @@ function ImagesPage({ tabKey, connId, docker }: { tabKey: string; connId: string
           (shown.length ? (
             <table className="w-full table-fixed text-xs">
               <colgroup>
-                <col className="w-[28%]" />
-                <col className="w-[15%]" />
+                <col className="w-[36%]" />
+                <col className="w-[14%]" />
                 <col className="w-30" />
                 <col className="w-22" />
                 <col className="w-34" />
@@ -273,10 +392,10 @@ function ImagesPage({ tabKey, connId, docker }: { tabKey: string; connId: string
                         setMenu({ at: { x: e.clientX, y: e.clientY }, items });
                       }}
                     >
-                      <td className={cx(td, "truncate")} title={untagged ? undefined : i.repository}>
+                      <td className={cx(td, "break-all")} title={untagged ? undefined : i.repository}>
                         {untagged ? <span className="text-muted italic">{t("dockerManager.untagged")}</span> : i.repository}
                       </td>
-                      <td className={cx(td, "truncate")} title={i.tag}>
+                      <td className={cx(td, "break-all")} title={i.tag}>
                         {i.tag === "<none>" ? <span className="text-muted">—</span> : i.tag}
                       </td>
                       <td className={cx(td, "font-mono text-[11px] text-muted")} title={i.id}>
@@ -342,15 +461,16 @@ const expandedProjects = new Map<string, Set<string>>();
 /** 配置文件在工作目录下时只显示文件名。 */
 const relative = (file: string, dir?: string) => (dir && file.startsWith(`${dir}/`) ? file.slice(dir.length + 1) : file);
 
-/** 服务的状态，正在更换镜像时显示更换中。 */
-function StatusCell({ c, busy }: { c: ContainerInfo; busy: boolean }) {
+/** 服务的状态，正在更换镜像或启动、停止、重启时显示进行中。 */
+function StatusCell({ c, busy, acting }: { c: ContainerInfo; busy: boolean; acting?: ContainerAction }) {
   const { t } = useI18n();
+  const label = acting ? actingLabel(t, acting) : busy ? t("docker.recreating") : undefined;
   return (
     <td className={cx(td, "truncate text-muted")} title={c.status}>
-      {busy ? (
+      {label ? (
         <span className="flex items-center gap-1 text-accent">
           <LoaderCircle size={11} className="shrink-0 animate-spin" />
-          {t("docker.recreating")}
+          {label}
         </span>
       ) : (
         c.status
@@ -391,11 +511,15 @@ function ActionsCell({ c, task, onRecreate }: { c: ContainerInfo; task?: Recreat
 function ComposePage({
   tabKey,
   connId,
+  connName,
+  production,
   docker,
   onRecreate,
 }: {
   tabKey: string;
   connId: string;
+  connName: string;
+  production: boolean;
   docker: DockerInfo;
   onRecreate: (c: ContainerInfo, view: boolean, compose: boolean) => void;
 }) {
@@ -403,6 +527,7 @@ function ComposePage({
   const [q, setQ] = useState("");
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   const { taskOf, reload } = useTabRecreates(tabKey);
+  const actions = useContainerActions(connId, docker.sudo, connName, production);
   const [expanded, setExpanded] = useState(() => new Set(expandedProjects.get(connId)));
   const toggle = (name: string) => {
     const next = new Set(expanded);
@@ -410,7 +535,7 @@ function ComposePage({
     expandedProjects.set(connId, next);
     setExpanded(next);
   };
-  const { data: list, error } = usePolling(() => dockerApi.list(connId, docker.sudo, true), [connId, docker.sudo, reload]);
+  const { data: list, error } = usePolling(() => dockerApi.list(connId, docker.sudo, true), [connId, docker.sudo, reload, actions.tick]);
 
   const projects = projectsOf(list ?? []);
   const kw = q.trim().toLowerCase();
@@ -528,28 +653,40 @@ function ComposePage({
                       </td>
                     </tr>
                     {open &&
-                      p.containers.map((c) => (
-                        <tr key={c.id} className="border-b border-line/60 hover:bg-subtle/60">
-                          <td className={cx(td, "truncate font-medium")} title={c.composeService}>
-                            <span className="flex items-center gap-2 pl-4">
-                              <span className={cx("size-2 shrink-0 rounded-full", DOT[c.state] ?? "bg-zinc-400")} />
-                              <span className="truncate">{c.composeService ?? "—"}</span>
-                            </span>
-                          </td>
-                          <td className={cx(td, "truncate")} title={`${c.name}\nID: ${shortId(c.id)}`}>
-                            {c.name}
-                          </td>
-                          <StatusCell c={c} busy={!!c.composeService && changing.has(c.composeService)} />
-                          <td className={cx(td, "truncate")} title={c.image}>
-                            {c.image}
-                          </td>
-                          <CpuCell c={c} />
-                          <MemCell c={c} />
-                          <td className={cx(td, "truncate text-muted")} title={c.ports}>
-                            {c.ports || "—"}
-                          </td>
-                        </tr>
-                      ))}
+                      p.containers.map((c) => {
+                        const recreating = !!c.composeService && changing.has(c.composeService);
+                        const acting = actions.busy?.id === c.id ? actions.busy.action : undefined;
+                        const blocked = actions.blockedOf(c, recreating || busy);
+                        return (
+                          <tr
+                            key={c.id}
+                            className="border-b border-line/60 hover:bg-subtle/60"
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setMenu({ at: { x: e.clientX, y: e.clientY }, items: actionMenu(t, c, blocked, actions.request) });
+                            }}
+                          >
+                            <td className={cx(td, "truncate font-medium")} title={c.composeService}>
+                              <span className="flex items-center gap-2 pl-4">
+                                <span className={cx("size-2 shrink-0 rounded-full", DOT[c.state] ?? "bg-zinc-400")} />
+                                <span className="truncate">{c.composeService ?? "—"}</span>
+                              </span>
+                            </td>
+                            <td className={cx(td, "truncate")} title={`${c.name}\nID: ${shortId(c.id)}`}>
+                              {c.name}
+                            </td>
+                            <StatusCell c={c} busy={recreating} acting={acting} />
+                            <td className={cx(td, "truncate")} title={c.image}>
+                              {c.image}
+                            </td>
+                            <CpuCell c={c} />
+                            <MemCell c={c} />
+                            <td className={cx(td, "truncate text-muted")} title={c.ports}>
+                              {c.ports || "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
                   </tbody>
                 );
               })}
@@ -564,6 +701,7 @@ function ComposePage({
           ))}
       </div>
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
+      {actions.confirm}
     </>
   );
 }
@@ -574,6 +712,7 @@ export default function DockerManager({
   tabKey,
   connId,
   connName,
+  production,
   docker,
   onRecreate,
   onClose,
@@ -582,6 +721,7 @@ export default function DockerManager({
   tabKey: string;
   connId: string;
   connName: string;
+  production: boolean;
   docker?: DockerInfo;
   /** compose 为 true 时更换 compose 服务的镜像（来自 Compose 页）。 */
   onRecreate: (c: ContainerInfo, view: boolean, compose?: boolean) => void;
@@ -638,8 +778,12 @@ export default function DockerManager({
             ))}
           </nav>
           <div className="flex min-w-0 flex-1 flex-col">
-            {page === "containers" && <ContainersPage tabKey={tabKey} connId={connId} docker={docker} onRecreate={onRecreate} />}
-            {page === "compose" && <ComposePage tabKey={tabKey} connId={connId} docker={docker} onRecreate={onRecreate} />}
+            {page === "containers" && (
+              <ContainersPage tabKey={tabKey} connId={connId} connName={connName} production={production} docker={docker} onRecreate={onRecreate} />
+            )}
+            {page === "compose" && (
+              <ComposePage tabKey={tabKey} connId={connId} connName={connName} production={production} docker={docker} onRecreate={onRecreate} />
+            )}
             {page === "images" && <ImagesPage tabKey={tabKey} connId={connId} docker={docker} />}
           </div>
         </div>

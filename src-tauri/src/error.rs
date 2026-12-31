@@ -191,3 +191,4 @@ pub const DOCKER_RECREATE_UNSUPPORTED: Code = Code(
 pub const DOCKER_IMAGE_INVALID: Code = Code(1000008, "err.dockerImageInvalid", "镜像名称无效");
 pub const DOCKER_PULL_BUSY: Code = Code(1000009, "err.dockerPullBusy", "这个镜像正在拉取");
 pub const DOCKER_PUSH_BUSY: Code = Code(1000010, "err.dockerPushBusy", "这个镜像正在推送");
+pub const DOCKER_ACTION_FAILED: Code = Code(1000011, "err.dockerActionFailed", "操作容器失败");
