@@ -8,6 +8,7 @@ import type {
   ArchiveTools,
   AutoSizeEnd,
   ConnView,
+  ComposeAction,
   ContainerAction,
   ContainerInfo,
   DirSize,
@@ -284,6 +285,9 @@ export const dockerApi = {
   /** 启动、停止或重启容器。 */
   action: (connId: string, container: string, sudo: boolean, action: ContainerAction) =>
     invoke<void>("docker_action", { connId, container, sudo, action }),
+  /** 对 compose 项目执行启动、停止、重启、up 或 down；container 是项目里的任意一个容器。 */
+  composeAction: (connId: string, container: string, sudo: boolean, action: ComposeAction) =>
+    invoke<void>("docker_compose_action", { connId, container, sudo, action }),
   /** 在后台拉取镜像，返回任务 ID；进度和结果推到 onEvent。 */
   pull: (connId: string, image: string, sudo: boolean, onEvent: (e: TransferEvent) => void) => {
     const ch = new Channel<TransferEvent>();

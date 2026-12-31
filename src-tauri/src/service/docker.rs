@@ -36,6 +36,8 @@ const DETECT_TIMEOUT: Duration = Duration::from_secs(10);
 const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 /// docker stop / restart 默认最多等 10 秒再强制结束，加上启动时间。
 const ACTION_TIMEOUT: Duration = Duration::from_secs(45);
+/// 整个 compose 项目的启动、停止、up、down 可能比单个容器慢。
+const COMPOSE_ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 /// 日志攒这么久推送一次，日志很多时不会频繁刷新界面。
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
@@ -134,6 +136,33 @@ impl ContainerAction {
             Self::Stop => "stop",
             Self::Restart => "restart",
         }
+    }
+}
+
+/// 对整个 compose 项目执行的操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ComposeAction {
+    Start,
+    Stop,
+    Restart,
+    Up,
+    Down,
+}
+
+impl ComposeAction {
+    fn cmd(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Up => "up -d",
+            Self::Down => "down",
+        }
+    }
+
+    fn needs_files(self) -> bool {
+        matches!(self, Self::Up | Self::Down)
     }
 }
 
@@ -430,6 +459,48 @@ impl DockerService {
             _ => error::DOCKER_ACTION_FAILED.err(),
         })?;
         info!(conn = %name, container, action = action.cmd(), "操作容器");
+        Ok(())
+    }
+
+    /// 对 compose 项目执行启动、停止、重启、up 或 down。container 是项目里的任意一个容器。
+    pub async fn compose_action(
+        &self,
+        conn_id: &str,
+        container: &str,
+        sudo: bool,
+        action: ComposeAction,
+    ) -> ApiResult<()> {
+        if !valid_name(container) {
+            return Err(error::DOCKER_BAD_NAME.err());
+        }
+        let (lease, conn_name) = self.lease(conn_id)?;
+        let project = read_compose_ref(&lease.client, sudo, container).await?;
+        {
+            let tasks = self.recreates.lock().unwrap();
+            let key = format!("{conn_id}/compose/{}", project.name);
+            if tasks.values().any(|t| t.key == key) {
+                return Err(error::DOCKER_RECREATE_BUSY.err());
+            }
+        }
+        if action.needs_files() && (project.dir.is_empty() || project.files.is_empty()) {
+            return Err(error::DOCKER_COMPOSE_ACTION_FAILED.msg(msg!(
+                "err.composeRecreate.noFiles",
+                "容器上没有记录这个项目的工作目录和配置文件，无法确定要修改哪个文件"
+            )));
+        }
+        let script = if project.dir.is_empty() || project.files.is_empty() {
+            compose_containers_script(sudo, action, &project.name)
+        } else {
+            compose_action_script(sudo, action, &project)
+        };
+        let out = exec(&lease.client, &script, COMPOSE_ACTION_TIMEOUT).await?;
+        parse_action(&out).map_err(|e| match e {
+            Bad::Docker(cause) if !cause.is_empty() => {
+                error::DOCKER_COMPOSE_ACTION_FAILED.cause(cause)
+            }
+            _ => error::DOCKER_COMPOSE_ACTION_FAILED.err(),
+        })?;
+        info!(conn = %conn_name, project = %project.name, action = action.cmd(), "操作 compose 项目");
         Ok(())
     }
 
@@ -2216,6 +2287,109 @@ fn parse_size(s: &str) -> Option<u64> {
     Some((n * unit) as u64)
 }
 
+/// 从容器标签读出的 compose 项目位置。
+struct ComposeRef {
+    name: String,
+    dir: String,
+    files: Vec<String>,
+    env_files: Vec<String>,
+}
+
+async fn read_compose_ref(client: &Client, sudo: bool, container: &str) -> ApiResult<ComposeRef> {
+    let out = exec(client, &labels_script(sudo, container), LIST_TIMEOUT).await?;
+    let labels = match out.split_once('\n') {
+        Some(("#labels", rest)) => serde_json::from_str::<Value>(rest.trim()).ok(),
+        Some(("#error", rest)) if !rest.trim().is_empty() => {
+            return Err(error::DOCKER_FAILED.cause(rest.trim().to_string()));
+        }
+        _ => None,
+    };
+    let labels = labels
+        .and_then(|v| v.as_object().cloned())
+        .ok_or_else(|| error::DOCKER_FAILED.err())?;
+    let label = |k: &str| {
+        labels
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let name = label(compose::PROJECT_LABEL);
+    if name.is_empty() {
+        return Err(error::DOCKER_COMPOSE_ACTION_FAILED.msg(msg!(
+            "err.composeRecreate.notCompose",
+            "这个容器不是由 docker compose 创建的"
+        )));
+    }
+    if !valid_project(&name) {
+        return Err(error::DOCKER_COMPOSE_ACTION_FAILED.msg(msg!(
+            "err.composeRecreate.name",
+            "项目名含有不支持的字符：{project}",
+            project = name
+        )));
+    }
+    let dir = label(compose::DIR_LABEL);
+    if !dir.is_empty() && !valid_path(&dir) {
+        return Err(error::DOCKER_COMPOSE_ACTION_FAILED.err());
+    }
+    let files = label_list(&labels, compose::FILES_LABEL, &dir);
+    let env_files = label_list(&labels, compose::ENV_FILES_LABEL, &dir);
+    if files.iter().chain(&env_files).any(|p| !valid_path(p)) {
+        return Err(error::DOCKER_COMPOSE_ACTION_FAILED.err());
+    }
+    Ok(ComposeRef {
+        name,
+        dir,
+        files,
+        env_files,
+    })
+}
+
+fn valid_path(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+}
+
+/// 用 docker compose 对整个项目执行操作；失败时输出 #error 和报错原文。
+fn compose_action_script(sudo: bool, action: ComposeAction, project: &ComposeRef) -> String {
+    let d = docker(sudo);
+    let s = if sudo { "sudo -n " } else { "" };
+    let args = compose::global_args(
+        &project.name,
+        &project.dir,
+        &project.files,
+        &project.env_files,
+    )
+    .iter()
+    .map(|a| docker_run::quote(a))
+    .collect::<Vec<_>>()
+    .join(" ");
+    let dir = docker_run::quote(&project.dir);
+    let op = action.cmd();
+    format!(
+        r##"LC_ALL=C; export LC_ALL
+if {d} compose version >/dev/null 2>&1; then compose() {{ {d} compose "$@"; }}
+elif command -v docker-compose >/dev/null 2>&1; then compose() {{ {s} docker-compose "$@"; }}
+else echo '#error'; echo 'docker compose not found'; exit 0; fi
+cd -- {dir} || {{ echo '#error'; echo "cannot cd to project directory"; exit 0; }}
+if ! out=$(compose {args} {op} 2>&1); then echo '#error'; printf '%s\n' "$out" | head -n 5; exit 0; fi
+"##
+    )
+}
+
+/// 没有工作目录或配置文件时，按项目标签启动、停止或重启现有容器。
+fn compose_containers_script(sudo: bool, action: ComposeAction, project: &str) -> String {
+    let d = docker(sudo);
+    let filter = docker_run::quote(&format!("label={}={project}", compose::PROJECT_LABEL));
+    let op = action.cmd();
+    format!(
+        r##"LC_ALL=C; export LC_ALL
+ids=$({d} ps -aq --filter {filter} 2>/dev/null)
+if [ -z "$ids" ]; then echo '#error'; echo 'no containers in this compose project'; exit 0; fi
+if ! out=$({d} {op} -- $ids 2>&1); then echo '#error'; printf '%s\n' "$out" | head -n 5; exit 0; fi
+"##
+    )
+}
+
 /// 启动、停止或重启容器的脚本；失败时输出 #error 和报错原文。
 fn action_script(sudo: bool, action: ContainerAction, container: &str) -> String {
     let d = docker(sudo);
@@ -2701,6 +2875,22 @@ mod tests {
             Bad::Docker("Error: No such container: web".into())
         );
         assert_eq!(parse_action("#error\n").unwrap_err(), Bad::Invalid);
+        let project = ComposeRef {
+            name: "shop".into(),
+            dir: "/srv/shop".into(),
+            files: vec!["/srv/shop/compose.yaml".into()],
+            env_files: vec!["/srv/shop/.env".into()],
+        };
+        let up = compose_action_script(false, ComposeAction::Up, &project);
+        assert!(up.contains("compose '-p' 'shop' '--project-directory' '/srv/shop' '-f' '/srv/shop/compose.yaml' '--env-file' '/srv/shop/.env' up -d"));
+        assert!(up.contains("cd -- '/srv/shop'"));
+        let down = compose_action_script(true, ComposeAction::Down, &project);
+        assert!(down.contains("sudo -n docker compose"));
+        assert!(down.contains(" down"));
+        assert!(
+            compose_containers_script(false, ComposeAction::Start, "shop")
+                .contains("docker start -- $ids")
+        );
         let cmd = logs_command(true, "web", 500);
         assert!(cmd.contains("sudo -n docker logs --tail 500 -t -f -- web &"));
         assert!(cmd.contains("stop() { sudo -n kill $(kids $1) $1") && cmd.contains("stop $p; }"));

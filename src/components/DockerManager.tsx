@@ -6,8 +6,25 @@ import { useTransfers } from "../lib/dockerTransfer";
 import type { RecreateTask } from "../lib/dockerRecreate";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "../lib/store";
-import type { ContainerAction, ContainerInfo, DockerInfo } from "../lib/types";
-import { DOT, loadFlag, Note, recreateBlocked, recreateMenu, RUNNING_KEY, runningFirst, saveFlag, usePolling, useTabRecreates } from "./DockerPanel";
+import type { ComposeAction, ContainerAction, ContainerInfo, DockerInfo } from "../lib/types";
+import {
+  actionMenu,
+  actingLabel,
+  composeActingLabel,
+  containerStarted,
+  containerUp,
+  DOT,
+  loadFlag,
+  Note,
+  recreateBlocked,
+  recreateMenu,
+  RUNNING_KEY,
+  runningFirst,
+  saveFlag,
+  useContainerActions,
+  usePolling,
+  useTabRecreates,
+} from "./DockerPanel";
 import { PullDialog, PushDialog, TransferList } from "./DockerTransfer";
 import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, Input, Tag, type MenuItem } from "./ui";
 
@@ -64,67 +81,18 @@ function StaleError({ error }: { error: unknown }) {
 
 const dash = <span className="text-muted">—</span>;
 
-const ACTION_ICON: Record<ContainerAction, ReactNode> = {
-  start: <Play size={14} />,
-  stop: <Square size={14} />,
-  restart: <RotateCw size={14} />,
-};
-
-/** 运行中、暂停或正在重启时可以停止和重启；已在运行时不能再启动。 */
-const containerUp = (c: ContainerInfo) => c.state === "running" || c.state === "paused" || c.state === "restarting";
-const containerStarted = (c: ContainerInfo) => c.state === "running" || c.state === "restarting";
-
-function actingLabel(t: ReturnType<typeof useI18n>["t"], action: ContainerAction) {
-  return t(action === "start" ? "docker.starting" : action === "stop" ? "docker.stopping" : "docker.restarting");
-}
-
-/** 启动、停止、重启；更换镜像进行中或正在操作这个容器时不能用。 */
-function actionMenu(
-  t: ReturnType<typeof useI18n>["t"],
-  c: ContainerInfo,
-  blocked: string | undefined,
-  onAction: (c: ContainerInfo, action: ContainerAction) => void,
-): MenuItem[] {
-  const started = containerStarted(c);
-  const up = containerUp(c);
-  return [
-    {
-      label: t("docker.start"),
-      icon: ACTION_ICON.start,
-      disabled: started || !!blocked,
-      title: blocked ?? (started ? t("docker.alreadyRunning") : undefined),
-      onClick: () => onAction(c, "start"),
-    },
-    {
-      label: t("docker.stop"),
-      icon: ACTION_ICON.stop,
-      danger: true,
-      disabled: !up || !!blocked,
-      title: blocked ?? (!up ? t("docker.notRunning") : undefined),
-      onClick: () => onAction(c, "stop"),
-    },
-    {
-      label: t("docker.restart"),
-      icon: ACTION_ICON.restart,
-      disabled: !up || !!blocked,
-      title: blocked ?? (!up ? t("docker.notRunning") : undefined),
-      onClick: () => onAction(c, "restart"),
-    },
-  ];
-}
-
-/** 在窗口里执行启动、停止、重启；停止和重启先确认。 */
-function useContainerActions(connId: string, sudo: boolean, connName: string, production: boolean) {
+/** 对整个 compose 项目执行启动、停止、重启、up、down；停止、重启和 down 先确认。 */
+function useComposeActions(connId: string, sudo: boolean, connName: string, production: boolean) {
   const { t } = useI18n();
   const toast = useToast();
-  const [busy, setBusy] = useState<{ id: string; action: ContainerAction } | null>(null);
-  const [ask, setAsk] = useState<{ c: ContainerInfo; action: Exclude<ContainerAction, "start"> } | null>(null);
+  const [busy, setBusy] = useState<{ name: string; action: ComposeAction } | null>(null);
+  const [ask, setAsk] = useState<{ p: Project; action: Exclude<ComposeAction, "start" | "up"> } | null>(null);
   const [tick, setTick] = useState(0);
 
-  const run = async (c: ContainerInfo, action: ContainerAction) => {
-    setBusy({ id: c.id, action });
+  const run = async (p: Project, action: ComposeAction) => {
+    setBusy({ name: p.name, action });
     try {
-      await dockerApi.action(connId, c.id, sudo, action);
+      await dockerApi.composeAction(connId, p.containers[0].id, sudo, action);
       setTick((n) => n + 1);
     } catch (e) {
       toast.error(e);
@@ -133,14 +101,14 @@ function useContainerActions(connId: string, sudo: boolean, connName: string, pr
     }
   };
 
-  const request = (c: ContainerInfo, action: ContainerAction) => {
-    if (action === "start") void run(c, "start");
-    else setAsk({ c, action });
+  const request = (p: Project, action: ComposeAction) => {
+    if (action === "start" || action === "up") void run(p, action);
+    else setAsk({ p, action });
   };
 
-  const blockedOf = (c: ContainerInfo, recreating: boolean) => {
+  const blockedOf = (p: Project, recreating: boolean) => {
     if (recreating) return t("docker.recreating");
-    if (busy?.id === c.id) return actingLabel(t, busy.action);
+    if (busy?.name === p.name) return composeActingLabel(t, busy.action);
     if (busy) return t("docker.acting");
     return undefined;
   };
@@ -148,25 +116,78 @@ function useContainerActions(connId: string, sudo: boolean, connName: string, pr
   const confirm = ask && (
     <Confirm
       open
-      title={t(ask.action === "stop" ? "docker.stopTitle" : "docker.restartTitle")}
+      title={t(ask.action === "stop" ? "docker.composeStopTitle" : ask.action === "restart" ? "docker.composeRestartTitle" : "docker.composeDownTitle")}
       message={
         <>
           <div>
             {ask.action === "stop"
-              ? t(ask.c.autoRemove ? "docker.stopAutoRemove" : "docker.stopMessage", { name: ask.c.name })
-              : t("docker.restartMessage", { name: ask.c.name })}
+              ? t("docker.composeStopMessage", { name: ask.p.name })
+              : ask.action === "restart"
+                ? t("docker.composeRestartMessage", { name: ask.p.name })
+                : t("docker.composeDownMessage", { name: ask.p.name })}
           </div>
           {production && <div className="mt-2 text-red-600 dark:text-red-400">{t("docker.actionProd", { name: connName })}</div>}
         </>
       }
-      confirmText={t(ask.action === "stop" ? "docker.stop" : "docker.restart")}
+      confirmText={t(ask.action === "stop" ? "docker.composeStop" : ask.action === "restart" ? "docker.composeRestart" : "docker.composeDown")}
       danger
-      onConfirm={() => void run(ask.c, ask.action)}
+      onConfirm={() => void run(ask.p, ask.action)}
       onClose={() => setAsk(null)}
     />
   );
 
   return { busy, tick, request, blockedOf, confirm };
+}
+
+function composeMenu(
+  t: ReturnType<typeof useI18n>["t"],
+  p: Project,
+  blocked: string | undefined,
+  onAction: (p: Project, action: ComposeAction) => void,
+): MenuItem[] {
+  const started = p.containers.every(containerStarted);
+  const up = p.containers.some(containerUp);
+  const noFiles = !p.dir || !p.files.length ? t("docker.composeNoFiles") : undefined;
+  return [
+    {
+      label: t("docker.composeStart"),
+      icon: <Play size={14} />,
+      disabled: started || !!blocked,
+      title: blocked ?? (started ? t("docker.composeAlreadyRunning") : undefined),
+      onClick: () => onAction(p, "start"),
+    },
+    {
+      label: t("docker.composeStop"),
+      icon: <Square size={14} />,
+      danger: true,
+      disabled: !up || !!blocked,
+      title: blocked ?? (!up ? t("docker.composeNotRunning") : undefined),
+      onClick: () => onAction(p, "stop"),
+    },
+    {
+      label: t("docker.composeRestart"),
+      icon: <RotateCw size={14} />,
+      disabled: !up || !!blocked,
+      title: blocked ?? (!up ? t("docker.composeNotRunning") : undefined),
+      onClick: () => onAction(p, "restart"),
+    },
+    {
+      label: t("docker.composeUp"),
+      icon: <Play size={14} />,
+      disabled: !!blocked || !!noFiles,
+      title: blocked ?? noFiles,
+      onClick: () => onAction(p, "up"),
+    },
+    {
+      label: t("docker.composeDown"),
+      icon: <Square size={14} />,
+      danger: true,
+      divider: true,
+      disabled: !!blocked || !!noFiles,
+      title: blocked ?? noFiles,
+      onClick: () => onAction(p, "down"),
+    },
+  ];
 }
 
 function CpuCell({ c }: { c: ContainerInfo }) {
@@ -528,6 +549,7 @@ function ComposePage({
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   const { taskOf, reload } = useTabRecreates(tabKey);
   const actions = useContainerActions(connId, docker.sudo, connName, production);
+  const projectActions = useComposeActions(connId, docker.sudo, connName, production);
   const [expanded, setExpanded] = useState(() => new Set(expandedProjects.get(connId)));
   const toggle = (name: string) => {
     const next = new Set(expanded);
@@ -535,7 +557,7 @@ function ComposePage({
     expandedProjects.set(connId, next);
     setExpanded(next);
   };
-  const { data: list, error } = usePolling(() => dockerApi.list(connId, docker.sudo, true), [connId, docker.sudo, reload, actions.tick]);
+  const { data: list, error } = usePolling(() => dockerApi.list(connId, docker.sudo, true), [connId, docker.sudo, reload, actions.tick, projectActions.tick]);
 
   const projects = projectsOf(list ?? []);
   const kw = q.trim().toLowerCase();
@@ -588,11 +610,13 @@ function ComposePage({
                 const first = all.containers[0];
                 const task = taskOf(first, true);
                 const busy = !!task && !task.end;
-                const blocked = busy ? t("docker.recreating") : undefined;
+                const acting = projectActions.busy?.name === p.name ? projectActions.busy.action : undefined;
+                const blocked = projectActions.blockedOf(all, busy) ?? (actions.busy ? t("docker.acting") : undefined);
                 const recreate = (view: boolean) => onRecreate(first, view, true);
                 const changing = new Set(busy ? task.changes?.map((c) => c.service) : []);
                 const items: MenuItem[] = [
-                  { label: t("docker.recreate"), icon: <Replace size={14} />, disabled: busy, title: blocked, onClick: () => recreate(false) },
+                  ...composeMenu(t, all, blocked, projectActions.request),
+                  { label: t("docker.recreate"), icon: <Replace size={14} />, divider: true, disabled: !!blocked, title: blocked, onClick: () => recreate(false) },
                   ...(task ? [{ label: t("docker.recreateView"), icon: <ListChecks size={14} />, onClick: () => recreate(true) }] : []),
                 ];
                 return (
@@ -619,10 +643,10 @@ function ComposePage({
                                 <span className={cx("size-2 shrink-0 rounded-full", dot)} />
                                 <span className="min-w-0 truncate text-[13px] font-semibold">{p.name}</span>
                                 <Tag>{t("dockerManager.composeRunning", { running: u.running, total: all.containers.length })}</Tag>
-                                {busy && (
+                                {(acting || busy) && (
                                   <span className="flex shrink-0 items-center gap-1 text-accent">
                                     <LoaderCircle size={11} className="animate-spin" />
-                                    {t("docker.recreating")}
+                                    {acting ? composeActingLabel(t, acting) : t("docker.recreating")}
                                   </span>
                                 )}
                                 <span className="min-w-0 flex-1" />
@@ -656,7 +680,7 @@ function ComposePage({
                       p.containers.map((c) => {
                         const recreating = !!c.composeService && changing.has(c.composeService);
                         const acting = actions.busy?.id === c.id ? actions.busy.action : undefined;
-                        const blocked = actions.blockedOf(c, recreating || busy);
+                        const blocked = actions.blockedOf(c, recreating || busy) ?? (projectActions.busy ? t("docker.acting") : undefined);
                         return (
                           <tr
                             key={c.id}
@@ -702,6 +726,7 @@ function ComposePage({
       </div>
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
       {actions.confirm}
+      {projectActions.confirm}
     </>
   );
 }

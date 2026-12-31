@@ -113,6 +113,7 @@ pub fn run() {
             commands::docker::docker_list,
             commands::docker::docker_images,
             commands::docker::docker_action,
+            commands::docker::docker_compose_action,
             commands::docker::docker_pull,
             commands::docker::docker_push,
             commands::docker::docker_transfer_cancel,

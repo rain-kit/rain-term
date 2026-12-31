@@ -1,12 +1,13 @@
-import { Gauge, ListFilter, ListChecks, LoaderCircle, Maximize2, Replace } from "lucide-react";
+import { Gauge, ListFilter, ListChecks, LoaderCircle, Maximize2, Play, Replace, RotateCw, Square } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { dockerApi, errorMessage } from "../lib/api";
 import { recreateTarget, useRecreateTasks, type RecreateTask } from "../lib/dockerRecreate";
 import { formatBytes, formatPercent } from "../lib/format";
 import { t as translate, useI18n } from "../lib/i18n";
-import type { ContainerInfo, DockerInfo } from "../lib/types";
+import { useToast } from "../lib/store";
+import type { ComposeAction, ContainerAction, ContainerInfo, DockerInfo } from "../lib/types";
 import { usePageVisible } from "../lib/visible";
-import { ContextMenu, cx, IconButton, type MenuItem } from "./ui";
+import { Confirm, ContextMenu, cx, IconButton, type MenuItem } from "./ui";
 
 /** 容器列表可见时刷新的间隔。 */
 const REFRESH_MS = 5000;
@@ -100,10 +101,130 @@ export function recreateMenu(c: ContainerInfo, task: RecreateTask | undefined, o
   return items;
 }
 
+const ACTION_ICON: Record<ContainerAction, ReactNode> = {
+  start: <Play size={14} />,
+  stop: <Square size={14} />,
+  restart: <RotateCw size={14} />,
+};
+
+/** 运行中、暂停或正在重启时可以停止和重启；已在运行时不能再启动。 */
+export const containerUp = (c: ContainerInfo) => c.state === "running" || c.state === "paused" || c.state === "restarting";
+export const containerStarted = (c: ContainerInfo) => c.state === "running" || c.state === "restarting";
+
+export function actingLabel(t: ReturnType<typeof useI18n>["t"], action: ContainerAction) {
+  return t(action === "start" ? "docker.starting" : action === "stop" ? "docker.stopping" : "docker.restarting");
+}
+
+export function composeActingLabel(t: ReturnType<typeof useI18n>["t"], action: ComposeAction) {
+  return t(
+    action === "start"
+      ? "docker.composeStarting"
+      : action === "stop"
+        ? "docker.composeStopping"
+        : action === "restart"
+          ? "docker.composeRestarting"
+          : action === "up"
+            ? "docker.composeUpping"
+            : "docker.composeDowning",
+  );
+}
+
+/** 启动、停止、重启；更换镜像进行中或正在操作这个容器时不能用。 */
+export function actionMenu(
+  t: ReturnType<typeof useI18n>["t"],
+  c: ContainerInfo,
+  blocked: string | undefined,
+  onAction: (c: ContainerInfo, action: ContainerAction) => void,
+): MenuItem[] {
+  const started = containerStarted(c);
+  const up = containerUp(c);
+  return [
+    {
+      label: t("docker.start"),
+      icon: ACTION_ICON.start,
+      disabled: started || !!blocked,
+      title: blocked ?? (started ? t("docker.alreadyRunning") : undefined),
+      onClick: () => onAction(c, "start"),
+    },
+    {
+      label: t("docker.stop"),
+      icon: ACTION_ICON.stop,
+      danger: true,
+      disabled: !up || !!blocked,
+      title: blocked ?? (!up ? t("docker.notRunning") : undefined),
+      onClick: () => onAction(c, "stop"),
+    },
+    {
+      label: t("docker.restart"),
+      icon: ACTION_ICON.restart,
+      disabled: !up || !!blocked,
+      title: blocked ?? (!up ? t("docker.notRunning") : undefined),
+      onClick: () => onAction(c, "restart"),
+    },
+  ];
+}
+
+/** 执行启动、停止、重启；停止和重启先确认。 */
+export function useContainerActions(connId: string, sudo: boolean, connName: string, production: boolean) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [busy, setBusy] = useState<{ id: string; action: ContainerAction } | null>(null);
+  const [ask, setAsk] = useState<{ c: ContainerInfo; action: Exclude<ContainerAction, "start"> } | null>(null);
+  const [tick, setTick] = useState(0);
+
+  const run = async (c: ContainerInfo, action: ContainerAction) => {
+    setBusy({ id: c.id, action });
+    try {
+      await dockerApi.action(connId, c.id, sudo, action);
+      setTick((n) => n + 1);
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const request = (c: ContainerInfo, action: ContainerAction) => {
+    if (action === "start") void run(c, "start");
+    else setAsk({ c, action });
+  };
+
+  const blockedOf = (c: ContainerInfo, recreating: boolean) => {
+    if (recreating) return t("docker.recreating");
+    if (busy?.id === c.id) return actingLabel(t, busy.action);
+    if (busy) return t("docker.acting");
+    return undefined;
+  };
+
+  const confirm = ask && (
+    <Confirm
+      open
+      title={t(ask.action === "stop" ? "docker.stopTitle" : "docker.restartTitle")}
+      message={
+        <>
+          <div>
+            {ask.action === "stop"
+              ? t(ask.c.autoRemove ? "docker.stopAutoRemove" : "docker.stopMessage", { name: ask.c.name })
+              : t("docker.restartMessage", { name: ask.c.name })}
+          </div>
+          {production && <div className="mt-2 text-red-600 dark:text-red-400">{t("docker.actionProd", { name: connName })}</div>}
+        </>
+      }
+      confirmText={t(ask.action === "stop" ? "docker.stop" : "docker.restart")}
+      danger
+      onConfirm={() => void run(ask.c, ask.action)}
+      onClose={() => setAsk(null)}
+    />
+  );
+
+  return { busy, tick, request, blockedOf, confirm };
+}
+
 function ContainerRow({
   c,
   active,
   recreating,
+  acting,
   onClick,
   onMenu,
 }: {
@@ -111,6 +232,7 @@ function ContainerRow({
   active: boolean;
   /** 正在更换镜像。 */
   recreating: boolean;
+  acting?: ContainerAction;
   onClick: () => void;
   onMenu: (at: { x: number; y: number }) => void;
 }) {
@@ -144,10 +266,10 @@ function ContainerRow({
       </span>
       <span className="flex w-full items-center gap-2 pl-4 text-muted">
         <span className="min-w-0 flex-1 truncate">{c.image}</span>
-        {recreating ? (
+        {acting || recreating ? (
           <span className="flex max-w-1/2 shrink-0 items-center gap-1 truncate text-accent">
             <LoaderCircle size={11} className="shrink-0 animate-spin" />
-            {t("docker.recreating")}
+            {acting ? actingLabel(t, acting) : t("docker.recreating")}
           </span>
         ) : (
           <span className="max-w-1/2 shrink-0 truncate">{c.status}</span>
@@ -157,10 +279,12 @@ function ContainerRow({
   );
 }
 
-/** 侧栏里的容器列表；点击容器在终端下方查看它的日志，再点一次关闭，右键更换镜像。只用终端已建立的 SSH 连接。 */
+/** 侧栏里的容器列表；点击容器在终端下方查看它的日志，再点一次关闭，右键可以启动、停止、重启或更换镜像。只用终端已建立的 SSH 连接。 */
 export default function DockerPanel({
   tabKey,
   connId,
+  connName,
+  production,
   docker,
   selected,
   onSelect,
@@ -170,6 +294,8 @@ export default function DockerPanel({
   /** 所在的终端标签，更换镜像的任务按标签保存。 */
   tabKey: string;
   connId: string;
+  connName: string;
+  production: boolean;
   docker: DockerInfo;
   /** 正在查看日志的容器 ID。 */
   selected?: string;
@@ -184,7 +310,8 @@ export default function DockerPanel({
   const [stats, setStats] = useState(() => loadFlag(STATS_KEY));
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   const { taskOf, reload } = useTabRecreates(tabKey);
-  const { data: list, error } = usePolling(() => dockerApi.list(connId, docker.sudo, stats), [connId, docker.sudo, stats, reload]);
+  const actions = useContainerActions(connId, docker.sudo, connName, production);
+  const { data: list, error } = usePolling(() => dockerApi.list(connId, docker.sudo, stats), [connId, docker.sudo, stats, reload, actions.tick]);
 
   const toggleRunning = () => {
     setRunningOnly(!runningOnly);
@@ -218,14 +345,26 @@ export default function DockerPanel({
         {shown.length ? (
           shown.map((c) => {
             const task = taskOf(c);
+            const recreating = !!task && !task.end;
+            const acting = actions.busy?.id === c.id ? actions.busy.action : undefined;
+            const blocked = actions.blockedOf(c, recreating);
             return (
               <ContainerRow
                 key={c.id}
                 c={c}
                 active={c.id === selected}
-                recreating={!!task && !task.end}
+                recreating={recreating}
+                acting={acting}
                 onClick={() => onSelect(c.id === selected ? null : c)}
-                onMenu={(at) => setMenu({ at, items: recreateMenu(c, task, onRecreate) })}
+                onMenu={(at) =>
+                  setMenu({
+                    at,
+                    items: [
+                      ...actionMenu(t, c, blocked, actions.request),
+                      ...recreateMenu(c, task, onRecreate).map((it, i) => (i === 0 ? { ...it, divider: true } : it)),
+                    ],
+                  })
+                }
               />
             );
           })
@@ -254,6 +393,7 @@ export default function DockerPanel({
       </div>
       <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-1.5 select-none">{body}</div>
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
+      {actions.confirm}
     </div>
   );
 }

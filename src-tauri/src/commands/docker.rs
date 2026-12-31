@@ -5,8 +5,8 @@ use crate::app::AppState;
 use crate::core::docker_run::{Input, Plan, RunEvent};
 use crate::error::ApiResult;
 use crate::service::docker::{
-    ComposeInput, ComposePlan, Container, ContainerAction, DockerStatus, Image, ImageTags,
-    LogEvent, LogSink, RecreateSink, TransferEvent, TransferSink,
+    ComposeAction, ComposeInput, ComposePlan, Container, ContainerAction, DockerStatus, Image,
+    ImageTags, LogEvent, LogSink, RecreateSink, TransferEvent, TransferSink,
 };
 
 type S<'a> = State<'a, AppState>;
@@ -44,6 +44,20 @@ pub async fn docker_action(
     action: ContainerAction,
 ) -> ApiResult<()> {
     s.docker.action(&conn_id, &container, sudo, action).await
+}
+
+/// 对 compose 项目执行启动、停止、重启、up 或 down；container 是项目里的任意一个容器。
+#[tauri::command]
+pub async fn docker_compose_action(
+    s: S<'_>,
+    conn_id: String,
+    container: String,
+    sudo: bool,
+    action: ComposeAction,
+) -> ApiResult<()> {
+    s.docker
+        .compose_action(&conn_id, &container, sudo, action)
+        .await
 }
 
 fn transfer_sink(on_event: Channel<TransferEvent>) -> TransferSink {

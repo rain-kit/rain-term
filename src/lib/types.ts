@@ -499,8 +499,10 @@ export interface DockerInfo {
   sudo: boolean;
 }
 
-/** 容器管理窗口里对容器执行的操作。 */
+/** 对容器执行的操作。 */
 export type ContainerAction = "start" | "stop" | "restart";
+/** 对整个 compose 项目执行的操作。 */
+export type ComposeAction = "start" | "stop" | "restart" | "up" | "down";
 
 export interface ContainerInfo {
   id: string;

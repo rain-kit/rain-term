@@ -577,6 +577,8 @@ export default function Terminal({
                     key={panelTab.key}
                     tabKey={panelTab.key}
                     connId={panelTab.connId}
+                    connName={title(panelTab)}
+                    production={production.has(panelTab.connId)}
                     docker={panelTab.docker}
                     selected={panelTab.logs?.kind === "docker" ? panelTab.logs.id : undefined}
                     onSelect={(c) => update(panelTab.key, { logs: c ? { kind: "docker", id: c.id, name: c.name } : undefined })}
